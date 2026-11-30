@@ -214,53 +214,74 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
     return info
 
 
-def push_trade_to_google_sheet(trade_row: dict):
-    if not GSHEET_WEBHOOK_URL:
-        return
-    try:
-        requests.post(
-            GSHEET_WEBHOOK_URL,
-            json={"action": "LOG_TRADE", "trade": trade_row},
-            timeout=8,
-        )
-        log.info(f"[GSHEET] Synced Trade #{trade_row['trade_no']} ({trade_row['setup']}) to Google Sheets.")
-    except Exception as e:
-        log.warning(f"[GSHEET] Sync warning: {e}")
-
-
+# ==============================================================================
+# ROBUST MULTI-FORMAT GOOGLE SHEETS + LOCAL JOURNAL SYNC
+# ==============================================================================
 def _normalize_date_str(val) -> str:
+    """Handles YYYY-MM-DD, ISO timestamps (UTC->IST), DD/MM/YYYY, and JS Date strings from Google Sheets."""
     s = str(val or "").strip()
-    if not s:
+    if not s or s.lower() in ("nan", "none", "null"):
         return ""
-    if "T" in s:
-        try:
-            dt = datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(IST)
+    # Fast exact match YYYY-MM-DD
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-" and "T" not in s:
+        return s[:10]
+    try:
+        dt = pd.to_datetime(s, errors="coerce")
+        if pd.notna(dt):
+            if dt.tzinfo is not None:
+                dt = dt.tz_convert(IST)
             return dt.strftime("%Y-%m-%d")
-        except Exception:
-            return s[:10]
+    except Exception:
+        pass
     return s[:10]
 
 
 def _normalize_time_str(val) -> str:
+    """Handles HH:MM:SS, 1899-12-30T... Google Sheet time cells, and ISO strings."""
     s = str(val or "").strip()
-    if not s:
+    if not s or s.lower() in ("nan", "none", "null"):
         return ""
-    if "T" in s:
+    if "T" in s or "GMT" in s or len(s) > 10:
         try:
-            dt = datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(IST)
-            return dt.strftime("%H:%M:%S")
+            dt = pd.to_datetime(s, errors="coerce")
+            if pd.notna(dt):
+                if dt.tzinfo is not None:
+                    dt = dt.tz_convert(IST)
+                return dt.strftime("%H:%M:%S")
         except Exception:
-            return s[11:19]
-    return s
+            pass
+    if len(s) == 5 and ":" in s:
+        return f"{s}:00"
+    return s[:8]
+
+
+def push_trade_to_google_sheet(trade_row: dict):
+    if not GSHEET_WEBHOOK_URL:
+        return
+    for attempt in range(2):
+        try:
+            requests.post(
+                GSHEET_WEBHOOK_URL,
+                json={"action": "LOG_TRADE", "trade": trade_row},
+                timeout=10,
+            )
+            log.info(f"[GSHEET] Synced Trade #{trade_row['trade_no']} ({trade_row['setup']}) to Google Sheets.")
+            return
+        except Exception as e:
+            if attempt == 0:
+                time.sleep(1.0)
+            else:
+                log.warning(f"[GSHEET] Sync warning: {e}")
 
 
 def restore_journal_from_google_sheet():
     if not GSHEET_WEBHOOK_URL:
         return
     try:
-        resp = requests.get(GSHEET_WEBHOOK_URL, params={"action": "GET_TRADES"}, timeout=12).json()
-        sheet_trades = resp.get("trades", []) if isinstance(resp, dict) else []
+        resp = requests.get(GSHEET_WEBHOOK_URL, params={"action": "GET_TRADES"}, timeout=15).json()
+        sheet_trades = resp.get("trades", []) if isinstance(resp, dict) else (resp if isinstance(resp, list) else [])
         if not sheet_trades:
+            log.info("[GSHEET RESTORE] No rows returned from Google Sheets.")
             return
 
         os.makedirs(os.path.dirname(JOURNAL_FILE), exist_ok=True)
@@ -271,9 +292,14 @@ def restore_journal_from_google_sheet():
             with open(JOURNAL_FILE, mode="r", encoding="utf-8") as f:
                 for r in csv.DictReader(f):
                     d_str = _normalize_date_str(r.get("date"))
-                    t_no = int(float(r.get("trade_no", 0) or 0))
-                    key = (d_str, t_no, str(r.get("symbol", "")).strip(), str(r.get("entry_time", "")).strip())
+                    sym = str(r.get("symbol", "")).strip().upper()
+                    e_time = _normalize_time_str(r.get("entry_time"))[:5]
+                    contract = str(r.get("contract", "")).strip()
+                    key = (d_str, sym, e_time, contract)
                     seen_keys.add(key)
+                    r["date"] = d_str
+                    r["entry_time"] = _normalize_time_str(r.get("entry_time"))
+                    r["exit_time"] = _normalize_time_str(r.get("exit_time"))
                     existing_rows.append(r)
 
         added_count = 0
@@ -282,10 +308,11 @@ def restore_journal_from_google_sheet():
             if not d_str:
                 continue
             t_no = int(float(st.get("trade_no", 0) or 0))
-            sym = str(st.get("symbol", "")).strip()
+            sym = str(st.get("symbol", "")).strip().upper()
+            contract = str(st.get("contract", "")).strip()
             e_time = _normalize_time_str(st.get("entry_time"))
             x_time = _normalize_time_str(st.get("exit_time"))
-            key = (d_str, t_no, sym, e_time)
+            key = (d_str, sym, e_time[:5], contract)
             if key in seen_keys:
                 continue
             seen_keys.add(key)
@@ -296,7 +323,7 @@ def restore_journal_from_google_sheet():
             xp_v = float(st.get("exit_price", 0.0) or 0.0)
             clean_row = {
                 "trade_no": t_no, "date": d_str, "entry_time": e_time, "exit_time": x_time,
-                "symbol": sym, "contract": str(st.get("contract", "")).strip(),
+                "symbol": sym, "contract": contract,
                 "side": str(st.get("side", "")).strip(), "qty": qty_v, "pnl_units": units_v,
                 "entry_price": ep_v, "exit_price": xp_v,
                 "peak_price": float(st.get("peak_price") or max(ep_v, xp_v)),
@@ -315,16 +342,16 @@ def restore_journal_from_google_sheet():
             existing_rows.append(clean_row)
             added_count += 1
 
-        if added_count > 0:
-            existing_rows.sort(key=lambda r: (_normalize_date_str(r.get("date")), int(float(r.get("trade_no", 0) or 0))))
+        if added_count > 0 or existing_rows:
+            existing_rows.sort(key=lambda r: (_normalize_date_str(r.get("date")), _normalize_time_str(r.get("entry_time")), int(float(r.get("trade_no", 0) or 0))))
             with open(JOURNAL_FILE, mode="w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=JOURNAL_FIELDNAMES)
                 writer.writeheader()
                 for r in existing_rows:
                     writer.writerow({k: r.get(k, "") for k in JOURNAL_FIELDNAMES})
-            log.info(f"[GSHEET RESTORE] Restored {added_count} trade(s) from Google Sheets into {JOURNAL_FILE}.")
+            log.info(f"[GSHEET RESTORE] Synced {len(existing_rows)} total trade(s) ({added_count} newly restored) into {JOURNAL_FILE}.")
     except Exception as e:
-        log.warning(f"[GSHEET RESTORE] Sync skipped: {e}")
+        log.warning(f"[GSHEET RESTORE] Sync warning: {e}")
 
 
 # ==============================================================================
@@ -904,6 +931,40 @@ class FiveMinVwapReversalStrategy:
         blo, bhi = min(o, c), max(o, c)
         return (h >= vwap - buf) and (blo <= vwap + buf) and (bhi <= vwap + 2.0 * buf)
 
+    def replay_today_completed_bars(self, idx: str, df_5m: pd.DataFrame, tick_size: float = 0.05):
+        """Replays completed bars from today's open so restarts immediately recover active ARMs."""
+        if df_5m.empty or len(df_5m) < 2:
+            return
+        for i in range(len(df_5m) - 1):
+            bar = df_5m.iloc[i]
+            bar_ts = str(bar["timestamp"])
+            bar_hhmm = bar["timestamp"].strftime("%H:%M")
+            if not ("09:15" <= bar_hhmm <= "15:00"):
+                continue
+            close_px = float(bar["close"])
+            high_px = float(bar["high"])
+            low_px = float(bar["low"])
+            vwap_px = float(bar["vwap"])
+            bar_buf = calc_pct_buffer(close_px, tick_size)
+
+            arm = self.armed_setup.get(idx)
+            if arm is not None:
+                arm["bars_elapsed"] += 1
+                if arm["bars_elapsed"] > MARU_MAX_ARM_BARS or (arm["side"] == "CE" and (low_px <= arm["arm_anchor_sl"] or close_px < vwap_px - 2.0 * bar_buf)) or (arm["side"] == "PE" and (high_px >= arm["arm_anchor_sl"] or close_px > vwap_px + 2.0 * bar_buf)):
+                    self.armed_setup[idx] = None
+                    arm = None
+
+            if self._is_ce_arm_candle(bar, bar_buf) and (arm is None or arm["side"] == "PE"):
+                self.armed_setup[idx] = {
+                    "side": "CE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts,
+                    "arm_anchor_sl": round_to_tick(low_px - bar_buf, tick_size), "bars_elapsed": 0,
+                }
+            elif self._is_pe_arm_candle(bar, bar_buf) and (arm is None or arm["side"] == "CE"):
+                self.armed_setup[idx] = {
+                    "side": "PE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts,
+                    "arm_anchor_sl": round_to_tick(high_px + bar_buf, tick_size), "bars_elapsed": 0,
+                }
+
     def evaluate_spot_tick_and_5m_bars(
         self,
         idx: str,
@@ -1085,6 +1146,32 @@ class FifteenMinMcxVwapSentimentStrategy:
         blo, bhi = min(o, c), max(o, c)
         return (h >= vwap - tol) and (blo <= vwap + buf) and (bhi <= vwap + 2.0 * tol) and (c < vwap)
 
+    def replay_today_completed_bars(self, idx: str, df_15m: pd.DataFrame, tick_size: float = 0.05):
+        """Replays completed 15m bars from today's open so restarts recover active MCX ARMs."""
+        if df_15m.empty or len(df_15m) < 2:
+            return
+        for i in range(len(df_15m) - 1):
+            bar = df_15m.iloc[i]
+            bar_ts = str(bar["timestamp"])
+            bar_hhmm = bar["timestamp"].strftime("%H:%M")
+            if not ("09:00" <= bar_hhmm <= "22:15"):
+                continue
+            close_px = float(bar["close"])
+            vwap_px = float(bar["vwap"])
+            bar_buf = calc_pct_buffer(close_px, tick_size)
+
+            arm = self.armed_setup.get(idx)
+            if arm is not None:
+                arm["bars_elapsed"] += 1
+                if arm["bars_elapsed"] > MCX_MAX_ARM_BARS or (arm["side"] == "CE" and close_px < vwap_px - 2.0 * bar_buf) or (arm["side"] == "PE" and close_px > vwap_px + 2.0 * bar_buf):
+                    self.armed_setup[idx] = None
+                    arm = None
+
+            if self._is_strong_buy_arm(bar, bar_buf) and (arm is None or arm["side"] == "PE"):
+                self.armed_setup[idx] = {"side": "CE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts, "bars_elapsed": 0}
+            elif self._is_strong_sell_arm(bar, bar_buf) and (arm is None or arm["side"] == "CE"):
+                self.armed_setup[idx] = {"side": "PE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts, "bars_elapsed": 0}
+
     def evaluate_fut_tick_and_15m_bars(
         self,
         idx: str,
@@ -1238,6 +1325,7 @@ class IntradayV3Engine:
         self.expiries = {}
         self.fut_contracts = {}
         self.mcx_warmup_15m = {}
+        self.replayed_today_symbols = set()
         self.vwap_maru_5m = FiveMinVwapReversalStrategy()
         self.vwap_mcx_15m = FifteenMinMcxVwapSentimentStrategy()
         self.open_pcr = {idx: None for idx in INDICES}
@@ -1418,10 +1506,20 @@ class IntradayV3Engine:
         try:
             self.closed_trades = []
             self.day_pnl = 0.0
+            seen_today = set()
             with open(JOURNAL_FILE, mode="r", encoding="utf-8") as f:
                 for r in csv.DictReader(f):
                     d_str = _normalize_date_str(r.get("date"))
                     if d_str == today_str:
+                        sym = str(r.get("symbol", "")).strip().upper()
+                        e_time = _normalize_time_str(r.get("entry_time"))
+                        x_time = _normalize_time_str(r.get("exit_time"))
+                        contract = str(r.get("contract", "")).strip()
+                        dedup_k = (sym, e_time[:5], contract)
+                        if dedup_k in seen_today:
+                            continue
+                        seen_today.add(dedup_k)
+
                         pnl_val = float(r.get("pnl", 0.0))
                         t_no = int(float(r.get("trade_no", len(self.closed_trades) + 1)))
                         qty_v = int(float(r.get("qty", 0)))
@@ -1429,9 +1527,9 @@ class IntradayV3Engine:
                         ep_v = float(r.get("entry_price", 0.0))
                         xp_v = float(r.get("exit_price", 0.0))
                         self.closed_trades.append({
-                            "trade_no": t_no, "date": d_str, "entry_time": r.get("entry_time", ""),
-                            "exit_time": r.get("exit_time", ""), "symbol": r.get("symbol", ""),
-                            "contract": r.get("contract", ""), "side": r.get("side", ""),
+                            "trade_no": t_no, "date": d_str, "entry_time": e_time,
+                            "exit_time": x_time, "symbol": sym,
+                            "contract": contract, "side": str(r.get("side", "")).strip(),
                             "qty": qty_v, "pnl_units": units_v,
                             "entry_price": ep_v, "exit_price": xp_v,
                             "peak_price": float(r.get("peak_price") or max(ep_v, xp_v)),
@@ -1445,8 +1543,12 @@ class IntradayV3Engine:
                         })
                         self.day_pnl = round(self.day_pnl + pnl_val, 2)
                         self.trade_counter = max(self.trade_counter, t_no)
-            self.closed_trades.sort(key=lambda x: x["trade_no"])
+
+            self.closed_trades.sort(key=lambda x: (_normalize_time_str(x["entry_time"]), x["trade_no"]))
+            for idx_n, tr in enumerate(self.closed_trades, start=1):
+                tr["trade_no"] = idx_n
             self.trade_counter = max(self.trade_counter, len(self.closed_trades))
+
             if self.closed_trades:
                 for t in self.closed_trades:
                     try:
@@ -1457,8 +1559,8 @@ class IntradayV3Engine:
                     except Exception:
                         pass
                 log.info(f"[STATE LOADED] {len(self.closed_trades)} today's trade(s) loaded | Net PnL: ₹{self.day_pnl:+.2f}")
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"Today state load warning: {e}")
 
     def init_websocket_streamer(self):
         if not HAS_UPSTOX_SDK or self.streamer is not None:
@@ -1936,6 +2038,15 @@ class IntradayV3Engine:
         warmup_df = self.mcx_warmup_15m.get(idx) if is_mcx else None
         df_tf = build_resampled_tf_df(raw_df, tf_mins=tf_mins, warmup_df=warmup_df, with_1h_sentiment=is_mcx)
         self.latest_tf_dfs[idx] = df_tf
+
+        # Replay today's completed bars once after restart so active ARMs are recovered
+        if idx not in self.replayed_today_symbols and not df_tf.empty:
+            self.replayed_today_symbols.add(idx)
+            if is_mcx:
+                self.vwap_mcx_15m.replay_today_completed_bars(idx, df_tf, cfg.get("tick_size", 0.05))
+            else:
+                self.vwap_maru_5m.replay_today_completed_bars(idx, df_tf, cfg.get("tick_size", 0.05))
+
         is_whipsaw, whipsaw_lbl = is_vwap_whipsaw_chop(df_tf, is_mcx_15m=is_mcx)
 
         in_window = self.is_within_trade_window(idx, now_ist)
