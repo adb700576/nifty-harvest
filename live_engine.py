@@ -218,11 +218,9 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
 # ROBUST MULTI-FORMAT GOOGLE SHEETS + LOCAL JOURNAL SYNC
 # ==============================================================================
 def _normalize_date_str(val) -> str:
-    """Handles YYYY-MM-DD, ISO timestamps (UTC->IST), DD/MM/YYYY, and JS Date strings from Google Sheets."""
     s = str(val or "").strip()
     if not s or s.lower() in ("nan", "none", "null"):
         return ""
-    # Fast exact match YYYY-MM-DD
     if len(s) >= 10 and s[4] == "-" and s[7] == "-" and "T" not in s:
         return s[:10]
     try:
@@ -237,7 +235,6 @@ def _normalize_date_str(val) -> str:
 
 
 def _normalize_time_str(val) -> str:
-    """Handles HH:MM:SS, 1899-12-30T... Google Sheet time cells, and ISO strings."""
     s = str(val or "").strip()
     if not s or s.lower() in ("nan", "none", "null"):
         return ""
@@ -255,23 +252,52 @@ def _normalize_time_str(val) -> str:
     return s[:8]
 
 
-def push_trade_to_google_sheet(trade_row: dict):
+def push_trade_to_google_sheet(trade_row: dict, action: str = "LOG_TRADE"):
     if not GSHEET_WEBHOOK_URL:
         return
     for attempt in range(2):
         try:
             requests.post(
                 GSHEET_WEBHOOK_URL,
-                json={"action": "LOG_TRADE", "trade": trade_row},
+                json={"action": action, "trade": trade_row},
                 timeout=10,
             )
-            log.info(f"[GSHEET] Synced Trade #{trade_row['trade_no']} ({trade_row['setup']}) to Google Sheets.")
+            if action == "LOG_TRADE":
+                log.info(f"[GSHEET] Synced Trade #{trade_row['trade_no']} ({trade_row['setup']}) to Google Sheets.")
             return
         except Exception as e:
             if attempt == 0:
                 time.sleep(1.0)
             else:
-                log.warning(f"[GSHEET] Sync warning: {e}")
+                log.warning(f"[GSHEET] Sync warning ({action}): {e}")
+
+
+def update_journal_peak_in_csv(date_str: str, symbol: str, entry_time: str, contract: str, new_peak: float, new_max_r: float):
+    if not os.path.isfile(JOURNAL_FILE):
+        return
+    try:
+        rows = []
+        updated = False
+        with open(JOURNAL_FILE, mode="r", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if (
+                    _normalize_date_str(r.get("date")) == date_str
+                    and str(r.get("symbol", "")).strip().upper() == symbol
+                    and _normalize_time_str(r.get("entry_time"))[:5] == entry_time[:5]
+                    and str(r.get("contract", "")).strip() == str(contract).strip()
+                ):
+                    r["peak_price"] = round(new_peak, 2)
+                    r["max_r"] = round(new_max_r, 2)
+                    updated = True
+                rows.append(r)
+        if updated:
+            with open(JOURNAL_FILE, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=JOURNAL_FIELDNAMES)
+                writer.writeheader()
+                for r in rows:
+                    writer.writerow({k: r.get(k, "") for k in JOURNAL_FIELDNAMES})
+    except Exception as e:
+        log.warning(f"Journal peak update error: {e}")
 
 
 def restore_journal_from_google_sheet():
@@ -558,7 +584,7 @@ def record_trade_journal(row: dict):
     except Exception as e:
         log.error(f"Journal write error: {e}")
 
-    push_trade_to_google_sheet(row)
+    push_trade_to_google_sheet(row, action="LOG_TRADE")
 
 
 # ==============================================================================
@@ -932,7 +958,6 @@ class FiveMinVwapReversalStrategy:
         return (h >= vwap - buf) and (blo <= vwap + buf) and (bhi <= vwap + 2.0 * buf)
 
     def replay_today_completed_bars(self, idx: str, df_5m: pd.DataFrame, tick_size: float = 0.05):
-        """Replays completed bars from today's open so restarts immediately recover active ARMs."""
         if df_5m.empty or len(df_5m) < 2:
             return
         for i in range(len(df_5m) - 1):
@@ -1060,7 +1085,6 @@ class FiveMinVwapReversalStrategy:
                 self.armed_setup[idx] = arm
                 just_armed = True
 
-            # Direct re-arming on valid pullback rejection bar (exact match to Option B backtest)
             if arm is None and not just_armed and not has_open_position:
                 if self._is_ce_entry_candle(closed_bar, bar_buf) and close_px >= vwap_px:
                     arm = {
@@ -1147,7 +1171,6 @@ class FifteenMinMcxVwapSentimentStrategy:
         return (h >= vwap - tol) and (blo <= vwap + buf) and (bhi <= vwap + 2.0 * tol) and (c < vwap)
 
     def replay_today_completed_bars(self, idx: str, df_15m: pd.DataFrame, tick_size: float = 0.05):
-        """Replays completed 15m bars from today's open so restarts recover active MCX ARMs."""
         if df_15m.empty or len(df_15m) < 2:
             return
         for i in range(len(df_15m) - 1):
@@ -1318,7 +1341,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED ENGINE (OPTION B: 5M INDEX SPOT + 15M MCX MINI FUTURES)
+# 6. UNIFIED ENGINE (OPTION B + POST-EXIT PEAK MONITOR UNTIL NEXT ENTRY)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1334,6 +1357,7 @@ class IntradayV3Engine:
         self.last_exit_ts = {}
         self.last_exit_candle_ts = {}
         self.active_positions = {}
+        self.post_exit_trackers = {}  # Tracks post-exit peak price & max_r until next trade in same symbol
         self.pos_lock = threading.Lock()
 
         self.closed_trades = []
@@ -1430,6 +1454,45 @@ class IntradayV3Engine:
                 if sp_gain >= sp_risk:
                     pos["spot_sl"] = sp_entry
                     pos["trail_stage"] = "1R COST-TO-COST"
+
+    def _update_post_exit_peaks(self, quotes: dict):
+        """Monitors post-exit peak price & max R for closed trades until the next entry in that same symbol."""
+        if not quotes:
+            return
+        with self.pos_lock:
+            trackers_snap = list(self.post_exit_trackers.items())
+
+        for sym, trk in trackers_snap:
+            ik = trk.get("instrument_key")
+            if not ik:
+                continue
+            q = quotes.get(ik) or quotes.get(ik.replace(":", "|")) or {}
+            ltp = float(q.get("last_price", 0.0))
+            if ltp <= 0:
+                continue
+
+            is_short = trk["tx_side"] == "SELL"
+            entry = float(trk["entry_price"])
+            r_unit = max(float(trk.get("r_unit", 1.0)), 1e-6)
+            prev_peak = float(trk["peak_price"])
+
+            improved = (ltp < prev_peak) if is_short else (ltp > prev_peak)
+            if improved:
+                new_peak = round(ltp, 2)
+                max_gain = (entry - new_peak) if is_short else (new_peak - entry)
+                new_max_r = round(max(0.0, max_gain / r_unit), 2)
+                trk["peak_price"] = new_peak
+                trk["max_r"] = new_max_r
+
+                for ct in self.closed_trades:
+                    if ct["trade_no"] == trk["trade_no"] and ct["symbol"] == sym:
+                        ct["peak_price"] = new_peak
+                        ct["max_r"] = new_max_r
+                        update_journal_peak_in_csv(
+                            ct["date"], sym, ct["entry_time"], ct["contract"], new_peak, new_max_r
+                        )
+                        push_trade_to_google_sheet(ct, action="UPDATE_PEAK")
+                        break
 
     def save_active_positions_state(self):
         os.makedirs(os.path.dirname(ACTIVE_STATE_FILE), exist_ok=True)
@@ -1909,8 +1972,9 @@ class IntradayV3Engine:
                 try:
                     with self.pos_lock:
                         opt_keys = [p["instrument_key"] for p in self.active_positions.values()]
+                        trk_keys = [t["instrument_key"] for t in self.post_exit_trackers.values() if t.get("instrument_key")]
                     spot_keys = [cfg["spot_key"] for cfg in INDICES.values() if cfg.get("spot_key")]
-                    all_live_keys = list(dict.fromkeys(opt_keys + spot_keys))
+                    all_live_keys = list(dict.fromkeys(opt_keys + trk_keys + spot_keys))
 
                     quotes = fetch_ltp_quote(all_live_keys)
                     if quotes:
@@ -1929,6 +1993,9 @@ class IntradayV3Engine:
                                     pos["last_ltp"] = float(q_opt["last_price"])
                                 sp_val = self.latest_spot_ltp.get(pos["symbol"])
                                 self._update_peak_and_spot_1r_shift(pos, pos["last_ltp"], sp_val)
+
+                        # Update post-exit peaks for closed trades until next entry in same symbol
+                        self._update_post_exit_peaks(quotes)
 
                     self.render_live_dashboard(datetime.now(IST).strftime("%H:%M"))
                 except Exception:
@@ -1971,6 +2038,19 @@ class IntradayV3Engine:
         self.day_pnl = round(self.day_pnl + net_pnl, 2)
         peak_px = float(pos.get("peak_price", max(pos["entry_price"], ltp)))
         max_r = float(pos.get("max_r", 0.0))
+
+        # Start post-exit peak tracking for this symbol until next CE/PE/FUT entry
+        with self.pos_lock:
+            self.post_exit_trackers[idx] = {
+                "trade_no": pos["trade_no"],
+                "symbol": idx,
+                "instrument_key": pos["instrument_key"],
+                "tx_side": pos["tx_side"],
+                "entry_price": float(pos["entry_price"]),
+                "r_unit": float(pos.get("r_unit", 1.0)),
+                "peak_price": peak_px,
+                "max_r": max_r,
+            }
 
         exit_time_str = now_ist.strftime("%H:%M:%S")
         journal_entry = {
@@ -2039,7 +2119,6 @@ class IntradayV3Engine:
         df_tf = build_resampled_tf_df(raw_df, tf_mins=tf_mins, warmup_df=warmup_df, with_1h_sentiment=is_mcx)
         self.latest_tf_dfs[idx] = df_tf
 
-        # Replay today's completed bars once after restart so active ARMs are recovered
         if idx not in self.replayed_today_symbols and not df_tf.empty:
             self.replayed_today_symbols.add(idx)
             if is_mcx:
@@ -2152,6 +2231,7 @@ class IntradayV3Engine:
                 self.trade_counter = max(self.trade_counter, len(self.closed_trades)) + 1
                 t_no = self.trade_counter
                 with self.pos_lock:
+                    self.post_exit_trackers.pop(idx, None)  # Stop previous trade's post-exit peak tracking
                     self.active_positions[pos_key] = {
                         "trade_no": t_no, "symbol": idx, "strategy_key": strat_key,
                         "type": "MCX_FUT", "instrument_key": inst_key, "spot_key": inst_key,
@@ -2218,6 +2298,7 @@ class IntradayV3Engine:
                 self.trade_counter = max(self.trade_counter, len(self.closed_trades)) + 1
                 t_no = self.trade_counter
                 with self.pos_lock:
+                    self.post_exit_trackers.pop(idx, None)  # Stop previous trade's post-exit peak tracking
                     self.active_positions[pos_key] = {
                         "trade_no": t_no, "symbol": idx, "strategy_key": strat_key,
                         "type": "INDEX_OPT", "instrument_key": inst_key, "spot_key": cfg["spot_key"],
@@ -2268,7 +2349,6 @@ class IntradayV3Engine:
             sp_sl = float(pos.get("spot_sl", 0.0))
             sp_tgt = float(pos.get("spot_target", 0.0))
 
-            # Pure Option B exit conditions (no premature NO_MOMENTUM exit)
             exit_reason = None
             if pos["type"] == "INDEX_OPT" and hhmm >= nse_exit_t:
                 exit_reason = "MUHURAT_EOD_EXIT" if self.session_sched.get("is_muhurat") else "EOD_EXIT_1515"
