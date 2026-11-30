@@ -1,13 +1,15 @@
 {
-  "brain_version": "v2026.11.25.0522",
-  "driver_gear": 1,
+  "brain_version": "v2026.11.30.2335",
+  "target_session_date": "2026-12-01",
+  "is_expiry_day": true,
+  "driver_gear": 2,
   "capital_per_trade": 25000.0,
   "mcx_capital_per_trade": 150000.0,
   "max_daily_loss_inr": 3750.0,
-  "index_max_risk_inr": 1062.5,
+  "index_max_risk_inr": 1250.0,
   "mcx_max_risk_inr": 3750.0,
-  "min_fuel_score": 45.0,
-  "expiry_slope_fuel_score": 32.0,
+  "min_fuel_score": 44.0,
+  "expiry_slope_fuel_score": 31.0,
   "expiry_slope_start": "13:45",
   "expiry_slope_end": "14:45",
   "expiry_strike_offset": 0,
@@ -39,11 +41,21 @@
     "GOLD": {
       "min_fuel": 48.0,
       "cooldown": false
+    },
+    "NATURALGAS": {
+      "min_fuel": 44.0,
+      "cooldown": false
+    },
+    "NIFTY": {
+      "min_fuel": 44.0,
+      "cooldown": false
+    },
+    "MIDCPNIFTY": {
+      "min_fuel": 44.0,
+      "cooldown": false
     }
   },
-  "target_session_date": "2026-11-26",
-  "is_expiry_day": false,
-  "last_lesson": "Drawdown Shield -> Downshift Gear 1 (PF 0.29)",
+  "last_lesson": "High Precision -> Upshift Gear 2 (PF 857.86)",
   "sl_buffer_mult": 0.12,
   "last_tuned": "2026-11-21 16:52 IST",
   "event_mode": false,
