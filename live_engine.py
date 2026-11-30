@@ -59,7 +59,7 @@ MARU_MAX_ARM_BARS = 30          # 30 x 5m bars (2.5 hrs) for Index Options
 MARU_RRR_TARGET = 2.00          # Fixed 1:2 Target on Spot (1R -> Cost-to-Cost)
 OPTION_PROFIT_LOCK_PCT = 0.50   # Lock profit if real option rallies +50%
 
-# Strategy 2 (MCX Mini Futures - 15m): Pure 3-Step VWAP + 1H Sentiment Filter
+# Strategy 2 (MCX Mini Futures - 15m): Pure 3-Step VWAP + 1H Sentiment Filter (Immediate Entry on Rejection Close)
 MCX_MAX_ARM_BARS = 12           # 12 x 15m bars (3 hrs) for MCX Mini Futures
 MCX_VWAP_TOUCH_TOL_PCT = 0.0003 # 0.03% Pullback touch tolerance near VWAP
 MCX_MAX_FUT_RISK_PCT = 0.0085   # Max 0.85% Futures SL cap (blocks oversized candles)
@@ -75,6 +75,13 @@ LOCK_FILE = "live_journal/engine.lock"
 JOURNAL_FIELDNAMES = [
     "trade_no", "date", "entry_time", "exit_time", "symbol", "contract", "side",
     "qty", "pnl_units", "entry_price", "exit_price", "peak_price", "max_r",
+    "points", "sl", "target", "exit_reason",
+    "gross_pnl", "brokerage", "taxes_other", "charges", "pnl", "day_pnl", "setup",
+]
+
+LEGACY_22_FIELDNAMES = [
+    "trade_no", "date", "entry_time", "exit_time", "symbol", "contract", "side",
+    "qty", "pnl_units", "entry_price", "exit_price",
     "points", "sl", "target", "exit_reason",
     "gross_pnl", "brokerage", "taxes_other", "charges", "pnl", "day_pnl", "setup",
 ]
@@ -112,6 +119,24 @@ def round_to_tick(price: float, tick_size: float) -> float:
 def calc_pct_buffer(price: float, tick_size: float = 0.05) -> float:
     raw_buf = abs(float(price)) * ENTRY_BUFFER_PCT
     return max(round_to_tick(raw_buf, tick_size), tick_size * 2)
+
+
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        if val is None or str(val).strip() == "":
+            return default
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_int(val, default: int = 0) -> int:
+    try:
+        if val is None or str(val).strip() == "":
+            return default
+        return int(float(val))
+    except (ValueError, TypeError):
+        return default
 
 
 def is_scheduled_handover_window(now_ist: datetime) -> bool:
@@ -252,6 +277,35 @@ def _normalize_time_str(val) -> str:
     return s[:8]
 
 
+def _read_journal_rows_safely(filepath: str) -> list:
+    """Reads trade_journal.csv safely even if older rows had 22 columns (without peak_price/max_r)."""
+    if not os.path.isfile(filepath):
+        return []
+    out = []
+    try:
+        with open(filepath, mode="r", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+            if not header:
+                return []
+            for raw_row in reader:
+                if not raw_row or len(raw_row) < 15:
+                    continue
+                if len(raw_row) == 22:
+                    r = dict(zip(LEGACY_22_FIELDNAMES, raw_row))
+                    r["peak_price"] = max(_safe_float(r.get("entry_price")), _safe_float(r.get("exit_price")))
+                    r["max_r"] = 0.0
+                else:
+                    r = {
+                        JOURNAL_FIELDNAMES[i]: (raw_row[i] if i < len(raw_row) else "")
+                        for i in range(len(JOURNAL_FIELDNAMES))
+                    }
+                out.append(r)
+    except Exception as e:
+        log.warning(f"Journal CSV read warning: {e}")
+    return out
+
+
 def push_trade_to_google_sheet(trade_row: dict, action: str = "LOG_TRADE"):
     if not GSHEET_WEBHOOK_URL:
         return
@@ -272,24 +326,49 @@ def push_trade_to_google_sheet(trade_row: dict, action: str = "LOG_TRADE"):
                 log.warning(f"[GSHEET] Sync warning ({action}): {e}")
 
 
+def sync_active_positions_to_google_sheet(positions_dict: dict):
+    if not GSHEET_WEBHOOK_URL:
+        return
+    try:
+        requests.post(
+            GSHEET_WEBHOOK_URL,
+            json={"action": "SYNC_ACTIVE", "positions": positions_dict},
+            timeout=10,
+        )
+    except Exception as e:
+        log.warning(f"[GSHEET ACTIVE] Sync warning: {e}")
+
+
+def fetch_active_positions_from_google_sheet() -> dict:
+    if not GSHEET_WEBHOOK_URL:
+        return {}
+    try:
+        res = requests.get(GSHEET_WEBHOOK_URL, params={"action": "GET_ACTIVE"}, timeout=12)
+        if res.status_code == 200 and res.text.strip():
+            data = res.json()
+            if isinstance(data, dict) and isinstance(data.get("positions"), dict):
+                return data["positions"]
+    except Exception as e:
+        log.warning(f"[GSHEET ACTIVE] Restore warning: {e}")
+    return {}
+
+
 def update_journal_peak_in_csv(date_str: str, symbol: str, entry_time: str, contract: str, new_peak: float, new_max_r: float):
     if not os.path.isfile(JOURNAL_FILE):
         return
     try:
-        rows = []
+        rows = _read_journal_rows_safely(JOURNAL_FILE)
         updated = False
-        with open(JOURNAL_FILE, mode="r", encoding="utf-8") as f:
-            for r in csv.DictReader(f):
-                if (
-                    _normalize_date_str(r.get("date")) == date_str
-                    and str(r.get("symbol", "")).strip().upper() == symbol
-                    and _normalize_time_str(r.get("entry_time"))[:5] == entry_time[:5]
-                    and str(r.get("contract", "")).strip() == str(contract).strip()
-                ):
-                    r["peak_price"] = round(new_peak, 2)
-                    r["max_r"] = round(new_max_r, 2)
-                    updated = True
-                rows.append(r)
+        for r in rows:
+            if (
+                _normalize_date_str(r.get("date")) == date_str
+                and str(r.get("symbol", "")).strip().upper() == symbol
+                and _normalize_time_str(r.get("entry_time"))[:5] == entry_time[:5]
+                and str(r.get("contract", "")).strip() == str(contract).strip()
+            ):
+                r["peak_price"] = round(new_peak, 2)
+                r["max_r"] = round(new_max_r, 2)
+                updated = True
         if updated:
             with open(JOURNAL_FILE, mode="w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=JOURNAL_FIELDNAMES)
@@ -304,7 +383,11 @@ def restore_journal_from_google_sheet():
     if not GSHEET_WEBHOOK_URL:
         return
     try:
-        resp = requests.get(GSHEET_WEBHOOK_URL, params={"action": "GET_TRADES"}, timeout=15).json()
+        res = requests.get(GSHEET_WEBHOOK_URL, params={"action": "GET_TRADES"}, timeout=15)
+        if res.status_code != 200 or not res.text.strip():
+            log.info("[GSHEET RESTORE] Empty response from Google Sheets.")
+            return
+        resp = res.json()
         sheet_trades = resp.get("trades", []) if isinstance(resp, dict) else (resp if isinstance(resp, list) else [])
         if not sheet_trades:
             log.info("[GSHEET RESTORE] No rows returned from Google Sheets.")
@@ -314,26 +397,24 @@ def restore_journal_from_google_sheet():
         existing_rows = []
         seen_keys = set()
 
-        if os.path.isfile(JOURNAL_FILE):
-            with open(JOURNAL_FILE, mode="r", encoding="utf-8") as f:
-                for r in csv.DictReader(f):
-                    d_str = _normalize_date_str(r.get("date"))
-                    sym = str(r.get("symbol", "")).strip().upper()
-                    e_time = _normalize_time_str(r.get("entry_time"))[:5]
-                    contract = str(r.get("contract", "")).strip()
-                    key = (d_str, sym, e_time, contract)
-                    seen_keys.add(key)
-                    r["date"] = d_str
-                    r["entry_time"] = _normalize_time_str(r.get("entry_time"))
-                    r["exit_time"] = _normalize_time_str(r.get("exit_time"))
-                    existing_rows.append(r)
+        for r in _read_journal_rows_safely(JOURNAL_FILE):
+            d_str = _normalize_date_str(r.get("date"))
+            sym = str(r.get("symbol", "")).strip().upper()
+            e_time = _normalize_time_str(r.get("entry_time"))[:5]
+            contract = str(r.get("contract", "")).strip()
+            key = (d_str, sym, e_time, contract)
+            seen_keys.add(key)
+            r["date"] = d_str
+            r["entry_time"] = _normalize_time_str(r.get("entry_time"))
+            r["exit_time"] = _normalize_time_str(r.get("exit_time"))
+            existing_rows.append(r)
 
         added_count = 0
         for st in sheet_trades:
             d_str = _normalize_date_str(st.get("date"))
             if not d_str:
                 continue
-            t_no = int(float(st.get("trade_no", 0) or 0))
+            t_no = _safe_int(st.get("trade_no"), 0)
             sym = str(st.get("symbol", "")).strip().upper()
             contract = str(st.get("contract", "")).strip()
             e_time = _normalize_time_str(st.get("entry_time"))
@@ -343,33 +424,33 @@ def restore_journal_from_google_sheet():
                 continue
             seen_keys.add(key)
 
-            qty_v = int(float(st.get("qty", 0) or 0))
-            units_v = int(float(st.get("pnl_units") or qty_v))
-            ep_v = float(st.get("entry_price", 0.0) or 0.0)
-            xp_v = float(st.get("exit_price", 0.0) or 0.0)
+            qty_v = _safe_int(st.get("qty"), 0)
+            units_v = _safe_int(st.get("pnl_units"), qty_v)
+            ep_v = _safe_float(st.get("entry_price"), 0.0)
+            xp_v = _safe_float(st.get("exit_price"), 0.0)
             clean_row = {
                 "trade_no": t_no, "date": d_str, "entry_time": e_time, "exit_time": x_time,
                 "symbol": sym, "contract": contract,
                 "side": str(st.get("side", "")).strip(), "qty": qty_v, "pnl_units": units_v,
                 "entry_price": ep_v, "exit_price": xp_v,
-                "peak_price": float(st.get("peak_price") or max(ep_v, xp_v)),
-                "max_r": float(st.get("max_r", 0.0) or 0.0),
-                "points": float(st.get("points", 0.0) or 0.0),
-                "sl": float(st.get("sl", 0.0) or 0.0), "target": float(st.get("target", 0.0) or 0.0),
+                "peak_price": _safe_float(st.get("peak_price"), max(ep_v, xp_v)),
+                "max_r": _safe_float(st.get("max_r"), 0.0),
+                "points": _safe_float(st.get("points"), 0.0),
+                "sl": _safe_float(st.get("sl"), 0.0), "target": _safe_float(st.get("target"), 0.0),
                 "exit_reason": str(st.get("exit_reason", "")).strip(),
-                "gross_pnl": float(st.get("gross_pnl", 0.0) or 0.0),
-                "brokerage": float(st.get("brokerage", 0.0) or 0.0),
-                "taxes_other": float(st.get("taxes_other", 0.0) or 0.0),
-                "charges": float(st.get("charges", 0.0) or 0.0),
-                "pnl": float(st.get("pnl", 0.0) or 0.0),
-                "day_pnl": float(st.get("day_pnl", 0.0) or 0.0),
+                "gross_pnl": _safe_float(st.get("gross_pnl"), 0.0),
+                "brokerage": _safe_float(st.get("brokerage"), 0.0),
+                "taxes_other": _safe_float(st.get("taxes_other"), 0.0),
+                "charges": _safe_float(st.get("charges"), 0.0),
+                "pnl": _safe_float(st.get("pnl"), 0.0),
+                "day_pnl": _safe_float(st.get("day_pnl"), 0.0),
                 "setup": str(st.get("setup", "")).strip(),
             }
             existing_rows.append(clean_row)
             added_count += 1
 
         if added_count > 0 or existing_rows:
-            existing_rows.sort(key=lambda r: (_normalize_date_str(r.get("date")), _normalize_time_str(r.get("entry_time")), int(float(r.get("trade_no", 0) or 0))))
+            existing_rows.sort(key=lambda r: (_normalize_date_str(r.get("date")), _normalize_time_str(r.get("entry_time")), _safe_int(r.get("trade_no"), 0)))
             with open(JOURNAL_FILE, mode="w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=JOURNAL_FIELDNAMES)
                 writer.writeheader()
@@ -570,13 +651,14 @@ def fetch_exact_trade_charges(instrument_key: str, buy_price: float, sell_price:
 
 def record_trade_journal(row: dict):
     os.makedirs(os.path.dirname(JOURNAL_FILE), exist_ok=True)
-    file_exists = os.path.isfile(JOURNAL_FILE)
+    existing_rows = _read_journal_rows_safely(JOURNAL_FILE)
+    existing_rows.append(row)
     try:
-        with open(JOURNAL_FILE, mode="a", newline="", encoding="utf-8") as f:
+        with open(JOURNAL_FILE, mode="w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=JOURNAL_FIELDNAMES)
-            if not file_exists:
-                writer.writeheader()
-            writer.writerow(row)
+            writer.writeheader()
+            for r in existing_rows:
+                writer.writerow({k: r.get(k, "") for k in JOURNAL_FIELDNAMES})
         log.info(
             f"[JOURNAL] Saved #{row['trade_no']} [{row['setup']}]: {row['contract']} "
             f"Peak ₹{row['peak_price']:.2f} (1:{row['max_r']:.1f}R) | Net PnL ₹{row['pnl']:+.2f}"
@@ -1134,16 +1216,17 @@ class FiveMinVwapReversalStrategy:
 
 class FifteenMinMcxVwapSentimentStrategy:
     """
-    Validated 15-Minute MCX Mini Futures Strategy (No Warmup Delay):
+    15-Minute MCX Mini Futures Strategy (Immediate Entry on VWAP Rejection Close):
       1. Step 1 (ARM): Strong 15m candle (body >= 45% range) crossing above/below VWAP.
-      2. Step 2 (Pullback): Strictly AFTER the ARM bar, waits up to 12 x 15m bars for pullback to VWAP.
-      3. Step 3 (Rejection + 1H Sentiment): Rejection wick aligned with causal 1H EMA-20 + 1H VWAP slope sentiment
-         (+1 BUY / -1 SELL) and SL <= 0.85% max risk cap.
+      2. Step 2 (Pullback Rejection at VWAP): Strictly AFTER the ARM bar, waits up to 12 x 15m bars
+         for a rejection wick near/sweeping VWAP aligned with 1H Sentiment (+1 BUY / -1 SELL).
+      3. Step 3 (Immediate Entry + Candle High/Low Buffer SL): Enters immediately upon the close
+         of the rejection candle without waiting for next-bar high/low breakout; places SL at
+         rejection candle Low - buffer (BUY) or High + buffer (SELL) within 0.85% max risk cap.
     """
 
     def __init__(self):
         self.armed_setup = {}
-        self.pending_entry = {}
         self.last_eval_bar_ts = {}
 
     def _is_strong_buy_arm(self, bar: pd.Series, buf: float) -> bool:
@@ -1208,37 +1291,6 @@ class FifteenMinMcxVwapSentimentStrategy:
         if df_15m.empty or len(df_15m) < 2:
             return {"action": "NONE", "status": "SCAN 15M MCX"}
 
-        pend = self.pending_entry.get(idx)
-        if pend is not None and not has_open_position:
-            if pend["side"] == "CE":
-                if live_fut <= pend["spot_sl"]:
-                    self.pending_entry[idx] = None
-                    pend = None
-                elif live_fut >= pend["spot_entry"]:
-                    self.pending_entry[idx] = None
-                    self.armed_setup[idx] = None
-                    return {
-                        "action": "ENTER", "side": "CE", "setup": "15M_MCX_BUY",
-                        "arm_time": pend["arm_time"], "entry_candle_time": pend["candle_time"],
-                        "spot_entry": pend["spot_entry"], "spot_sl": pend["spot_sl"],
-                        "spot_target": pend["spot_target"], "spot_risk": pend["spot_risk"],
-                        "status": f"ENTER BUY@{pend['spot_entry']}",
-                    }
-            elif pend["side"] == "PE":
-                if live_fut >= pend["spot_sl"]:
-                    self.pending_entry[idx] = None
-                    pend = None
-                elif live_fut <= pend["spot_entry"]:
-                    self.pending_entry[idx] = None
-                    self.armed_setup[idx] = None
-                    return {
-                        "action": "ENTER", "side": "PE", "setup": "15M_MCX_SELL",
-                        "arm_time": pend["arm_time"], "entry_candle_time": pend["candle_time"],
-                        "spot_entry": pend["spot_entry"], "spot_sl": pend["spot_sl"],
-                        "spot_target": pend["spot_target"], "spot_risk": pend["spot_risk"],
-                        "status": f"ENTER SELL@{pend['spot_entry']}",
-                    }
-
         closed_bar = df_15m.iloc[-2]
         bar_ts = str(closed_bar["timestamp"])
         bar_hhmm = closed_bar["timestamp"].strftime("%H:%M")
@@ -1247,7 +1299,6 @@ class FifteenMinMcxVwapSentimentStrategy:
 
         if is_whipsaw:
             self.armed_setup[idx] = None
-            self.pending_entry[idx] = None
             return {"action": "NONE", "status": whipsaw_lbl or "CHOP_15M"}
 
         if self.last_eval_bar_ts.get(idx) != bar_ts:
@@ -1263,49 +1314,53 @@ class FifteenMinMcxVwapSentimentStrategy:
                 arm["bars_elapsed"] += 1
                 if arm["bars_elapsed"] > MCX_MAX_ARM_BARS or (arm["side"] == "CE" and close_px < vwap_px - 2.0 * bar_buf) or (arm["side"] == "PE" and close_px > vwap_px + 2.0 * bar_buf):
                     self.armed_setup[idx] = None
-                    self.pending_entry[idx] = None
                     arm = None
 
             just_armed = False
             if self._is_strong_buy_arm(closed_bar, bar_buf) and (arm is None or arm["side"] == "PE"):
-                self.pending_entry[idx] = None
                 arm = {"side": "CE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts, "bars_elapsed": 0}
                 self.armed_setup[idx] = arm
                 just_armed = True
             elif self._is_strong_sell_arm(closed_bar, bar_buf) and (arm is None or arm["side"] == "CE"):
-                self.pending_entry[idx] = None
                 arm = {"side": "PE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts, "bars_elapsed": 0}
                 self.armed_setup[idx] = arm
                 just_armed = True
 
+            # Immediate entry upon VWAP rejection candle close (SL at candle Low - buf / High + buf)
             if arm is not None and not just_armed and not has_open_position and arm["arm_bar_ts"] != bar_ts:
                 if arm["side"] == "CE" and self._is_buy_pullback_rejection(closed_bar, bar_buf) and sent_now == 1:
-                    sp_entry = round_to_tick(high_px + bar_buf, tick_size)
+                    sp_entry = round_to_tick(live_fut, tick_size)
                     sp_sl = round_to_tick(low_px - bar_buf, tick_size)
                     sp_risk = round(sp_entry - sp_sl, 2)
                     if sp_risk > 0 and (sp_risk / sp_entry) <= MCX_MAX_FUT_RISK_PCT:
                         sp_tgt = round_to_tick(sp_entry + (MARU_RRR_TARGET * sp_risk), tick_size)
-                        self.pending_entry[idx] = {
-                            "side": "CE", "arm_time": arm["arm_time"], "candle_time": bar_hhmm,
-                            "spot_entry": sp_entry, "spot_sl": sp_sl, "spot_target": sp_tgt, "spot_risk": sp_risk,
+                        arm_t = arm["arm_time"]
+                        self.armed_setup[idx] = None
+                        return {
+                            "action": "ENTER", "side": "CE", "setup": "15M_MCX_BUY",
+                            "arm_time": arm_t, "entry_candle_time": bar_hhmm,
+                            "spot_entry": sp_entry, "spot_sl": sp_sl,
+                            "spot_target": sp_tgt, "spot_risk": sp_risk,
+                            "status": f"ENTER BUY@{sp_entry}",
                         }
                 elif arm["side"] == "PE" and self._is_sell_pullback_rejection(closed_bar, bar_buf) and sent_now == -1:
-                    sp_entry = round_to_tick(low_px - bar_buf, tick_size)
+                    sp_entry = round_to_tick(live_fut, tick_size)
                     sp_sl = round_to_tick(high_px + bar_buf, tick_size)
                     sp_risk = round(sp_sl - sp_entry, 2)
                     if sp_risk > 0 and (sp_risk / sp_entry) <= MCX_MAX_FUT_RISK_PCT:
                         sp_tgt = round_to_tick(sp_entry - (MARU_RRR_TARGET * sp_risk), tick_size)
-                        self.pending_entry[idx] = {
-                            "side": "PE", "arm_time": arm["arm_time"], "candle_time": bar_hhmm,
-                            "spot_entry": sp_entry, "spot_sl": sp_sl, "spot_target": sp_tgt, "spot_risk": sp_risk,
+                        arm_t = arm["arm_time"]
+                        self.armed_setup[idx] = None
+                        return {
+                            "action": "ENTER", "side": "PE", "setup": "15M_MCX_SELL",
+                            "arm_time": arm_t, "entry_candle_time": bar_hhmm,
+                            "spot_entry": sp_entry, "spot_sl": sp_sl,
+                            "spot_target": sp_tgt, "spot_risk": sp_risk,
+                            "status": f"ENTER SELL@{sp_entry}",
                         }
 
-        pend_now = self.pending_entry.get(idx)
         arm_now = self.armed_setup.get(idx)
-        if pend_now:
-            side_lbl = "BUY" if pend_now["side"] == "CE" else "SELL"
-            st = f"PEND {side_lbl}@{pend_now['spot_entry']}"
-        elif arm_now:
+        if arm_now:
             side_lbl = "BUY" if arm_now["side"] == "CE" else "SELL"
             st = f"ARM {side_lbl}@{arm_now['arm_time']} [{sent_tag}]"
         else:
@@ -1341,7 +1396,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED ENGINE (OPTION B + POST-EXIT PEAK MONITOR UNTIL NEXT ENTRY)
+# 6. UNIFIED ENGINE (OPTION B + CLOUD SYNC + HISTORICAL SL GUARD)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1357,7 +1412,7 @@ class IntradayV3Engine:
         self.last_exit_ts = {}
         self.last_exit_candle_ts = {}
         self.active_positions = {}
-        self.post_exit_trackers = {}  # Tracks post-exit peak price & max_r until next trade in same symbol
+        self.post_exit_trackers = {}
         self.pos_lock = threading.Lock()
 
         self.closed_trades = []
@@ -1368,7 +1423,6 @@ class IntradayV3Engine:
         self.latest_tf_dfs = {}
         self.latest_spot_ltp = {}
 
-        # Classic Single Pinned Dashboard
         self.dashboard_msg_id = load_saved_dashboard_id()
         self.dashboard_pulse = False
         self.dashboard_lock = threading.Lock()
@@ -1454,9 +1508,9 @@ class IntradayV3Engine:
                 if sp_gain >= sp_risk:
                     pos["spot_sl"] = sp_entry
                     pos["trail_stage"] = "1R COST-TO-COST"
+                    self.save_active_positions_state()
 
     def _update_post_exit_peaks(self, quotes: dict):
-        """Monitors post-exit peak price & max R for closed trades until the next entry in that same symbol."""
         if not quotes:
             return
         with self.pos_lock:
@@ -1505,17 +1559,70 @@ class IntradayV3Engine:
                 json.dump(serializable, f, indent=2)
         except Exception as e:
             log.warning(f"Active positions save error: {e}")
+        sync_active_positions_to_google_sheet(serializable)
+
+    def _check_historical_1m_breach_while_offline(self, pos: dict, today_str: str) -> tuple:
+        """Checks 1m intraday candles since entry_time so missed SL/Target hits during bot downtime are caught accurately."""
+        sp_key = pos.get("spot_key", "")
+        entry_t_str = str(pos.get("entry_time", "")).strip()
+        if not sp_key or not entry_t_str:
+            return None, None
+        try:
+            df_1m = fetch_intraday_candles(sp_key, 1)
+            if df_1m.empty:
+                return None, None
+            entry_dt = datetime.strptime(f"{today_str} {entry_t_str[:8]}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+            sub = df_1m[df_1m["timestamp"] >= entry_dt]
+            if sub.empty:
+                return None, None
+
+            is_ce_dir = pos["side"] == "CE"
+            sp_entry = float(pos.get("spot_entry", 0.0))
+            sp_risk = float(pos.get("spot_risk", 0.0))
+            sp_sl = float(pos.get("spot_sl", 0.0))
+            sp_tgt = float(pos.get("spot_target", 0.0))
+            trailed = bool(pos.get("trail_stage"))
+
+            for _, bar in sub.iterrows():
+                bh = float(bar["high"])
+                bl = float(bar["low"])
+                if not trailed and sp_entry > 0 and sp_risk > 0:
+                    if (is_ce_dir and bh >= sp_entry + sp_risk) or (not is_ce_dir and bl <= sp_entry - sp_risk):
+                        sp_sl = sp_entry
+                        trailed = True
+                        pos["spot_sl"] = sp_entry
+                        pos["trail_stage"] = "1R COST-TO-COST"
+
+                if sp_sl > 0 and ((is_ce_dir and bl <= sp_sl) or (not is_ce_dir and bh >= sp_sl)):
+                    reason = "SPOT_COST_TO_COST_SL" if trailed else "SPOT_SL_HIT"
+                    return reason, sp_sl
+                if sp_tgt > 0 and ((is_ce_dir and bh >= sp_tgt) or (not is_ce_dir and bl <= sp_tgt)):
+                    return "SPOT_TARGET_1_2_HIT", sp_tgt
+        except Exception:
+            pass
+        return None, None
 
     def load_active_positions_state(self):
-        if not os.path.isfile(ACTIVE_STATE_FILE):
-            return
-        try:
-            with open(ACTIVE_STATE_FILE, mode="r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not data:
-                return
+        data = {}
+        if os.path.isfile(ACTIVE_STATE_FILE):
+            try:
+                with open(ACTIVE_STATE_FILE, mode="r", encoding="utf-8") as f:
+                    data = json.load(f) or {}
+            except Exception as e:
+                log.warning(f"Local active positions read error: {e}")
 
+        cloud_data = fetch_active_positions_from_google_sheet()
+        if cloud_data:
+            for k, v in cloud_data.items():
+                if k not in data:
+                    data[k] = v
+
+        if not data:
+            return
+
+        try:
             now_ist = datetime.now(IST)
+            today_str = now_ist.strftime("%Y-%m-%d")
             inst_keys = [pos["instrument_key"] for pos in data.values() if pos.get("instrument_key")]
             spot_keys = [pos["spot_key"] for pos in data.values() if pos.get("spot_key")]
             live_quotes = fetch_ltp_quote(list(dict.fromkeys(inst_keys + spot_keys)))
@@ -1537,6 +1644,12 @@ class IntradayV3Engine:
 
                     self.active_positions[pos_key] = pos
                     self.trade_counter = max(self.trade_counter, int(pos.get("trade_no", 0)), len(self.closed_trades))
+
+                    hist_reason, hist_px = self._check_historical_1m_breach_while_offline(pos, today_str)
+                    if hist_reason:
+                        exit_px = hist_px if pos["type"] == "MCX_FUT" else curr_ltp
+                        immediate_exits.append((pos_key, exit_px, hist_reason))
+                        continue
 
                     is_ce_dir = pos["side"] == "CE"
                     sp_sl = float(pos.get("spot_sl", 0.0))
@@ -1570,42 +1683,41 @@ class IntradayV3Engine:
             self.closed_trades = []
             self.day_pnl = 0.0
             seen_today = set()
-            with open(JOURNAL_FILE, mode="r", encoding="utf-8") as f:
-                for r in csv.DictReader(f):
-                    d_str = _normalize_date_str(r.get("date"))
-                    if d_str == today_str:
-                        sym = str(r.get("symbol", "")).strip().upper()
-                        e_time = _normalize_time_str(r.get("entry_time"))
-                        x_time = _normalize_time_str(r.get("exit_time"))
-                        contract = str(r.get("contract", "")).strip()
-                        dedup_k = (sym, e_time[:5], contract)
-                        if dedup_k in seen_today:
-                            continue
-                        seen_today.add(dedup_k)
+            for r in _read_journal_rows_safely(JOURNAL_FILE):
+                d_str = _normalize_date_str(r.get("date"))
+                if d_str == today_str:
+                    sym = str(r.get("symbol", "")).strip().upper()
+                    e_time = _normalize_time_str(r.get("entry_time"))
+                    x_time = _normalize_time_str(r.get("exit_time"))
+                    contract = str(r.get("contract", "")).strip()
+                    dedup_k = (sym, e_time[:5], contract)
+                    if dedup_k in seen_today:
+                        continue
+                    seen_today.add(dedup_k)
 
-                        pnl_val = float(r.get("pnl", 0.0))
-                        t_no = int(float(r.get("trade_no", len(self.closed_trades) + 1)))
-                        qty_v = int(float(r.get("qty", 0)))
-                        units_v = int(float(r.get("pnl_units") or qty_v))
-                        ep_v = float(r.get("entry_price", 0.0))
-                        xp_v = float(r.get("exit_price", 0.0))
-                        self.closed_trades.append({
-                            "trade_no": t_no, "date": d_str, "entry_time": e_time,
-                            "exit_time": x_time, "symbol": sym,
-                            "contract": contract, "side": str(r.get("side", "")).strip(),
-                            "qty": qty_v, "pnl_units": units_v,
-                            "entry_price": ep_v, "exit_price": xp_v,
-                            "peak_price": float(r.get("peak_price") or max(ep_v, xp_v)),
-                            "max_r": float(r.get("max_r", 0.0) or 0.0),
-                            "points": float(r.get("points", 0.0)),
-                            "sl": float(r.get("sl", 0.0)), "target": float(r.get("target", 0.0)),
-                            "exit_reason": r.get("exit_reason", ""), "gross_pnl": float(r.get("gross_pnl", 0.0)),
-                            "brokerage": float(r.get("brokerage", 0.0)), "taxes_other": float(r.get("taxes_other", 0.0)),
-                            "charges": float(r.get("charges", 0.0)), "pnl": pnl_val,
-                            "day_pnl": float(r.get("day_pnl", 0.0)), "setup": r.get("setup", ""),
-                        })
-                        self.day_pnl = round(self.day_pnl + pnl_val, 2)
-                        self.trade_counter = max(self.trade_counter, t_no)
+                    pnl_val = _safe_float(r.get("pnl"), 0.0)
+                    t_no = _safe_int(r.get("trade_no"), len(self.closed_trades) + 1)
+                    qty_v = _safe_int(r.get("qty"), 0)
+                    units_v = _safe_int(r.get("pnl_units"), qty_v)
+                    ep_v = _safe_float(r.get("entry_price"), 0.0)
+                    xp_v = _safe_float(r.get("exit_price"), 0.0)
+                    self.closed_trades.append({
+                        "trade_no": t_no, "date": d_str, "entry_time": e_time,
+                        "exit_time": x_time, "symbol": sym,
+                        "contract": contract, "side": str(r.get("side", "")).strip(),
+                        "qty": qty_v, "pnl_units": units_v,
+                        "entry_price": ep_v, "exit_price": xp_v,
+                        "peak_price": _safe_float(r.get("peak_price"), max(ep_v, xp_v)),
+                        "max_r": _safe_float(r.get("max_r"), 0.0),
+                        "points": _safe_float(r.get("points"), 0.0),
+                        "sl": _safe_float(r.get("sl"), 0.0), "target": _safe_float(r.get("target"), 0.0),
+                        "exit_reason": r.get("exit_reason", ""), "gross_pnl": _safe_float(r.get("gross_pnl"), 0.0),
+                        "brokerage": _safe_float(r.get("brokerage"), 0.0), "taxes_other": _safe_float(r.get("taxes_other"), 0.0),
+                        "charges": _safe_float(r.get("charges"), 0.0), "pnl": pnl_val,
+                        "day_pnl": _safe_float(r.get("day_pnl"), 0.0), "setup": r.get("setup", ""),
+                    })
+                    self.day_pnl = round(self.day_pnl + pnl_val, 2)
+                    self.trade_counter = max(self.trade_counter, t_no)
 
             self.closed_trades.sort(key=lambda x: (_normalize_time_str(x["entry_time"]), x["trade_no"]))
             for idx_n, tr in enumerate(self.closed_trades, start=1):
@@ -1813,21 +1925,16 @@ class IntradayV3Engine:
         curr_month_prefix = now_ist.strftime("%Y-%m")
 
         past_rows = []
-        if os.path.isfile(JOURNAL_FILE):
+        for r in _read_journal_rows_safely(JOURNAL_FILE):
             try:
-                with open(JOURNAL_FILE, mode="r", encoding="utf-8") as f:
-                    for r in csv.DictReader(f):
-                        try:
-                            d_str = _normalize_date_str(r.get("date"))
-                            if not d_str or d_str == today_str:
-                                continue
-                            d_obj = datetime.strptime(d_str, "%Y-%m-%d")
-                            y_iso, w_iso, _ = d_obj.isocalendar()
-                            past_rows.append({"date": d_str, "year": y_iso, "week": w_iso, "pnl": float(r.get("pnl", 0.0))})
-                        except Exception:
-                            continue
+                d_str = _normalize_date_str(r.get("date"))
+                if not d_str or d_str == today_str:
+                    continue
+                d_obj = datetime.strptime(d_str, "%Y-%m-%d")
+                y_iso, w_iso, _ = d_obj.isocalendar()
+                past_rows.append({"date": d_str, "year": y_iso, "week": w_iso, "pnl": _safe_float(r.get("pnl"), 0.0)})
             except Exception:
-                pass
+                continue
 
         today_fo = [t for t in self.closed_trades if t.get("symbol") in INDICES]
         d_tot = len(today_fo)
@@ -1994,7 +2101,6 @@ class IntradayV3Engine:
                                 sp_val = self.latest_spot_ltp.get(pos["symbol"])
                                 self._update_peak_and_spot_1r_shift(pos, pos["last_ltp"], sp_val)
 
-                        # Update post-exit peaks for closed trades until next entry in same symbol
                         self._update_post_exit_peaks(quotes)
 
                     self.render_live_dashboard(datetime.now(IST).strftime("%H:%M"))
@@ -2039,7 +2145,6 @@ class IntradayV3Engine:
         peak_px = float(pos.get("peak_price", max(pos["entry_price"], ltp)))
         max_r = float(pos.get("max_r", 0.0))
 
-        # Start post-exit peak tracking for this symbol until next CE/PE/FUT entry
         with self.pos_lock:
             self.post_exit_trackers[idx] = {
                 "trade_no": pos["trade_no"],
@@ -2132,7 +2237,6 @@ class IntradayV3Engine:
         if not in_window:
             if is_mcx:
                 self.vwap_mcx_15m.armed_setup[idx] = None
-                self.vwap_mcx_15m.pending_entry[idx] = None
             else:
                 self.vwap_maru_5m.armed_setup[idx] = None
                 self.vwap_maru_5m.pending_entry[idx] = None
@@ -2231,7 +2335,7 @@ class IntradayV3Engine:
                 self.trade_counter = max(self.trade_counter, len(self.closed_trades)) + 1
                 t_no = self.trade_counter
                 with self.pos_lock:
-                    self.post_exit_trackers.pop(idx, None)  # Stop previous trade's post-exit peak tracking
+                    self.post_exit_trackers.pop(idx, None)
                     self.active_positions[pos_key] = {
                         "trade_no": t_no, "symbol": idx, "strategy_key": strat_key,
                         "type": "MCX_FUT", "instrument_key": inst_key, "spot_key": inst_key,
@@ -2298,7 +2402,7 @@ class IntradayV3Engine:
                 self.trade_counter = max(self.trade_counter, len(self.closed_trades)) + 1
                 t_no = self.trade_counter
                 with self.pos_lock:
-                    self.post_exit_trackers.pop(idx, None)  # Stop previous trade's post-exit peak tracking
+                    self.post_exit_trackers.pop(idx, None)
                     self.active_positions[pos_key] = {
                         "trade_no": t_no, "symbol": idx, "strategy_key": strat_key,
                         "type": "INDEX_OPT", "instrument_key": inst_key, "spot_key": cfg["spot_key"],
@@ -2458,7 +2562,7 @@ class IntradayV3Engine:
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
             f"🧠 <b>Index Options:</b> 5M Spot VWAP Arm + Pullback Rejection (+50% Opt Lock, Pure SL/Tgt)\n"
-            f"🛢️ <b>MCX Mini Fut:</b> 15M 3-Step VWAP + 1H Sentiment Filter (0.85% SL Cap)"
+            f"🛢️ <b>MCX Mini Fut:</b> 15M 3-Step VWAP + 1H Sentiment Filter (Immediate Entry on VWAP Rejection Close)"
         )
         self.dashboard_msg_id = None
         self.start_heartbeat_thread()
