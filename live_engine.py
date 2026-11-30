@@ -21,7 +21,7 @@ except ImportError:
     HAS_UPSTOX_SDK = False
 
 # ==============================================================================
-# 1. CONFIGURATION & GOOGLE SHEETS SYNC (5M FUT-VWAP INDEX + 15M MCX MINI)
+# 1. CONFIGURATION & GOOGLE SHEETS SYNC (OPTION B: 5M INDEX SPOT + 15M MCX MINI)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -31,7 +31,7 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
     handlers=[logging.StreamHandler(sys.stdout)],
 )
-log = logging.getLogger("V3_INDEX_5M_MCX_15M_ENGINE")
+log = logging.getLogger("V3_INDEX_5M_SPOT_MCX_15M_ENGINE")
 
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -47,18 +47,16 @@ INDEX_EXIT_TIME = "15:15"
 MCX_WINDOWS = (("09:00", "22:15"),)
 MCX_EXIT_TIME = "23:15"
 
-REENTRY_COOLDOWN_SEC = 300
-WHIPSAW_COOLDOWN_SEC = 1800     # 30 min pause after 2 consecutive SLs on same symbol
+REENTRY_COOLDOWN_SEC = 60       # Allows natural re-entries on subsequent valid setups
 WHIPSAW_MAX_VWAP_FLIPS = 3      # >= 3 VWAP crosses in lookback window = Chop
 WHIPSAW_MIN_VWAP_SLOPE = 0.0006 # Minimum 0.06% VWAP slope over 6 bars to avoid flat chop
-NO_MOMENTUM_STALL_BARS = 3      # 3 closed bars with no progress + premium decay -> early exit
 STARTUP_WARMUP_SEC = 0          # No artificial startup delay
 DASHBOARD_PULSE_SEC = 10.0
 
-# Strategy 1 (Index Options - 5m Futures VWAP): Arm + Buffered VWAP Touch Rejection + 1:2 Target + +50% Option Lock
-ENTRY_BUFFER_PCT = 0.0003       # 0.03% buffer for Pullback Touch, Entry & SL
+# Strategy 1 (Index Options - 5m Spot Option B): Arm + Pullback Rejection + 1:2 Target + +50% Option Lock
+ENTRY_BUFFER_PCT = 0.0003       # 0.03% buffer for Spot Entry & SL
 MARU_MAX_ARM_BARS = 30          # 30 x 5m bars (2.5 hrs) for Index Options
-MARU_RRR_TARGET = 2.00          # Fixed 1:2 Target on Reference Future (1R -> Cost-to-Cost)
+MARU_RRR_TARGET = 2.00          # Fixed 1:2 Target on Spot (1R -> Cost-to-Cost)
 OPTION_PROFIT_LOCK_PCT = 0.50   # Lock profit if real option rallies +50%
 
 # Strategy 2 (MCX Mini Futures - 15m): Pure 3-Step VWAP + 1H Sentiment Filter
@@ -537,7 +535,7 @@ def record_trade_journal(row: dict):
 
 
 # ==============================================================================
-# 3. UPSTOX API HELPERS (MCX MASTER + INDEX FUTURES + OPTIONS)
+# 3. UPSTOX API HELPERS (MCX MASTER + FUTURES + OPTIONS)
 # ==============================================================================
 def load_upstox_mcx_master() -> list:
     global _MCX_BOD_CACHE
@@ -763,7 +761,7 @@ def fetch_option_chain(spot_key: str, expiry_date: str) -> list:
 
 
 # ==============================================================================
-# 4. TECHNICAL INDICATORS & 5M FUT-VWAP INDEX / 15M MCX VWAP STRATEGIES
+# 4. TECHNICAL INDICATORS & 5M SPOT (OPTION B) / 15M MCX VWAP STRATEGIES
 # ==============================================================================
 def add_full_indicators(df: pd.DataFrame, with_1h_sentiment: bool = False) -> pd.DataFrame:
     if df.empty:
@@ -848,7 +846,7 @@ def build_resampled_tf_df(df_1m: pd.DataFrame, tf_mins: int = 5, warmup_df: pd.D
 
 
 def is_vwap_whipsaw_chop(df_tf: pd.DataFrame, is_mcx_15m: bool = False) -> tuple:
-    min_bars = 5 if is_mcx_15m else 7
+    min_bars = 6 if is_mcx_15m else 8
     lookback = 6 if is_mcx_15m else 10
     if df_tf.empty or len(df_tf) < min_bars:
         return False, ""
@@ -863,7 +861,7 @@ def is_vwap_whipsaw_chop(df_tf: pd.DataFrame, is_mcx_15m: bool = False) -> tuple
         vwap_prev = float(sub["vwap"].iloc[-6])
         spot_ref = max(float(sub["close"].iloc[-1]), 1.0)
         vwap_move_pct = abs(vwap_now - vwap_prev) / spot_ref
-        if vwap_move_pct < WHIPSAW_MIN_VWAP_SLOPE and flips >= 2:
+        if vwap_move_pct < WHIPSAW_MIN_VWAP_SLOPE and flips >= 1:
             return True, "FLAT_VWAP_CHOP"
 
     return False, ""
@@ -871,11 +869,12 @@ def is_vwap_whipsaw_chop(df_tf: pd.DataFrame, is_mcx_15m: bool = False) -> tuple
 
 class FiveMinVwapReversalStrategy:
     """
-    5-Minute Index Futures Volume-VWAP Strategy (No Warmup + Buffered VWAP Pullback Touch):
-      1. Calculates true volume-weighted VWAP on Index Futures (NIFTY FUT, BANKNIFTY FUT, etc.).
-      2. Step 1 (ARM): Strong candle crossing above/below Futures VWAP.
-      3. Step 2 & 3 (Buffered Pullback + Rejection): Subsequent candle touches/dips into Futures VWAP
-         within 0.03% buffer (low <= vwap + buf for CE, high >= vwap - buf for PE) and prints a rejection wick.
+    Option B (Exact Match to High-Performing 5m Index Spot + Real Option Backtest):
+      1. Runs directly on Index Spot (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, SENSEX).
+      2. ARM on any VWAP cross bar (is_ce_arm / is_pe_arm).
+      3. Direct re-arming if a valid VWAP pullback rejection bar prints while flat.
+      4. Pullback + Rejection wick touching/sweeping VWAP within 0.03% buffer.
+      5. Spot-controlled 1:2 R:R target + 1R cost-to-cost SL shift + +50% real option profit lock.
     """
 
     def __init__(self):
@@ -884,30 +883,26 @@ class FiveMinVwapReversalStrategy:
         self.last_eval_bar_ts = {}
 
     def _is_ce_arm_candle(self, bar: pd.Series, buf: float) -> bool:
-        o, c, vwap = float(bar["open"]), float(bar["close"]), float(bar["vwap"])
-        body_ok = float(bar["body"]) >= 0.40 * max(float(bar["high"]) - float(bar["low"]), 0.01)
-        return body_ok and (o <= vwap + buf) and (c >= vwap + buf)
+        o, l, c, vwap = float(bar["open"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
+        return (o <= vwap or l <= vwap + buf) and (c >= vwap + buf)
 
     def _is_pe_arm_candle(self, bar: pd.Series, buf: float) -> bool:
-        o, c, vwap = float(bar["open"]), float(bar["close"]), float(bar["vwap"])
-        body_ok = float(bar["body"]) >= 0.40 * max(float(bar["high"]) - float(bar["low"]), 0.01)
-        return body_ok and (o >= vwap - buf) and (c <= vwap - buf)
+        o, h, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["close"]), float(bar["vwap"])
+        return (o >= vwap or h >= vwap - buf) and (c <= vwap - buf)
 
     def _is_ce_entry_candle(self, bar: pd.Series, buf: float) -> bool:
         if not (float(bar["lower_wick"]) > float(bar["upper_wick"])):
             return False
         o, l, c, vwap = float(bar["open"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
         blo, bhi = min(o, c), max(o, c)
-        # Buffered Futures VWAP pullback touch (l <= vwap + buf) and close above VWAP
-        return (l <= vwap + buf) and (bhi >= vwap - buf) and (blo >= vwap - 2.0 * buf) and (c > vwap)
+        return (l <= vwap + buf) and (bhi >= vwap - buf) and (blo >= vwap - 2.0 * buf)
 
     def _is_pe_entry_candle(self, bar: pd.Series, buf: float) -> bool:
         if not (float(bar["upper_wick"]) > float(bar["lower_wick"])):
             return False
         o, h, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["close"]), float(bar["vwap"])
         blo, bhi = min(o, c), max(o, c)
-        # Buffered Futures VWAP pullback touch (h >= vwap - buf) and close below VWAP
-        return (h >= vwap - buf) and (blo <= vwap + buf) and (bhi <= vwap + 2.0 * buf) and (c < vwap)
+        return (h >= vwap - buf) and (blo <= vwap + buf) and (bhi <= vwap + 2.0 * buf)
 
     def evaluate_spot_tick_and_5m_bars(
         self,
@@ -920,7 +915,7 @@ class FiveMinVwapReversalStrategy:
         tick_size: float = 0.05,
     ) -> dict:
         if df_5m.empty or len(df_5m) < 2:
-            return {"action": "NONE", "status": "SCAN 5M FUT"}
+            return {"action": "NONE", "status": "SCAN 5M SPOT"}
 
         pend = self.pending_entry.get(idx)
         if pend is not None and not has_open_position:
@@ -1004,7 +999,22 @@ class FiveMinVwapReversalStrategy:
                 self.armed_setup[idx] = arm
                 just_armed = True
 
-            if arm is not None and not just_armed and not has_open_position and arm["arm_bar_ts"] != bar_ts:
+            # Direct re-arming on valid pullback rejection bar (exact match to Option B backtest)
+            if arm is None and not just_armed and not has_open_position:
+                if self._is_ce_entry_candle(closed_bar, bar_buf) and close_px >= vwap_px:
+                    arm = {
+                        "side": "CE", "arm_time": bar_hhmm, "arm_bar_ts": "DIRECT",
+                        "arm_anchor_sl": round_to_tick(low_px - bar_buf, tick_size), "bars_elapsed": 0,
+                    }
+                    self.armed_setup[idx] = arm
+                elif self._is_pe_entry_candle(closed_bar, bar_buf) and close_px <= vwap_px:
+                    arm = {
+                        "side": "PE", "arm_time": bar_hhmm, "arm_bar_ts": "DIRECT",
+                        "arm_anchor_sl": round_to_tick(high_px + bar_buf, tick_size), "bars_elapsed": 0,
+                    }
+                    self.armed_setup[idx] = arm
+
+            if arm is not None and not has_open_position and arm["arm_bar_ts"] != bar_ts:
                 if arm["side"] == "CE" and self._is_ce_entry_candle(closed_bar, bar_buf):
                     sp_entry = round_to_tick(high_px + bar_buf, tick_size)
                     sp_sl = round_to_tick(low_px - bar_buf, tick_size)
@@ -1033,7 +1043,7 @@ class FiveMinVwapReversalStrategy:
         elif arm_now:
             st = f"ARMED {arm_now['side']}@{arm_now['arm_time']}"
         else:
-            st = "SCAN 5M FUT-VWAP"
+            st = "SCAN 5M SPOT"
         return {"action": "NONE", "status": st}
 
 
@@ -1221,7 +1231,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED ENGINE (5M FUT-VWAP INDEX OPTIONS + 15M MCX MINI FUTURES)
+# 6. UNIFIED ENGINE (OPTION B: 5M INDEX SPOT + 15M MCX MINI FUTURES)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1235,8 +1245,6 @@ class IntradayV3Engine:
 
         self.last_exit_ts = {}
         self.last_exit_candle_ts = {}
-        self.consec_losses = {idx: 0 for idx in INDICES}
-        self.whipsaw_pause_until = {idx: 0.0 for idx in INDICES}
         self.active_positions = {}
         self.pos_lock = threading.Lock()
 
@@ -1577,20 +1585,17 @@ class IntradayV3Engine:
         for idx, cfg in INDICES.items():
             fut_info = get_active_future_contract(idx)
             self.fut_contracts[idx] = fut_info
-            fut_ik = fut_info.get("instrument_key", "")
             if cfg["type"] == "MCX_FUT":
-                cfg["spot_key"] = fut_ik
-                cfg["fut_key"] = fut_ik
+                ik = fut_info.get("instrument_key", "")
+                cfg["spot_key"] = ik
                 cfg["lot_size"] = fut_info.get("lot_size", 1)
                 cfg["pnl_multiplier"] = fut_info.get("pnl_multiplier", cfg["lot_size"])
                 cfg["freeze_qty"] = fut_info.get("freeze_quantity", 10000)
                 cfg["tick_size"] = fut_info.get("tick_size", 0.05)
                 cfg["step"] = 0
-                if fut_ik:
-                    self.mcx_warmup_15m[idx] = fetch_historical_warmup_candles(fut_ik, 15, days_back=4)
+                if ik:
+                    self.mcx_warmup_15m[idx] = fetch_historical_warmup_candles(ik, 15, days_back=4)
             else:
-                # Use Index Future for true volume-weighted VWAP, keep spot_key for ATM strike selection
-                cfg["fut_key"] = fut_ik if fut_ik else cfg["spot_key"]
                 opt_specs = get_dynamic_option_specs(cfg["spot_key"])
                 self.expiries[idx] = opt_specs["expiries"]
                 cfg["lot_size"] = opt_specs["lot_size"]
@@ -1699,7 +1704,7 @@ class IntradayV3Engine:
                 pulse_dot = "🟢" if self.dashboard_pulse else "⚪"
                 status_header = f"{pulse_dot} <b>BOT LIVE</b>"
 
-            mode_badge = "<code>PAPER 5M-FUTVWAP • 15M-MCX</code>" if PAPER_MODE else "<code>LIVE 5M-FUTVWAP • 15M-MCX</code>"
+            mode_badge = "<code>PAPER 5M-SPOT • 15M-MCX</code>" if PAPER_MODE else "<code>LIVE 5M-SPOT • 15M-MCX</code>"
 
             with self.pos_lock:
                 active_snap = sorted(self.active_positions.values(), key=lambda x: x["trade_no"])
@@ -1749,7 +1754,7 @@ class IntradayV3Engine:
                     lines.extend([
                         f"• <b>#{pos['trade_no']} {pos['symbol']}</b> <code>{pos['strike']} {pos['display_side']}</code> (<code>{pos['qty']} Qty</code>){trail_tag}",
                         f"  In: <b>₹{pos['entry_price']:.2f}</b> ({pos['entry_time'][:5]}) → LTP: <b>₹{ltp:.2f}</b> | Peak: <b>₹{peak_px:.2f}</b> (<code>1:{max_r:.1f}R</code>) | Net: {p_icon} <b>₹{pnl:+,.2f}</b>",
-                        f"  Fut Ref: <code>{sp_now:.2f}</code> | Fut SL: <code>{sp_sl:.2f}</code> | Fut Tgt (1:2): <code>{sp_tgt:.2f}</code>",
+                        f"  Ref: <code>{sp_now:.2f}</code> | SL: <code>{sp_sl:.2f}</code> | Tgt (1:2): <code>{sp_tgt:.2f}</code>",
                     ])
 
             lines.extend(["", f"📒 <b>TODAY'S CLOSED TRADES</b>"])
@@ -1767,7 +1772,7 @@ class IntradayV3Engine:
             else:
                 lines.append("<i>No closed trades yet today.</i>")
 
-            lines.extend(["", f"📡 <b>INDICES FUT-VWAP LIVE (5m • 09:15-15:00)</b>"])
+            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m VWAP • 09:15-15:00)</b>"])
             for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
                 s = self.last_summaries.get(idx)
                 if s:
@@ -1802,15 +1807,15 @@ class IntradayV3Engine:
                 try:
                     with self.pos_lock:
                         opt_keys = [p["instrument_key"] for p in self.active_positions.values()]
-                    fut_keys = [cfg.get("fut_key") for cfg in INDICES.values() if cfg.get("fut_key")]
-                    all_live_keys = list(dict.fromkeys(opt_keys + fut_keys))
+                    spot_keys = [cfg["spot_key"] for cfg in INDICES.values() if cfg.get("spot_key")]
+                    all_live_keys = list(dict.fromkeys(opt_keys + spot_keys))
 
                     quotes = fetch_ltp_quote(all_live_keys)
                     if quotes:
                         for idx, cfg in INDICES.items():
-                            fk = cfg.get("fut_key")
-                            if fk and quotes.get(fk, {}).get("last_price"):
-                                ltp_val = float(quotes[fk]["last_price"])
+                            sk = cfg.get("spot_key")
+                            if sk and quotes.get(sk, {}).get("last_price"):
+                                ltp_val = float(quotes[sk]["last_price"])
                                 self.latest_spot_ltp[idx] = ltp_val
                                 if idx in self.last_summaries:
                                     self.last_summaries[idx]["spot"] = round(ltp_val, 2) if ltp_val < 1000 else int(round(ltp_val))
@@ -1861,15 +1866,6 @@ class IntradayV3Engine:
         ch_info = fetch_exact_trade_charges(pos["instrument_key"], buy_px, sell_px, int(eff_units), pos["type"])
         net_pnl = round(gross_pnl - ch_info["total"], 2)
 
-        if net_pnl < 0 and "SL" in exit_reason and "COST_TO_COST" not in exit_reason:
-            self.consec_losses[idx] = self.consec_losses.get(idx, 0) + 1
-            if self.consec_losses[idx] >= 2:
-                self.whipsaw_pause_until[idx] = time.time() + WHIPSAW_COOLDOWN_SEC
-                self.consec_losses[idx] = 0
-                log.warning(f"[WHIPSAW GUARD] {idx} hit 2 consecutive SLs. Pausing entries for 30 mins.")
-        elif net_pnl > 0:
-            self.consec_losses[idx] = 0
-
         self.day_pnl = round(self.day_pnl + net_pnl, 2)
         peak_px = float(pos.get("peak_price", max(pos["entry_price"], ltp)))
         max_r = float(pos.get("max_r", 0.0))
@@ -1897,8 +1893,6 @@ class IntradayV3Engine:
         self.render_live_dashboard(now_ist.strftime("%H:%M"))
 
     def can_trigger_strategy(self, idx: str, strat_key: str, curr_candle_ts: str) -> bool:
-        if time.time() < self.whipsaw_pause_until.get(idx, 0.0):
-            return False
         pos_key = f"{idx}__{strat_key}"
         with self.pos_lock:
             if pos_key in self.active_positions:
@@ -1911,17 +1905,14 @@ class IntradayV3Engine:
         return True
 
     # ==========================================================================
-    # UNIFIED EVALUATOR: 5M FUT-VWAP INDEX OPTIONS + 15M MCX MINI FUTURES
+    # UNIFIED EVALUATOR: OPTION B (5M INDEX SPOT + 15M MCX MINI FUTURES)
     # ==========================================================================
     def evaluate_instrument(self, idx: str, cfg: dict, now_ist: datetime):
         is_mcx = cfg["type"] == "MCX_FUT"
         tf_mins = int(cfg.get("tf_mins", 15 if is_mcx else 5))
 
-        # Use Futures key for true volume-weighted VWAP on both Indices and MCX
-        fut_key = cfg.get("fut_key") or cfg.get("spot_key", "")
-        raw_df = fetch_intraday_candles(fut_key, 1) if fut_key else pd.DataFrame()
-        if raw_df.empty and not is_mcx and cfg.get("spot_key"):
-            raw_df = fetch_intraday_candles(cfg["spot_key"], 1)
+        base_key = cfg.get("spot_key", "")
+        raw_df = fetch_intraday_candles(base_key, 1) if base_key else pd.DataFrame()
         if raw_df.empty:
             return None
 
@@ -1929,22 +1920,18 @@ class IntradayV3Engine:
         self.latest_dfs[idx] = df_1m
 
         curr_1m = df_1m.iloc[-1]
-        fut_now = float(curr_1m["close"])
-        self.latest_spot_ltp[idx] = fut_now
+        spot_now = float(curr_1m["close"])
+        self.latest_spot_ltp[idx] = spot_now
         vwap_1m = float(curr_1m["vwap"])
         atr14_1m = max(float(curr_1m["atr14"]), cfg.get("tick_size", 0.05) * 2)
         vol_ratio_1m = float(curr_1m["vol_ratio"])
 
         chain, active_expiry, is_today_exp = [], "", False
         pcr = 0.0
-        spot_for_atm = fut_now
         if not is_mcx:
             active_expiry, is_today_exp = self.get_smart_expiry(idx, now_ist)
             chain = fetch_option_chain(cfg["spot_key"], active_expiry)
             pcr = self.analyze_pcr(idx, chain)
-            q_spot = fetch_ltp_quote([cfg["spot_key"]]).get(cfg["spot_key"], {})
-            if q_spot.get("last_price"):
-                spot_for_atm = float(q_spot["last_price"])
 
         warmup_df = self.mcx_warmup_15m.get(idx) if is_mcx else None
         df_tf = build_resampled_tf_df(raw_df, tf_mins=tf_mins, warmup_df=warmup_df, with_1h_sentiment=is_mcx)
@@ -1965,7 +1952,7 @@ class IntradayV3Engine:
             st_lbl = f"ACTIVE({open_cnt}) | SLOT {slot_txt}" if open_cnt > 0 else f"SLOT {slot_txt}"
             return {
                 "idx": idx, "is_mcx": is_mcx,
-                "spot": round(fut_now, 2) if fut_now < 1000 else int(round(fut_now)),
+                "spot": round(spot_now, 2) if spot_now < 1000 else int(round(spot_now)),
                 "vwap": round(vwap_1m, 2) if vwap_1m < 1000 else int(round(vwap_1m)),
                 "pcr": pcr, "vol_ratio": vol_ratio_1m, "atr": round(atr14_1m, 1),
                 "short_status": st_lbl,
@@ -1979,7 +1966,7 @@ class IntradayV3Engine:
         if is_mcx:
             sig = self.vwap_mcx_15m.evaluate_fut_tick_and_15m_bars(
                 idx=idx,
-                live_fut=fut_now,
+                live_fut=spot_now,
                 df_15m=df_tf,
                 is_whipsaw=is_whipsaw,
                 whipsaw_lbl=whipsaw_lbl,
@@ -1989,7 +1976,7 @@ class IntradayV3Engine:
         else:
             sig = self.vwap_maru_5m.evaluate_spot_tick_and_5m_bars(
                 idx=idx,
-                live_spot=fut_now,
+                live_spot=spot_now,
                 df_5m=df_tf,
                 is_whipsaw=is_whipsaw,
                 whipsaw_lbl=whipsaw_lbl,
@@ -2002,8 +1989,7 @@ class IntradayV3Engine:
             if self.can_trigger_strategy(idx, strat_key, bar_ts):
                 self.dispatch_vwap_entry(
                     idx=idx, cfg=cfg, strat_key=strat_key, sig=sig,
-                    ref_fut_price=fut_now, atm_spot_price=spot_for_atm,
-                    chain=chain, now_ist=now_ist,
+                    spot_price=spot_now, chain=chain, now_ist=now_ist,
                 )
 
         with self.pos_lock:
@@ -2011,8 +1997,6 @@ class IntradayV3Engine:
 
         if sym_active:
             short_status = f"ACTIVE [{tf_mins}M]"
-        elif time.time() < self.whipsaw_pause_until.get(idx, 0.0):
-            short_status = "SL PAUSE 30M"
         elif is_whipsaw:
             short_status = whipsaw_lbl
         else:
@@ -2020,13 +2004,13 @@ class IntradayV3Engine:
 
         return {
             "idx": idx, "is_mcx": is_mcx,
-            "spot": round(fut_now, 2) if fut_now < 1000 else int(round(fut_now)),
+            "spot": round(spot_now, 2) if spot_now < 1000 else int(round(spot_now)),
             "vwap": round(vwap_1m, 2) if vwap_1m < 1000 else int(round(vwap_1m)),
             "pcr": pcr, "vol_ratio": vol_ratio_1m, "atr": round(atr14_1m, 1),
             "short_status": short_status,
         }
 
-    def dispatch_vwap_entry(self, idx, cfg, strat_key, sig, ref_fut_price, atm_spot_price, chain, now_ist):
+    def dispatch_vwap_entry(self, idx, cfg, strat_key, sig, spot_price, chain, now_ist):
         pos_key = f"{idx}__{strat_key}"
         with self.pos_lock:
             if pos_key in self.active_positions:
@@ -2038,16 +2022,15 @@ class IntradayV3Engine:
         spot_target = float(sig["spot_target"])
         spot_risk = max(float(sig["spot_risk"]), 1.0)
         setup_lbl = sig["setup"]
-        ref_fut_key = cfg.get("fut_key") or cfg.get("spot_key")
 
         if cfg["type"] == "MCX_FUT":
             tx_side = "BUY" if side == "CE" else "SELL"
-            inst_key = ref_fut_key
+            inst_key = cfg["spot_key"]
             lot_size = int(cfg["lot_size"])
             pnl_mult = int(cfg.get("pnl_multiplier", lot_size))
             tick_sz = cfg.get("tick_size", 0.05)
 
-            ltp = float(fetch_ltp_quote([inst_key]).get(inst_key, {}).get("last_price", ref_fut_price))
+            ltp = float(fetch_ltp_quote([inst_key]).get(inst_key, {}).get("last_price", spot_price))
             qty = min(lot_size, cfg["freeze_qty"])
             total_est_ch = fetch_exact_trade_charges(inst_key, ltp, ltp, pnl_mult, "MCX_FUT").get("total", 45.0)
 
@@ -2065,7 +2048,7 @@ class IntradayV3Engine:
                         "lots": 1, "lot_size": lot_size, "qty": qty, "pnl_units": pnl_mult,
                         "tick_size": tick_sz, "entry_price": fill, "r_unit": spot_risk,
                         "peak_price": fill, "max_r": 0.0,
-                        "est_charges": total_est_ch, "last_ltp": fill, "last_spot": ref_fut_price,
+                        "est_charges": total_est_ch, "last_ltp": fill, "last_spot": spot_price,
                         "spot_entry": spot_entry, "spot_sl": spot_sl, "spot_target": spot_target, "spot_risk": spot_risk,
                         "sl": spot_sl, "target": spot_target,
                         "trail_stage": None, "setup_name": setup_lbl,
@@ -2085,13 +2068,13 @@ class IntradayV3Engine:
             step = cfg.get("step", 50)
             tick_sz = cfg.get("tick_size", 0.05)
             opt_field = "call_options" if side == "CE" else "put_options"
-            target_strike = round(atm_spot_price / step) * step
+            target_strike = int(round(spot_entry / step) * step)
             chosen = next((row.get(opt_field, {}) for row in chain if row.get("strike_price") == target_strike), None)
             if not chosen:
                 valid_rows = [row for row in chain if row.get(opt_field, {}).get("instrument_key")]
                 if not valid_rows:
                     return
-                nearest_row = min(valid_rows, key=lambda r: abs(float(r.get("strike_price", 0)) - atm_spot_price))
+                nearest_row = min(valid_rows, key=lambda r: abs(float(r.get("strike_price", 0)) - spot_entry))
                 target_strike = nearest_row.get("strike_price", target_strike)
                 chosen = nearest_row.get(opt_field, {})
 
@@ -2126,26 +2109,26 @@ class IntradayV3Engine:
                 with self.pos_lock:
                     self.active_positions[pos_key] = {
                         "trade_no": t_no, "symbol": idx, "strategy_key": strat_key,
-                        "type": "INDEX_OPT", "instrument_key": inst_key, "spot_key": ref_fut_key,
+                        "type": "INDEX_OPT", "instrument_key": inst_key, "spot_key": cfg["spot_key"],
                         "strike": target_strike, "side": side, "tx_side": "BUY",
                         "display_side": side, "lots": 1, "lot_size": int(cfg["lot_size"]),
                         "qty": qty, "pnl_units": qty, "tick_size": tick_sz,
                         "entry_price": fill, "r_unit": est_opt_r,
                         "peak_price": fill, "max_r": 0.0,
-                        "est_charges": total_est_ch, "last_ltp": fill, "last_spot": ref_fut_price,
+                        "est_charges": total_est_ch, "last_ltp": fill, "last_spot": spot_price,
                         "spot_entry": spot_entry, "spot_sl": spot_sl, "spot_target": spot_target, "spot_risk": spot_risk,
                         "sl": spot_sl, "target": spot_target,
                         "trail_stage": None, "setup_name": setup_lbl,
                         "entry_time": now_ist.strftime("%H:%M:%S"),
                     }
                 self.subscribe_tick_instrument(inst_key)
-                self.subscribe_tick_instrument(ref_fut_key)
+                self.subscribe_tick_instrument(cfg["spot_key"])
                 self.save_active_positions_state()
                 notify(
                     f"\n🎯 <b>NEW 5M INDEX ENTRY #{t_no} • {idx}</b>\n"
-                    f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Pullback <code>{sig['entry_candle_time']}</code>)\n"
+                    f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Candle <code>{sig['entry_candle_time']}</code>)\n"
                     f"📊 <b>ATM Option:</b> <code>{target_strike} {side}</code> @ <b>₹{fill:.2f}</b> (Opt +50% Lock: ₹{fill * 1.5:.2f})\n"
-                    f"📍 <b>Fut Trigger:</b> <code>{spot_entry:.2f}</code> | <b>Fut SL:</b> <code>{spot_sl:.2f}</code> | <b>Fut Tgt (1:2):</b> <code>{spot_target:.2f}</code>\n"
+                    f"📍 <b>Spot Trigger:</b> <code>{spot_entry:.2f}</code> | <b>Spot SL:</b> <code>{spot_sl:.2f}</code> | <b>Spot Tgt (1:2):</b> <code>{spot_target:.2f}</code>\n"
                 )
                 self.render_live_dashboard(now_ist.strftime("%H:%M"))
 
@@ -2174,6 +2157,7 @@ class IntradayV3Engine:
             sp_sl = float(pos.get("spot_sl", 0.0))
             sp_tgt = float(pos.get("spot_target", 0.0))
 
+            # Pure Option B exit conditions (no premature NO_MOMENTUM exit)
             exit_reason = None
             if pos["type"] == "INDEX_OPT" and hhmm >= nse_exit_t:
                 exit_reason = "MUHURAT_EOD_EXIT" if self.session_sched.get("is_muhurat") else "EOD_EXIT_1515"
@@ -2185,23 +2169,6 @@ class IntradayV3Engine:
                 exit_reason = "OPT_+50%_TARGET"
             elif curr_spot > 0 and sp_sl > 0 and ((is_ce_dir and curr_spot <= sp_sl) or (not is_ce_dir and curr_spot >= sp_sl)):
                 exit_reason = "SPOT_COST_TO_COST_SL" if pos.get("trail_stage") else "SPOT_SL_HIT"
-
-            if not exit_reason and float(pos.get("max_r", 0.0)) < 0.5:
-                try:
-                    today_s = now_ist.strftime("%Y-%m-%d")
-                    ent_dt = datetime.strptime(f"{today_s} {pos['entry_time']}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
-                    mins_open = (now_ist - ent_dt).total_seconds() / 60.0
-                    df_tf_sym = self.latest_tf_dfs.get(pos["symbol"], pd.DataFrame())
-                    tf_m = int(INDICES[pos["symbol"]].get("tf_mins", 5))
-                    if mins_open >= (NO_MOMENTUM_STALL_BARS * tf_m) and not df_tf_sym.empty and len(df_tf_sym) >= 4:
-                        avg_vol_r = float(df_tf_sym.iloc[-4:-1]["vol_ratio"].mean())
-                        is_short = pos["tx_side"] == "SELL"
-                        curr_gain = (float(pos["entry_price"]) - ltp) if is_short else (ltp - float(pos["entry_price"]))
-                        r_unit = max(float(pos.get("r_unit", 1.0)), 1e-6)
-                        if avg_vol_r < 0.80 and curr_gain <= (-0.35 * r_unit):
-                            exit_reason = "NO_MOMENTUM_THETA_EXIT"
-                except Exception:
-                    pass
 
             if exit_reason:
                 self.close_position_now(pos_key, ltp, exit_reason, now_ist)
@@ -2296,10 +2263,10 @@ class IntradayV3Engine:
         holiday_checked_0922 = False
 
         notify(
-            f"🌅 <b>V3 QUANT ENGINE • ONLINE (NO WARMUP)</b>\n"
+            f"🌅 <b>V3 QUANT ENGINE • ONLINE (OPTION B: 5M SPOT + 15M MCX)</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"🧠 <b>Index Options:</b> 5M Futures Volume-VWAP + Buffered Pullback Touch (+50% Opt Lock)\n"
+            f"🧠 <b>Index Options:</b> 5M Spot VWAP Arm + Pullback Rejection (+50% Opt Lock, Pure SL/Tgt)\n"
             f"🛢️ <b>MCX Mini Fut:</b> 15M 3-Step VWAP + 1H Sentiment Filter (0.85% SL Cap)"
         )
         self.dashboard_msg_id = None
