@@ -1,560 +1,424 @@
 {
-  "generated_at": "2026-11-27T08:39:27.232580+05:30",
-  "session_date": "2026-11-27",
+  "generated_at": "2026-11-30T08:58:32.641297+05:30",
+  "session_date": "2026-11-30",
   "stats": {
-    "total_trades": 82,
-    "wins": 65,
-    "win_rate": 79.3,
-    "profit_factor": 0.98,
-    "net_pnl": -381.05,
-    "skill_level": "Level 2/5 • Pattern Calibration (82/50 Trades)",
-    "last_session_date": "2026-11-26",
+    "total_trades": 114,
+    "wins": 97,
+    "win_rate": 85.1,
+    "profit_factor": 1.16,
+    "net_pnl": 3180.12,
+    "skill_level": "Level 2/5 • Pattern Calibration (114/50 Trades)",
+    "last_session_date": "2026-11-27",
     "last_session_trades": [
       {
-        "date": "2026-11-26",
-        "symbol": "NATURALGAS",
-        "side": "SELL",
-        "pnl": 85.53,
-        "exit_reason": "0.0",
-        "setup": "-85.53"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "NATURALGAS",
-        "side": "BUY",
-        "pnl": 85.56,
-        "exit_reason": "0.0",
-        "setup": "-171.09"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "SILVER",
-        "side": "BUY",
-        "pnl": 202.72,
-        "exit_reason": "0.0",
-        "setup": "506.19"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "NATURALGAS",
-        "side": "SELL",
-        "pnl": 85.5,
-        "exit_reason": "0.0",
-        "setup": "295.69"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "SILVER",
-        "side": "BUY",
-        "pnl": 202.84,
-        "exit_reason": "0.0",
-        "setup": "-2477.15"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "CRUDEOIL",
-        "side": "SELL",
-        "pnl": 84.27,
-        "exit_reason": "0.0",
-        "setup": "-2711.42"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "BANKNIFTY",
-        "side": "PE",
-        "pnl": 162.91,
-        "exit_reason": "0.0",
-        "setup": "-56.41"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "NIFTY",
-        "side": "CE",
-        "pnl": 101.27,
-        "exit_reason": "0.0",
-        "setup": "-1269.18"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "GOLD",
-        "side": "SELL",
-        "pnl": 280.98,
-        "exit_reason": "0.0",
-        "setup": "-5370.16"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "SILVER",
-        "side": "SELL",
-        "pnl": 201.47,
-        "exit_reason": "0.0",
-        "setup": "-5566.63"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "FINNIFTY",
-        "side": "CE",
-        "pnl": 170.73,
-        "exit_reason": "0.0",
-        "setup": "-5737.36"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "BANKNIFTY",
-        "side": "CE",
-        "pnl": 174.3,
-        "exit_reason": "0.0",
-        "setup": "-6016.66"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "CRUDEOIL",
-        "side": "SELL",
-        "pnl": 84.22,
-        "exit_reason": "0.0",
-        "setup": "-6010.88"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "MIDCPNIFTY",
-        "side": "CE",
-        "pnl": 177.68,
-        "exit_reason": "0.0",
-        "setup": "-6776.56"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "COPPER",
-        "side": "SELL",
-        "pnl": 559.55,
-        "exit_reason": "0.0",
-        "setup": "5538.89"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "NATURALGAS",
-        "side": "SELL",
-        "pnl": 85.38,
-        "exit_reason": "0.0",
-        "setup": "6778.51"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "SENSEX",
-        "side": "CE",
-        "pnl": 76.12,
-        "exit_reason": "0.0",
-        "setup": "5920.39"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "FINNIFTY",
-        "side": "CE",
-        "pnl": 173.59,
-        "exit_reason": "0.0",
-        "setup": "5725.8"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "NIFTY",
-        "side": "CE",
-        "pnl": 99.68,
-        "exit_reason": "0.0",
-        "setup": "5138.62"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "MIDCPNIFTY",
-        "side": "CE",
-        "pnl": 177.08,
-        "exit_reason": "0.0",
-        "setup": "4061.54"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "COPPER",
-        "side": "SELL",
-        "pnl": 558.39,
-        "exit_reason": "0.0",
-        "setup": "-4371.85"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "SILVER",
-        "side": "SELL",
-        "pnl": 201.09,
-        "exit_reason": "0.0",
-        "setup": "-4797.94"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "BANKNIFTY",
-        "side": "CE",
-        "pnl": 175.23,
-        "exit_reason": "0.0",
-        "setup": "-6504.67"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "CRUDEOIL",
-        "side": "SELL",
-        "pnl": 84.17,
-        "exit_reason": "0.0",
-        "setup": "-6628.84"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "MIDCPNIFTY",
-        "side": "CE",
-        "pnl": 174.36,
-        "exit_reason": "0.0",
-        "setup": "-8393.2"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "SENSEX",
-        "side": "PE",
-        "pnl": 75.1,
-        "exit_reason": "0.0",
-        "setup": "-9507.3"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "FINNIFTY",
-        "side": "PE",
-        "pnl": 156.98,
-        "exit_reason": "0.0",
-        "setup": "-9664.28"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "GOLD",
-        "side": "SELL",
-        "pnl": 281.13,
-        "exit_reason": "0.0",
-        "setup": "-10795.41"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "SILVER",
-        "side": "SELL",
-        "pnl": 201.01,
-        "exit_reason": "0.0",
-        "setup": "-10976.42"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "BANKNIFTY",
-        "side": "PE",
-        "pnl": 165.51,
-        "exit_reason": "0.0",
-        "setup": "-10043.93"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "SENSEX",
-        "side": "PE",
-        "pnl": 73.92,
-        "exit_reason": "0.0",
-        "setup": "-11234.85"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "BANKNIFTY",
-        "side": "PE",
-        "pnl": 161.05,
-        "exit_reason": "0.0",
-        "setup": "-719.05"
-      },
-      {
-        "date": "2026-11-26",
+        "date": "2026-11-27",
         "symbol": "NIFTY",
         "side": "PE",
-        "pnl": 101.52,
+        "pnl": 102.52,
+        "exit_reason": "248.55",
+        "setup": "-1298.52"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "SENSEX",
+        "side": "PE",
+        "pnl": 101.54,
+        "exit_reason": "1086.6",
+        "setup": "-2799.06"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "TITAN",
+        "side": "BUY",
+        "pnl": 107.85,
+        "exit_reason": "4809.4",
+        "setup": "-3390.91"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "MARUTI",
+        "side": "BUY",
+        "pnl": 135.32,
+        "exit_reason": "14095.65",
+        "setup": "-4007.23"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "EICHERMOT",
+        "side": "SELL",
+        "pnl": 122.7,
+        "exit_reason": "8059.55",
+        "setup": "-4660.93"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "HDFCLIFE",
+        "side": "SELL",
+        "pnl": 100.72,
         "exit_reason": "0.0",
-        "setup": "879.18"
+        "setup": "-5272.85"
       },
       {
-        "date": "2026-11-26",
-        "symbol": "CRUDEOIL",
+        "date": "2026-11-27",
+        "symbol": "BANKNIFTY",
+        "side": "CE",
+        "pnl": 162.35,
+        "exit_reason": "1387.55",
+        "setup": "-6770.2"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "NIFTY",
+        "side": "CE",
+        "pnl": 86.58,
+        "exit_reason": "127.95",
+        "setup": "-7597.78"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "ULTRACEMCO",
+        "side": "BUY",
+        "pnl": 138.77,
+        "exit_reason": "12876.6",
+        "setup": "-8216.55"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "SENSEX",
+        "side": "PE",
+        "pnl": 101.04,
+        "exit_reason": "980.95",
+        "setup": "-8871.59"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "LT",
+        "side": "BUY",
+        "pnl": 105.85,
+        "exit_reason": "4173.15",
+        "setup": "-9474.24"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "ASIANPAINT",
         "side": "SELL",
-        "pnl": 84.19,
-        "exit_reason": "7767.0",
-        "setup": "864.99"
+        "pnl": 97.68,
+        "exit_reason": "0.0",
+        "setup": "-10069.92"
       },
       {
-        "date": "2026-11-26",
-        "symbol": "NATURALGAS",
-        "side": "SELL",
-        "pnl": 85.22,
-        "exit_reason": "333.1",
-        "setup": "479.77"
+        "date": "2026-11-27",
+        "symbol": "APOLLOHOSP",
+        "side": "BUY",
+        "pnl": 126.41,
+        "exit_reason": "9307.45",
+        "setup": "-10723.33"
       },
       {
-        "date": "2026-11-26",
+        "date": "2026-11-27",
+        "symbol": "M&M",
+        "side": "BUY",
+        "pnl": 105.57,
+        "exit_reason": "3507.6",
+        "setup": "-9759.3"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "BAJAJFINSV",
+        "side": "BUY",
+        "pnl": 95.38,
+        "exit_reason": "1911.9",
+        "setup": "-10354.18"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "ASIANPAINT",
+        "side": "BUY",
+        "pnl": 96.08,
+        "exit_reason": "2547.75",
+        "setup": "883.92"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "BAJAJ-AUTO",
+        "side": "BUY",
+        "pnl": 120.41,
+        "exit_reason": "10862.85",
+        "setup": "61.51"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "MIDCPNIFTY",
+        "side": "CE",
+        "pnl": 162.33,
+        "exit_reason": "349.4",
+        "setup": "-1546.82"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "SENSEX",
+        "side": "PE",
+        "pnl": 104.57,
+        "exit_reason": "1025.65",
+        "setup": "-889.39"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "BANKNIFTY",
+        "side": "PE",
+        "pnl": 163.64,
+        "exit_reason": "1372.95",
+        "setup": "-1926.03"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "SENSEX",
+        "side": "CE",
+        "pnl": 83.84,
+        "exit_reason": "582.55",
+        "setup": "-4612.87"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "NIFTY",
+        "side": "PE",
+        "pnl": 103.41,
+        "exit_reason": "226.75",
+        "setup": "-4648.03"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "BANKNIFTY",
+        "side": "PE",
+        "pnl": 164.3,
+        "exit_reason": "1321.7",
+        "setup": "-3730.83"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "SENSEX",
+        "side": "CE",
+        "pnl": 88.67,
+        "exit_reason": "636.55",
+        "setup": "-3728.5"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "NIFTY",
+        "side": "PE",
+        "pnl": 105.78,
+        "exit_reason": "230.0",
+        "setup": "-2856.03"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "SENSEX",
+        "side": "PE",
+        "pnl": 101.51,
+        "exit_reason": "995.55",
+        "setup": "-3511.54"
+      },
+      {
+        "date": "2026-11-27",
         "symbol": "FINNIFTY",
         "side": "PE",
-        "pnl": 157.88,
-        "exit_reason": "0.0",
-        "setup": "-766.88"
+        "pnl": 179.92,
+        "exit_reason": "753.25",
+        "setup": "9771.08"
       },
       {
-        "date": "2026-11-26",
-        "symbol": "CRUDEOIL",
-        "side": "SELL",
-        "pnl": 84.13,
-        "exit_reason": "0.0",
-        "setup": "-941.01"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "NATURALGAS",
+        "date": "2026-11-27",
+        "symbol": "AXISBANK",
         "side": "BUY",
-        "pnl": 85.28,
-        "exit_reason": "0.0",
-        "setup": "-1376.29"
+        "pnl": 90.94,
+        "exit_reason": "1423.2",
+        "setup": "8880.64"
       },
       {
-        "date": "2026-11-26",
-        "symbol": "NATURALGAS",
-        "side": "SELL",
-        "pnl": 85.27,
-        "exit_reason": "0.0",
-        "setup": "-1636.56"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "SILVER",
-        "side": "SELL",
-        "pnl": 201.52,
-        "exit_reason": "0.0",
-        "setup": "-1313.08"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "CRUDEOIL",
+        "date": "2026-11-27",
+        "symbol": "BAJFINANCE",
         "side": "BUY",
-        "pnl": 84.25,
-        "exit_reason": "0.0",
-        "setup": "-1267.33"
+        "pnl": 77.15,
+        "exit_reason": "1120.6",
+        "setup": "7945.49"
       },
       {
-        "date": "2026-11-26",
-        "symbol": "SILVER",
+        "date": "2026-11-27",
+        "symbol": "NIFTY",
+        "side": "CE",
+        "pnl": 82.0,
+        "exit_reason": "156.1",
+        "setup": "4350.24"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "SENSEX",
+        "side": "CE",
+        "pnl": 82.45,
+        "exit_reason": "578.65",
+        "setup": "1605.79"
+      },
+      {
+        "date": "2026-11-27",
+        "symbol": "BEL",
         "side": "BUY",
-        "pnl": 201.44,
+        "pnl": 63.89,
         "exit_reason": "0.0",
-        "setup": "-4673.77"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "NATURALGAS",
-        "side": "BUY",
-        "pnl": 85.3,
-        "exit_reason": "0.0",
-        "setup": "-5059.07"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "SILVER",
-        "side": "BUY",
-        "pnl": 201.44,
-        "exit_reason": "0.0",
-        "setup": "-7270.51"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "COPPER",
-        "side": "SELL",
-        "pnl": 558.85,
-        "exit_reason": "0.0",
-        "setup": "-8204.36"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "GOLD",
-        "side": "BUY",
-        "pnl": 281.49,
-        "exit_reason": "0.0",
-        "setup": "-11925.85"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "NATURALGAS",
-        "side": "SELL",
-        "pnl": 85.23,
-        "exit_reason": "0.0",
-        "setup": "-12611.08"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "GOLD",
-        "side": "SELL",
-        "pnl": 281.53,
-        "exit_reason": "0.0",
-        "setup": "-17132.61"
-      },
-      {
-        "date": "2026-11-26",
-        "symbol": "SILVER",
-        "side": "BUY",
-        "pnl": 201.29,
-        "exit_reason": "0.0",
-        "setup": "-5916.29"
+        "setup": "1832.3"
       }
     ]
   },
   "market_scan": {
     "NIFTY": {
-      "date": "2026-11-26",
+      "date": "2026-11-27",
       "contract": "NIFTY",
-      "open": 25873.2,
-      "high": 25974.95,
-      "low": 25733.5,
-      "close": 25884.5,
-      "chg_pct": 0.04,
-      "range_pts": 241.45,
-      "atr14": 22.83,
-      "range_in_atr": 10.58,
-      "end_vwap": 25875.42,
-      "vwap_gap_in_atr": 0.4,
+      "open": 25839.25,
+      "high": 25909.15,
+      "low": 25565.9,
+      "close": 25607.2,
+      "chg_pct": -0.9,
+      "range_pts": 343.25,
+      "atr14": 22.41,
+      "range_in_atr": 15.32,
+      "end_vwap": 25719.27,
+      "vwap_gap_in_atr": 5.0,
       "oi_change": 0.0
     },
     "BANKNIFTY": {
-      "date": "2026-11-26",
+      "date": "2026-11-27",
       "contract": "BANKNIFTY",
-      "open": 63883.1,
-      "high": 64104.75,
-      "low": 63332.3,
-      "close": 63535.3,
-      "chg_pct": -0.54,
-      "range_pts": 772.45,
-      "atr14": 71.33,
-      "range_in_atr": 10.83,
-      "end_vwap": 63770.83,
-      "vwap_gap_in_atr": 3.3,
+      "open": 63326.2,
+      "high": 63931.65,
+      "low": 62957.7,
+      "close": 63040.9,
+      "chg_pct": -0.45,
+      "range_pts": 973.95,
+      "atr14": 61.7,
+      "range_in_atr": 15.79,
+      "end_vwap": 63368.01,
+      "vwap_gap_in_atr": 5.3,
       "oi_change": 0.0
     },
     "FINNIFTY": {
-      "date": "2026-11-26",
+      "date": "2026-11-27",
       "contract": "FINNIFTY",
-      "open": 28847.3,
-      "high": 28978.9,
-      "low": 28649.0,
-      "close": 28718.9,
-      "chg_pct": -0.45,
-      "range_pts": 329.9,
-      "atr14": 32.37,
-      "range_in_atr": 10.19,
-      "end_vwap": 28824.3,
-      "vwap_gap_in_atr": 3.26,
+      "open": 28633.45,
+      "high": 28753.85,
+      "low": 28317.55,
+      "close": 28337.15,
+      "chg_pct": -1.03,
+      "range_pts": 436.3,
+      "atr14": 28.39,
+      "range_in_atr": 15.37,
+      "end_vwap": 28502.64,
+      "vwap_gap_in_atr": 5.83,
       "oi_change": 0.0
     },
     "MIDCPNIFTY": {
-      "date": "2026-11-26",
+      "date": "2026-11-27",
       "contract": "MIDCPNIFTY",
-      "open": 14267.9,
-      "high": 14413.95,
-      "low": 14243.0,
-      "close": 14340.6,
-      "chg_pct": 0.51,
-      "range_pts": 170.95,
-      "atr14": 10.59,
-      "range_in_atr": 16.14,
-      "end_vwap": 14359.94,
-      "vwap_gap_in_atr": 1.83,
+      "open": 14361.25,
+      "high": 14508.2,
+      "low": 14324.5,
+      "close": 14360.25,
+      "chg_pct": -0.01,
+      "range_pts": 183.7,
+      "atr14": 13.14,
+      "range_in_atr": 13.98,
+      "end_vwap": 14412.16,
+      "vwap_gap_in_atr": 3.95,
       "oi_change": 0.0
     },
     "SENSEX": {
-      "date": "2026-11-26",
+      "date": "2026-11-27",
       "contract": "SENSEX",
-      "open": 84301.4,
-      "high": 84551.74,
-      "low": 83754.66,
-      "close": 84328.59,
-      "chg_pct": 0.03,
-      "range_pts": 797.08,
-      "atr14": 81.51,
-      "range_in_atr": 9.78,
-      "end_vwap": 84219.43,
-      "vwap_gap_in_atr": 1.34,
+      "open": 84093.24,
+      "high": 84286.18,
+      "low": 83208.33,
+      "close": 83339.26,
+      "chg_pct": -0.9,
+      "range_pts": 1077.85,
+      "atr14": 73.35,
+      "range_in_atr": 14.7,
+      "end_vwap": 83711.96,
+      "vwap_gap_in_atr": 5.08,
       "oi_change": 0.0
     },
     "CRUDEOIL": {
-      "date": "2026-11-26",
+      "date": "2026-11-27",
       "contract": "CRUDEOIL FUT 18 DEC 26",
-      "open": 7799.0,
-      "high": 7935.0,
-      "low": 7720.0,
-      "close": 7876.0,
-      "chg_pct": 0.99,
-      "range_pts": 215.0,
-      "atr14": 14.29,
-      "range_in_atr": 15.05,
-      "end_vwap": 7842.07,
-      "vwap_gap_in_atr": 2.37,
-      "oi_change": -103.0
+      "open": 7951.0,
+      "high": 8060.0,
+      "low": 7700.0,
+      "close": 7736.0,
+      "chg_pct": -2.7,
+      "range_pts": 360.0,
+      "atr14": 14.14,
+      "range_in_atr": 25.45,
+      "end_vwap": 7908.11,
+      "vwap_gap_in_atr": 12.17,
+      "oi_change": 515.0
     },
     "NATURALGAS": {
-      "date": "2026-11-26",
+      "date": "2026-11-27",
       "contract": "NATURALGAS FUT 28 DEC 26",
-      "open": 341.9,
-      "high": 343.6,
-      "low": 332.7,
-      "close": 335.0,
-      "chg_pct": -2.02,
-      "range_pts": 10.9,
-      "atr14": 0.42,
-      "range_in_atr": 25.86,
-      "end_vwap": 336.45,
-      "vwap_gap_in_atr": 3.43,
-      "oi_change": 2926.0
+      "open": 334.9,
+      "high": 339.4,
+      "low": 322.9,
+      "close": 326.8,
+      "chg_pct": -2.42,
+      "range_pts": 16.5,
+      "atr14": 0.86,
+      "range_in_atr": 19.25,
+      "end_vwap": 330.15,
+      "vwap_gap_in_atr": 3.91,
+      "oi_change": 1454.0
     },
     "GOLD": {
-      "date": "2026-11-26",
-      "contract": "GOLD FUT 04 DEC 26",
-      "open": 122740.0,
-      "high": 123888.0,
-      "low": 121478.0,
-      "close": 122161.0,
-      "chg_pct": -0.47,
-      "range_pts": 2410.0,
-      "atr14": 102.86,
-      "range_in_atr": 23.43,
-      "end_vwap": 122566.19,
-      "vwap_gap_in_atr": 3.94,
-      "oi_change": -805.0
+      "date": "2026-11-27",
+      "contract": "GOLDTEN FUT 30 NOV 26",
+      "open": 124857.0,
+      "high": 130117.0,
+      "low": 123863.0,
+      "close": 125525.0,
+      "chg_pct": 0.54,
+      "range_pts": 6254.0,
+      "atr14": 10.71,
+      "range_in_atr": 583.71,
+      "end_vwap": 126422.04,
+      "vwap_gap_in_atr": 83.72,
+      "oi_change": 14.0
     },
     "SILVER": {
-      "date": "2026-11-26",
-      "contract": "SILVER FUT 04 DEC 26",
-      "open": 145800.0,
-      "high": 148801.0,
-      "low": 145265.0,
-      "close": 145800.0,
-      "chg_pct": 0.0,
-      "range_pts": 3536.0,
-      "atr14": 179.71,
-      "range_in_atr": 19.68,
-      "end_vwap": 146697.15,
-      "vwap_gap_in_atr": 4.99,
-      "oi_change": -658.0
+      "date": "2026-11-27",
+      "contract": "SILVERM FUT 30 NOV 26",
+      "open": 152653.0,
+      "high": 155855.0,
+      "low": 151450.0,
+      "close": 155737.0,
+      "chg_pct": 2.02,
+      "range_pts": 4405.0,
+      "atr14": 478.07,
+      "range_in_atr": 9.21,
+      "end_vwap": 153614.92,
+      "vwap_gap_in_atr": 4.44,
+      "oi_change": -359.0
     },
     "COPPER": {
-      "date": "2026-11-26",
+      "date": "2026-11-27",
       "contract": "COPPER FUT 31 DEC 26",
-      "open": 1136.0,
-      "high": 1147.35,
-      "low": 1127.5,
-      "close": 1128.8,
-      "chg_pct": -0.63,
-      "range_pts": 19.85,
-      "atr14": 0.85,
-      "range_in_atr": 23.45,
-      "end_vwap": 1136.75,
-      "vwap_gap_in_atr": 9.39,
-      "oi_change": -205.0
+      "open": 1143.0,
+      "high": 1196.9,
+      "low": 1143.0,
+      "close": 1168.35,
+      "chg_pct": 2.22,
+      "range_pts": 53.9,
+      "atr14": 1.52,
+      "range_in_atr": 35.51,
+      "end_vwap": 1176.09,
+      "vwap_gap_in_atr": 5.1,
+      "oi_change": -147.0
     }
   },
-  "telegram_message": "🏛️ <b>V3 QUANT DESK • MORNING HOMEWORK BRIEFING</b>\n📅 <code>27-Nov-2026 08:39 IST</code>\n────────────────────────────\n🎓 <b>Agent Skill:</b> <code>Level 2/5 • Pattern Calibration (82/50 Trades)</code>\n📈 <b>All-Time Record:</b> <code>82T</code> | WR <b>79.3%</b> | PF <b>0.98</b> | Net <b>₹-381.05</b>\n────────────────────────────\n\n1️⃣ <b>मार्केट व Missed Rally ऑडिट (10 Scripts OHLC/VWAP/ATR):</b>\n• <b>NATURALGAS:</b> <code>10.9 pts</code> (25.86× ATR) मंदी (Bearish) | VWAP अंतर: <code>3.43× ATR</code>\n• <b>COPPER:</b> <code>19.85 pts</code> (23.45× ATR) मंदी (Bearish) | VWAP अंतर: <code>9.39× ATR</code>\n• <b>GOLD:</b> <code>2410.0 pts</code> (23.43× ATR) मंदी (Bearish) | VWAP अंतर: <code>3.94× ATR</code>\n\n2️⃣ <b>कालचे पॅरामीटर ट्यूनिंग (<code>strategy_params.json</code>):</b>\n• Gear: <code>G1</code> | Index Fuel: <code>45.0</code> | MCX Evening Fuel: <code>44.0</code>\n• धडा: <i>Drawdown Shield -> Downshift Gear 1 (PF 0.29)</i>\n\n3️⃣ <b>कोड सुधारणा शिफारस (Code Desk Recommendation):</b>\n• <code>live_engine.py</code> मधील <b>Gann/VWAP Base Guard (<code>&lt;= 2.5 × ATR</code>)</b> आणि <b>SILVER Anti-Trap (<code>2.60 × ATR</code>)</b> पुढील २०–३० ट्रेड्ससाठी स्थिर ठेवा जेणेकरून अचूक Win Rate मोजता येईल."
+  "telegram_message": "🏛️ <b>V3 QUANT DESK • MORNING HOMEWORK BRIEFING</b>\n📅 <code>30-Nov-2026 08:58 IST</code>\n────────────────────────────\n🎓 <b>Agent Skill:</b> <code>Level 2/5 • Pattern Calibration (114/50 Trades)</code>\n📈 <b>All-Time Record:</b> <code>114T</code> | WR <b>85.1%</b> | PF <b>1.16</b> | Net <b>₹+3,180.12</b>\n────────────────────────────\n\n1️⃣ <b>मार्केट व Missed Rally ऑडिट (10 Scripts OHLC/VWAP/ATR):</b>\n• <b>GOLD:</b> <code>6254.0 pts</code> (583.71× ATR) तेजी (Bullish) | VWAP अंतर: <code>83.72× ATR</code>\n• <b>COPPER:</b> <code>53.9 pts</code> (35.51× ATR) तेजी (Bullish) | VWAP अंतर: <code>5.1× ATR</code>\n• <b>CRUDEOIL:</b> <code>360.0 pts</code> (25.45× ATR) मंदी (Bearish) | VWAP अंतर: <code>12.17× ATR</code>\n\n2️⃣ <b>कालचे पॅरामीटर ट्यूनिंग (<code>strategy_params.json</code>):</b>\n• Gear: <code>G1</code> | Index Fuel: <code>45.0</code> | MCX Evening Fuel: <code>44.0</code>\n• धडा: <i>Drawdown Shield -> Downshift Gear 1 (PF 0.29)</i>\n\n3️⃣ <b>कोड सुधारणा शिफारस (Code Desk Recommendation):</b>\n• <code>live_engine.py</code> मधील <b>Gann/VWAP Base Guard (<code>&lt;= 2.5 × ATR</code>)</b> आणि <b>SILVER Anti-Trap (<code>2.60 × ATR</code>)</b> पुढील २०–३० ट्रेड्ससाठी स्थिर ठेवा जेणेकरून अचूक Win Rate मोजता येईल."
 }
