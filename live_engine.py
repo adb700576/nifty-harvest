@@ -1316,7 +1316,6 @@ class FifteenMinMcxVwapSentimentStrategy:
                 self.armed_setup[idx] = arm
                 just_armed = True
 
-            # Check bar freshness so stale bars after restart are never entered late
             bar_is_fresh = True
             if now_ist is not None:
                 try:
@@ -1486,14 +1485,6 @@ class IntradayV3Engine:
             pass
 
     def _compute_fuel_and_dynamic_trail(self, pos: dict, opt_ltp: float, spot_ltp: float = None) -> bool:
-        """
-        Non-Conventional Fuel-Adaptive Dynamic SL & Target Engine (Lock-Free):
-          1. Updates option/future peak price and max R.
-          2. Computes real-time Fuel Score (0-100%) using 1m volume surge, VWAP/EMA20 alignment & exhaustion wicks.
-          3. Fuel Exhaustion / VWAP Breakdown in profit -> immediately locks SL to Cost + Brokerage.
-          4. Turbo Fuel (>= 70%) past 1.1R -> expands Target from 1:2R to 1:3.5R & locks 55% of spot gain.
-          5. Dead Fuel (<= 25%) with stalled price -> tightens initial SL by 35%.
-        """
         changed = False
         is_short = pos["tx_side"] == "SELL"
         entry = float(pos["entry_price"])
@@ -1532,7 +1523,6 @@ class IntradayV3Engine:
         sp_r_now = sp_gain / sp_risk
         retrace_pct = (1.0 - (curr_opt_gain / max_gain)) if max_gain > 0 else 0.0
 
-        # Calculate real-time Fuel Score (0-100%) from latest 1m structure
         idx = pos["symbol"]
         df_1m = self.latest_dfs.get(idx)
         fuel_score = int(pos.get("fuel_score", 50))
@@ -1572,7 +1562,6 @@ class IntradayV3Engine:
             fuel_score = max(0, min(100, score))
             pos["fuel_score"] = fuel_score
 
-        # Brokerage-covered Cost-to-Cost SL
         if pos["type"] == "MCX_FUT":
             est_ch = float(pos.get("est_charges", 45.0))
             p_units = max(float(pos.get("pnl_units", 1)), 1.0)
@@ -2089,7 +2078,7 @@ class IntradayV3Engine:
         ]
 
     # ==========================================================================
-    # CLASSIC SINGLE PINNED TELEGRAM DASHBOARD (WITH 1R & LIVE FUEL METER)
+    # CLASSIC SINGLE PINNED TELEGRAM DASHBOARD (INDEX VS MCX SEPARATE P&L)
     # ==========================================================================
     def render_live_dashboard(self, hhmm: str):
         with self.dashboard_lock:
@@ -2109,16 +2098,26 @@ class IntradayV3Engine:
                 active_snap = sorted(self.active_positions.values(), key=lambda x: x["trade_no"])
 
             live_mtm = 0.0
+            idx_live_mtm = 0.0
+            mcx_live_mtm = 0.0
             for pos in active_snap:
                 ltp = pos.get("last_ltp", pos["entry_price"])
                 is_short = pos["tx_side"] == "SELL"
                 est_c = float(pos.get("est_charges", 45.0 if pos["type"] == "MCX_FUT" else 65.0))
                 eff_u = int(pos.get("pnl_units", pos["qty"]))
                 pts = round((pos["entry_price"] - ltp) if is_short else (ltp - pos["entry_price"]), 2)
-                live_mtm += ((pts * eff_u) - est_c)
+                pos_mtm = round((pts * eff_u) - est_c, 2)
+                live_mtm += pos_mtm
+                if pos["type"] == "MCX_FUT":
+                    mcx_live_mtm += pos_mtm
+                else:
+                    idx_live_mtm += pos_mtm
             live_mtm = round(live_mtm, 2)
 
             fo_closed = [t for t in self.closed_trades if t.get("symbol") in INDICES]
+            idx_closed = [t for t in fo_closed if INDICES.get(t.get("symbol"), {}).get("type") == "INDEX_OPT"]
+            mcx_closed = [t for t in fo_closed if INDICES.get(t.get("symbol"), {}).get("type") == "MCX_FUT"]
+
             realized_pnl = round(sum(float(t["pnl"]) for t in fo_closed), 2)
             total_net_pnl = round(realized_pnl + live_mtm, 2)
             wins = sum(1 for x in fo_closed if x["pnl"] > 0)
@@ -2126,12 +2125,24 @@ class IntradayV3Engine:
             wr_pct = int(round((wins / len(fo_closed)) * 100.0)) if fo_closed else 0
             day_icon = "🟢" if total_net_pnl >= 0 else "🔴"
 
+            idx_net = round(sum(float(t["pnl"]) for t in idx_closed) + idx_live_mtm, 2)
+            idx_wins = sum(1 for x in idx_closed if x["pnl"] > 0)
+            idx_wr = int(round((idx_wins / len(idx_closed)) * 100.0)) if idx_closed else 0
+            idx_icon = "🟢" if idx_net >= 0 else "🔴"
+
+            mcx_net = round(sum(float(t["pnl"]) for t in mcx_closed) + mcx_live_mtm, 2)
+            mcx_wins = sum(1 for x in mcx_closed if x["pnl"] > 0)
+            mcx_wr = int(round((mcx_wins / len(mcx_closed)) * 100.0)) if mcx_closed else 0
+            mcx_icon = "🟢" if mcx_net >= 0 else "🔴"
+
             lines = [
                 f"{status_header}  |  <code>{hhmm} IST</code>  |  {mode_badge}",
                 f"────────────────────────────",
                 f"💼 <b>Day Net P&amp;L:</b> {day_icon} <b>₹{total_net_pnl:+,.2f}</b>",
                 f"• Realized: <b>₹{realized_pnl:+,.2f}</b>  |  Live MTM: <b>₹{live_mtm:+,.2f}</b>",
                 f"• Trades: <b>{len(fo_closed)}</b> ({wins}W / {losses}L)  |  Win Rate: <b>{wr_pct}%</b>",
+                f"• 📈 <b>Index P&amp;L:</b> {idx_icon} <b>₹{idx_net:+,.2f}</b> ({len(idx_closed)}T | {idx_wr}% Win)",
+                f"• 🛢️ <b>MCX P&amp;L:</b> {mcx_icon} <b>₹{mcx_net:+,.2f}</b> ({len(mcx_closed)}T | {mcx_wr}% Win)",
             ]
 
             if active_snap:
