@@ -21,7 +21,7 @@ except ImportError:
     HAS_UPSTOX_SDK = False
 
 # ==============================================================================
-# 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUEL-ADAPTIVE 5M SPOT + 15M MCX MINI)
+# 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUEL-ADAPTIVE + OPP-ARM REVERSAL EXIT)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -1072,6 +1072,8 @@ class FiveMinVwapReversalStrategy:
         is_whipsaw: bool,
         whipsaw_lbl: str,
         has_open_position: bool,
+        open_pos_side: str = None,
+        open_pos_entry_time: str = "",
         tick_size: float = 0.05,
     ) -> dict:
         if df_5m.empty or len(df_5m) < 2:
@@ -1112,7 +1114,7 @@ class FiveMinVwapReversalStrategy:
         bar_ts = str(closed_bar["timestamp"])
         bar_hhmm = closed_bar["timestamp"].strftime("%H:%M")
 
-        if is_whipsaw:
+        if is_whipsaw and not has_open_position:
             self.armed_setup[idx] = None
             self.pending_entry[idx] = None
             return {"action": "NONE", "status": whipsaw_lbl or "WHIPSAW_CHOP"}
@@ -1158,6 +1160,23 @@ class FiveMinVwapReversalStrategy:
                 }
                 self.armed_setup[idx] = arm
                 just_armed = True
+
+            # OPPOSITE-ARM REVERSAL EXIT: Decisive 5m VWAP cross against open position (after >= 1 bar hold)
+            if has_open_position and open_pos_side and arm is not None and arm["side"] != open_pos_side:
+                bar_after_entry = True
+                if open_pos_entry_time:
+                    bar_after_entry = bar_hhmm > open_pos_entry_time[:5]
+                decisive_opp_close = (
+                    (open_pos_side == "CE" and close_px <= vwap_px - (1.5 * bar_buf))
+                    or (open_pos_side == "PE" and close_px >= vwap_px + (1.5 * bar_buf))
+                )
+                if bar_after_entry and decisive_opp_close:
+                    return {
+                        "action": "EXIT_OPP_ARM",
+                        "opp_side": arm["side"],
+                        "arm_time": bar_hhmm,
+                        "status": f"OPP_ARM {arm['side']}@{bar_hhmm}",
+                    }
 
             if arm is None and not just_armed and not has_open_position:
                 if self._is_ce_entry_candle(closed_bar, bar_buf) and close_px >= vwap_px:
@@ -1208,9 +1227,9 @@ class FiveMinVwapReversalStrategy:
 
 class FifteenMinMcxVwapSentimentStrategy:
     """
-    15-Minute MCX Mini Futures Strategy (Fresh Immediate Entry on VWAP Rejection Close):
+    15-Minute MCX Mini Futures Strategy (Fresh Immediate Entry + Opposite-ARM Reversal Exit):
       - Enters immediately upon close of a fresh (<= 5m old) rejection candle aligned with 1H Sentiment.
-      - Enforces MCX_MAX_RISK_RUPEES cap so oversized contracts are never entered.
+      - Exits immediately if a confirmed 15m opposite-side strong VWAP cross ARM prints against an open position.
     """
 
     def __init__(self):
@@ -1274,6 +1293,8 @@ class FifteenMinMcxVwapSentimentStrategy:
         is_whipsaw: bool,
         whipsaw_lbl: str,
         has_open_position: bool,
+        open_pos_side: str = None,
+        open_pos_entry_time: str = "",
         tick_size: float = 0.05,
         pnl_mult: int = 1,
         now_ist: datetime = None,
@@ -1287,7 +1308,7 @@ class FifteenMinMcxVwapSentimentStrategy:
         sent_now = int(closed_bar.get("sentiment", 0))
         sent_tag = "+VE" if sent_now == 1 else ("-VE" if sent_now == -1 else "NEUT")
 
-        if is_whipsaw:
+        if is_whipsaw and not has_open_position:
             self.armed_setup[idx] = None
             return {"action": "NONE", "status": whipsaw_lbl or "CHOP_15M"}
 
@@ -1315,6 +1336,24 @@ class FifteenMinMcxVwapSentimentStrategy:
                 arm = {"side": "PE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts, "bars_elapsed": 0}
                 self.armed_setup[idx] = arm
                 just_armed = True
+
+            # OPPOSITE-ARM REVERSAL EXIT for 15M MCX Futures
+            if has_open_position and open_pos_side and arm is not None and arm["side"] != open_pos_side:
+                bar_after_entry = True
+                if open_pos_entry_time:
+                    bar_after_entry = bar_hhmm > open_pos_entry_time[:5]
+                decisive_opp_close = (
+                    (open_pos_side == "CE" and close_px <= vwap_px - (1.5 * bar_buf))
+                    or (open_pos_side == "PE" and close_px >= vwap_px + (1.5 * bar_buf))
+                )
+                if bar_after_entry and decisive_opp_close:
+                    opp_lbl = "BUY" if arm["side"] == "CE" else "SELL"
+                    return {
+                        "action": "EXIT_OPP_ARM",
+                        "opp_side": arm["side"],
+                        "arm_time": bar_hhmm,
+                        "status": f"OPP_ARM {opp_lbl}@{bar_hhmm}",
+                    }
 
             bar_is_fresh = True
             if now_ist is not None:
@@ -2399,7 +2438,10 @@ class IntradayV3Engine:
         strat_key = "15M_MCX_VWAP" if is_mcx else "5M_VWAP_MARU"
         pos_key = f"{idx}__{strat_key}"
         with self.pos_lock:
-            has_open_pos = pos_key in self.active_positions
+            open_pos_ref = self.active_positions.get(pos_key)
+            has_open_pos = open_pos_ref is not None
+            open_pos_side = open_pos_ref["side"] if open_pos_ref else None
+            open_pos_entry_t = open_pos_ref.get("entry_time", "") if open_pos_ref else ""
 
         if is_mcx:
             sig = self.vwap_mcx_15m.evaluate_fut_tick_and_15m_bars(
@@ -2409,6 +2451,8 @@ class IntradayV3Engine:
                 is_whipsaw=is_whipsaw,
                 whipsaw_lbl=whipsaw_lbl,
                 has_open_position=has_open_pos,
+                open_pos_side=open_pos_side,
+                open_pos_entry_time=open_pos_entry_t,
                 tick_size=cfg.get("tick_size", 0.05),
                 pnl_mult=int(cfg.get("pnl_multiplier", 1)),
                 now_ist=now_ist,
@@ -2421,10 +2465,20 @@ class IntradayV3Engine:
                 is_whipsaw=is_whipsaw,
                 whipsaw_lbl=whipsaw_lbl,
                 has_open_position=has_open_pos,
+                open_pos_side=open_pos_side,
+                open_pos_entry_time=open_pos_entry_t,
                 tick_size=cfg.get("tick_size", 0.05),
             )
 
-        if sig["action"] == "ENTER":
+        if sig["action"] == "EXIT_OPP_ARM" and has_open_pos:
+            with self.pos_lock:
+                p_curr = self.active_positions.get(pos_key)
+            if p_curr:
+                q_fresh = fetch_ltp_quote([p_curr["instrument_key"]]).get(p_curr["instrument_key"], {})
+                exit_px = float(q_fresh.get("last_price") or p_curr.get("last_ltp") or p_curr["entry_price"])
+                self.close_position_now(pos_key, exit_px, f"OPP_ARM_{sig['opp_side']}_EXIT", now_ist)
+
+        elif sig["action"] == "ENTER":
             bar_ts = str(df_tf.iloc[-2]["timestamp"]) if len(df_tf) >= 2 else ""
             if self.can_trigger_strategy(idx, strat_key, bar_ts):
                 self.dispatch_vwap_entry(
@@ -2717,7 +2771,7 @@ class IntradayV3Engine:
             f"🌅 <b>V3 FUEL-ADAPTIVE ENGINE • ONLINE (5M SPOT + 15M MCX)</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⛽ <b>Fuel Trail:</b> Dynamic SL tightening, Exhaustion/VWAP C2C Lock &amp; Turbo 1:3.5R Target Shift\n"
+            f"⛽ <b>Fuel Trail:</b> Dynamic SL, Opp-ARM Reversal Exit &amp; Turbo 1:3.5R Target Shift\n"
             f"🛢️ <b>MCX Mini Fut:</b> 15M Fresh Rejection + ₹{MCX_MAX_RISK_RUPEES:.0f} Risk Cap"
         )
         self.dashboard_msg_id = None
