@@ -56,9 +56,10 @@ DASHBOARD_PULSE_SEC = 10.0
 # Strategy 1 (Index Options - 5m Spot): Arm + Pullback Rejection + Fuel-Adaptive Dynamic SL/Target
 ENTRY_BUFFER_PCT = 0.0003       # 0.03% buffer for Spot Entry & SL
 MARU_MAX_ARM_BARS = 30          # 30 x 5m bars (2.5 hrs) for Index Options
-MARU_RRR_TARGET = 2.00          # Initial 1:2 Target on Spot (expands up to 1:3.5R on Turbo Fuel)
-TURBO_RRR_TARGET = 3.50         # Expanded Target when Fuel Score >= 70%
+MARU_RRR_TARGET = 2.00          # Initial 1:2 Target on Spot (expands up to 1:3.5R cap on Turbo Fuel)
+TURBO_RRR_TARGET = 3.50         # Hard Max Target Cap when Fuel Score >= 70%
 OPTION_PROFIT_LOCK_PCT = 0.65   # Hard safety lock if option rallies +65%
+ENTRY_GRACE_SEC = 180           # 3-minute structural breathing room unless VWAP breaks with volume
 
 # Strategy 2 (MCX Mini Futures - 15m): Pure 3-Step VWAP + 1H Sentiment Filter (Fresh Rejection Close)
 MCX_MAX_ARM_BARS = 12           # 12 x 15m bars (3 hrs) for MCX Mini Futures
@@ -1437,7 +1438,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED FUEL-ADAPTIVE ENGINE
+# 6. UNIFIED FUEL-ADAPTIVE ENGINE (STRUCTURAL GRACE + WAVE RATCHET TRAIL)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1524,6 +1525,16 @@ class IntradayV3Engine:
             pass
 
     def _compute_fuel_and_dynamic_trail(self, pos: dict, opt_ltp: float, spot_ltp: float = None) -> bool:
+        """
+        Wave-Aware Fuel-Adaptive Trail (One-Way Ratchet + Structural Entry Grace):
+          - Entry Grace (first 3 mins): Allows minor pullbacks above VWAP without premature shakeouts,
+            but cuts SL by 50% immediately if VWAP breaks with volume (>= 1.4x).
+          - Wave-1 Protection: Once trade reaches >= 0.65R (spot) or >= 0.85R (option), any fuel drop
+            (<= 35%), VWAP break, or 35% peak retrace immediately locks Cost + Brokerage so a failed
+            second wave never turns into a loss.
+          - Wave-2 Expansion (capped at 1:3.5R): If fuel re-ignites (>= 70%) past 1.15R, shifts target
+            up to 1:3.5R max and ratchets SL up to +0.55R..+1.35R profit.
+        """
         changed = False
         is_short = pos["tx_side"] == "SELL"
         entry = float(pos["entry_price"])
@@ -1560,12 +1571,24 @@ class IntradayV3Engine:
 
         sp_gain = (spot_ltp - sp_entry) if is_ce_dir else (sp_entry - spot_ltp)
         sp_r_now = sp_gain / sp_risk
+        sp_max_r = max(float(pos.get("sp_max_r", 0.0)), round(sp_r_now, 2))
+        pos["sp_max_r"] = sp_max_r
         retrace_pct = (1.0 - (curr_opt_gain / max_gain)) if max_gain > 0 else 0.0
+
+        # Elapsed seconds since entry for structural grace period
+        elapsed_sec = ENTRY_GRACE_SEC + 1
+        try:
+            today_s = datetime.now(IST).strftime("%Y-%m-%d")
+            e_dt = datetime.strptime(f"{today_s} {str(pos.get('entry_time', ''))[:8]}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+            elapsed_sec = max(0.0, (datetime.now(IST) - e_dt).total_seconds())
+        except Exception:
+            pass
 
         idx = pos["symbol"]
         df_1m = self.latest_dfs.get(idx)
         fuel_score = int(pos.get("fuel_score", 50))
         vwap_broken = False
+        vol_ratio = 1.0
 
         if df_1m is not None and len(df_1m) >= 3:
             last_bar = df_1m.iloc[-1]
@@ -1609,8 +1632,8 @@ class IntradayV3Engine:
             c2c_buf = round_to_tick(max(2.5, sp_entry * 0.00015), tick_sz)
         c2c_sl = round_to_tick((sp_entry + c2c_buf) if is_ce_dir else (sp_entry - c2c_buf), tick_sz)
 
-        # RULE 1: Standard 1R Spot Achievement -> Lock Cost + Brokerage
-        if sp_r_now >= 1.0:
+        # RULE 1: Wave-1 Achieved (>= 1.0R Spot) -> Ratchet SL to Cost + Brokerage
+        if sp_r_now >= 1.0 or sp_max_r >= 1.0:
             better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
             if better_sl:
                 pos["spot_sl"] = c2c_sl
@@ -1618,25 +1641,28 @@ class IntradayV3Engine:
                 sp_sl = c2c_sl
                 changed = True
 
-        # RULE 2: Fuel Exhaustion / VWAP Breakdown / 35% Peak Retrace in Profit -> Immediate Cost + Brokerage Lock
-        in_decent_profit = (sp_r_now >= 0.55) or (opt_max_r >= 0.85)
+        # RULE 2: Post-Wave-1 Exhaustion / VWAP Breakdown / 35% Retrace -> Immediate Cost + Brokerage Lock
+        in_decent_profit = (sp_max_r >= 0.65) or (opt_max_r >= 0.85)
         fuel_exhausted = (fuel_score <= 35) or vwap_broken or (retrace_pct >= 0.35 and opt_max_r >= 0.70)
         if in_decent_profit and fuel_exhausted:
             better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
             if better_sl:
                 pos["spot_sl"] = c2c_sl
-                pos["trail_stage"] = f"FUEL-LOCK C2C({fuel_score}%)"
+                pos["trail_stage"] = f"WAVE1-LOCK({fuel_score}%)"
                 sp_sl = c2c_sl
                 changed = True
 
-        # RULE 3: Turbo Fuel (>= 70%) past 1.10R -> Expand Target to 1:3.5R + Trail 55% of Gain
-        if fuel_score >= 70 and sp_r_now >= 1.10:
+        # RULE 3: Wave-2 Turbo Expansion (Fuel >= 70% past 1.15R, capped at 1:3.5R) -> One-Way Profit Ratchet
+        if fuel_score >= 70 and sp_r_now >= 1.15:
             expanded_tgt = round_to_tick(
                 (sp_entry + TURBO_RRR_TARGET * sp_risk) if is_ce_dir else (sp_entry - TURBO_RRR_TARGET * sp_risk),
                 tick_sz,
             )
+            profit_lock_ratio = 0.65 if sp_r_now >= 2.0 else 0.50
             lock_sl = round_to_tick(
-                max(c2c_sl, sp_entry + 0.55 * sp_gain) if is_ce_dir else min(c2c_sl, sp_entry - 0.55 * sp_gain),
+                max(c2c_sl, sp_entry + profit_lock_ratio * sp_gain)
+                if is_ce_dir else
+                min(c2c_sl, sp_entry - profit_lock_ratio * sp_gain),
                 tick_sz,
             )
             if (is_ce_dir and expanded_tgt > sp_tgt) or (not is_ce_dir and expanded_tgt < sp_tgt):
@@ -1644,19 +1670,31 @@ class IntradayV3Engine:
                 changed = True
             if (is_ce_dir and lock_sl > pos["spot_sl"]) or (not is_ce_dir and lock_sl < pos["spot_sl"]):
                 pos["spot_sl"] = lock_sl
-                pos["trail_stage"] = f"TURBO-TRAIL({fuel_score}%)"
+                pos["trail_stage"] = f"WAVE2-RATCHET({fuel_score}%)"
                 changed = True
 
-        # RULE 4: Dead / Choppy Fuel (<= 25%) right after entry -> Tighten initial SL by 35%
-        if sp_r_now < 0.15 and fuel_score <= 25 and not pos.get("trail_stage"):
-            tight_sl = round_to_tick(
-                (sp_entry - 0.65 * sp_risk) if is_ce_dir else (sp_entry + 0.65 * sp_risk),
-                tick_sz,
-            )
-            if (is_ce_dir and tight_sl > sp_sl) or (not is_ce_dir and tight_sl < sp_sl):
-                pos["spot_sl"] = tight_sl
-                pos["trail_stage"] = f"TIGHT-SL({fuel_score}%)"
-                changed = True
+        # RULE 4: Structural Entry Grace vs Immediate Cut
+        # - During first 3 mins: if VWAP breaks with strong counter volume (>= 1.4x), cut SL immediately to 0.50R.
+        # - After 3 mins: if price never reached 0.25R and fuel is dead (<= 25%), tighten SL to 0.65R.
+        if sp_max_r < 0.25 and not pos.get("trail_stage"):
+            if elapsed_sec <= ENTRY_GRACE_SEC and vwap_broken and vol_ratio >= 1.40:
+                cut_sl = round_to_tick(
+                    (sp_entry - 0.50 * sp_risk) if is_ce_dir else (sp_entry + 0.50 * sp_risk),
+                    tick_sz,
+                )
+                if (is_ce_dir and cut_sl > sp_sl) or (not is_ce_dir and cut_sl < sp_sl):
+                    pos["spot_sl"] = cut_sl
+                    pos["trail_stage"] = f"VWAP-CUT({fuel_score}%)"
+                    changed = True
+            elif elapsed_sec > ENTRY_GRACE_SEC and fuel_score <= 25:
+                tight_sl = round_to_tick(
+                    (sp_entry - 0.65 * sp_risk) if is_ce_dir else (sp_entry + 0.65 * sp_risk),
+                    tick_sz,
+                )
+                if (is_ce_dir and tight_sl > sp_sl) or (not is_ce_dir and tight_sl < sp_sl):
+                    pos["spot_sl"] = tight_sl
+                    pos["trail_stage"] = f"TIGHT-SL({fuel_score}%)"
+                    changed = True
 
         return changed
 
@@ -2546,7 +2584,7 @@ class IntradayV3Engine:
                         "strike": sym, "side": side, "tx_side": tx_side, "display_side": tx_side,
                         "lots": 1, "lot_size": lot_size, "qty": qty, "pnl_units": pnl_mult,
                         "tick_size": tick_sz, "entry_price": fill, "r_unit": spot_risk,
-                        "peak_price": fill, "max_r": 0.0, "fuel_score": 65,
+                        "peak_price": fill, "max_r": 0.0, "sp_max_r": 0.0, "fuel_score": 65,
                         "est_charges": total_est_ch, "last_ltp": fill, "last_spot": spot_price,
                         "spot_entry": spot_entry, "spot_sl": spot_sl, "spot_target": spot_target, "spot_risk": spot_risk,
                         "sl": spot_sl, "target": spot_target,
@@ -2614,7 +2652,7 @@ class IntradayV3Engine:
                         "display_side": side, "lots": 1, "lot_size": int(cfg["lot_size"]),
                         "qty": qty, "pnl_units": qty, "tick_size": tick_sz,
                         "entry_price": fill, "r_unit": est_opt_r,
-                        "peak_price": fill, "max_r": 0.0, "fuel_score": 65,
+                        "peak_price": fill, "max_r": 0.0, "sp_max_r": 0.0, "fuel_score": 65,
                         "est_charges": total_est_ch, "last_ltp": fill, "last_spot": spot_price,
                         "spot_entry": spot_entry, "spot_sl": spot_sl, "spot_target": spot_target, "spot_risk": spot_risk,
                         "sl": spot_sl, "target": spot_target,
@@ -2771,7 +2809,7 @@ class IntradayV3Engine:
             f"🌅 <b>V3 FUEL-ADAPTIVE ENGINE • ONLINE (5M SPOT + 15M MCX)</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⛽ <b>Fuel Trail:</b> Dynamic SL, Opp-ARM Reversal Exit &amp; Turbo 1:3.5R Target Shift\n"
+            f"⛽ <b>Fuel Trail:</b> Structural Grace, Wave-1 C2C Lock, Wave-2 1:3.5R Cap &amp; Opp-VWAP Exit\n"
             f"🛢️ <b>MCX Mini Fut:</b> 15M Fresh Rejection + ₹{MCX_MAX_RISK_RUPEES:.0f} Risk Cap"
         )
         self.dashboard_msg_id = None
