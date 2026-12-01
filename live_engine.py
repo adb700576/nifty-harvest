@@ -55,7 +55,7 @@ DASHBOARD_PULSE_SEC = 10.0
 
 # Strategy 1 (Index Options - 5m Spot): Arm + Pullback Rejection + Fuel-Adaptive Dynamic SL/Target
 ENTRY_BUFFER_PCT = 0.0003       # 0.03% buffer for Spot Entry & SL
-MARU_MAX_ARM_BARS = 8           # 8 x 5m bars (40 mins max lifetime for fresh VWAP cross ARM)
+MARU_MAX_ARM_BARS = 24           # 8 x 5m bars (40 mins max lifetime for fresh VWAP cross ARM)
 MAX_VWAP_PULLBACK_DIST_PCT = 0.0012  # Reject pullback entries closing > 0.12% away from VWAP
 MARU_RRR_TARGET = 2.00          # Initial 1:2 Target on Spot (expands up to 1:3.5R cap on Turbo Fuel)
 TURBO_RRR_TARGET = 3.50         # Hard Max Target Cap when Fuel Score >= 70%
