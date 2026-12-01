@@ -21,7 +21,7 @@ except ImportError:
     HAS_UPSTOX_SDK = False
 
 # ==============================================================================
-# 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUEL-ADAPTIVE + SLIPPAGE-SAFE C2C)
+# 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUT-VOL VWAP + FRESH ARM + FUEL TRAIL)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -55,7 +55,8 @@ DASHBOARD_PULSE_SEC = 10.0
 
 # Strategy 1 (Index Options - 5m Spot): Arm + Pullback Rejection + Fuel-Adaptive Dynamic SL/Target
 ENTRY_BUFFER_PCT = 0.0003       # 0.03% buffer for Spot Entry & SL
-MARU_MAX_ARM_BARS = 30          # 30 x 5m bars (2.5 hrs) for Index Options
+MARU_MAX_ARM_BARS = 8           # 8 x 5m bars (40 mins max lifetime for fresh VWAP cross ARM)
+MAX_VWAP_PULLBACK_DIST_PCT = 0.0012  # Reject pullback entries closing > 0.12% away from VWAP
 MARU_RRR_TARGET = 2.00          # Initial 1:2 Target on Spot (expands up to 1:3.5R cap on Turbo Fuel)
 TURBO_RRR_TARGET = 3.50         # Hard Max Target Cap when Fuel Score >= 70%
 OPTION_PROFIT_LOCK_PCT = 0.65   # Hard safety lock if option rallies +65%
@@ -900,10 +901,18 @@ def fetch_option_chain(spot_key: str, expiry_date: str) -> list:
 # ==============================================================================
 # 4. TECHNICAL INDICATORS & 5M SPOT / 15M MCX VWAP STRATEGIES
 # ==============================================================================
-def add_full_indicators(df: pd.DataFrame, with_1h_sentiment: bool = False) -> pd.DataFrame:
+def add_full_indicators(df: pd.DataFrame, with_1h_sentiment: bool = False, fut_vol_df: pd.DataFrame = None) -> pd.DataFrame:
     if df.empty:
         return df
     x = df.copy()
+
+    # Anchor zero-volume Index Spot candles with active Index Futures 1-minute volume
+    if fut_vol_df is not None and not fut_vol_df.empty and (x["volume"] <= 0).all():
+        vol_map = fut_vol_df.set_index("timestamp")["volume"]
+        mapped_vol = x["timestamp"].map(vol_map).fillna(0.0)
+        if (mapped_vol > 0).any():
+            x["volume"] = mapped_vol
+
     x["ema20"] = x["close"].ewm(span=20, adjust=False).mean()
     x["ema50"] = x["close"].ewm(span=50, adjust=False).mean()
 
@@ -1023,19 +1032,22 @@ class FiveMinVwapReversalStrategy:
             return False
         o, l, c, vwap = float(bar["open"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
         blo, bhi = min(o, c), max(o, c)
-        return (l <= vwap + buf) and (bhi >= vwap - buf) and (blo >= vwap - 2.0 * buf)
+        close_dist_pct = abs(c - vwap) / max(vwap, 1.0)
+        return (l <= vwap + buf) and (bhi >= vwap - buf) and (blo >= vwap - 2.0 * buf) and (close_dist_pct <= MAX_VWAP_PULLBACK_DIST_PCT)
 
     def _is_pe_entry_candle(self, bar: pd.Series, buf: float) -> bool:
         if not (float(bar["upper_wick"]) > float(bar["lower_wick"])):
             return False
         o, h, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["close"]), float(bar["vwap"])
         blo, bhi = min(o, c), max(o, c)
-        return (h >= vwap - buf) and (blo <= vwap + buf) and (bhi <= vwap + 2.0 * buf)
+        close_dist_pct = abs(c - vwap) / max(vwap, 1.0)
+        return (h >= vwap - buf) and (blo <= vwap + buf) and (bhi <= vwap + 2.0 * buf) and (close_dist_pct <= MAX_VWAP_PULLBACK_DIST_PCT)
 
     def replay_today_completed_bars(self, idx: str, df_5m: pd.DataFrame, tick_size: float = 0.05):
         if df_5m.empty or len(df_5m) < 2:
             return
-        for i in range(len(df_5m) - 1):
+        start_idx = max(0, len(df_5m) - 1 - MARU_MAX_ARM_BARS)
+        for i in range(start_idx, len(df_5m) - 1):
             bar = df_5m.iloc[i]
             bar_ts = str(bar["timestamp"])
             bar_hhmm = bar["timestamp"].strftime("%H:%M")
@@ -1264,7 +1276,8 @@ class FifteenMinMcxVwapSentimentStrategy:
     def replay_today_completed_bars(self, idx: str, df_15m: pd.DataFrame, tick_size: float = 0.05):
         if df_15m.empty or len(df_15m) < 2:
             return
-        for i in range(len(df_15m) - 1):
+        start_idx = max(0, len(df_15m) - 1 - MCX_MAX_ARM_BARS)
+        for i in range(start_idx, len(df_15m) - 1):
             bar = df_15m.iloc[i]
             bar_ts = str(bar["timestamp"])
             bar_hhmm = bar["timestamp"].strftime("%H:%M")
@@ -1438,7 +1451,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED FUEL-ADAPTIVE ENGINE (SLIPPAGE-SAFE C2C + WAVE RATCHET TRAIL)
+# 6. UNIFIED FUEL-ADAPTIVE ENGINE (FUT-VOL VWAP + CLEAN EXIT ARM WIPE)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1525,15 +1538,6 @@ class IntradayV3Engine:
             pass
 
     def _compute_fuel_and_dynamic_trail(self, pos: dict, opt_ltp: float, spot_ltp: float = None) -> bool:
-        """
-        Wave-Aware Fuel-Adaptive Trail with Slippage + Brokerage + Theta-Covered Cost-to-Cost:
-          - Computes slippage-aware c2c_sl (covering brokerage, taxes, bid-ask slippage & theta decay)
-            and only activates c2c_sl once spot has safely cleared c2c_sl + 2 ticks.
-          - Entry Grace (first 3 mins): Allows minor pullbacks above VWAP without premature shakeouts,
-            but cuts SL by 50% immediately if VWAP breaks with volume (>= 1.4x).
-          - Wave-2 Expansion (capped at 1:3.5R): If fuel re-ignites (>= 70%) past 1.15R, shifts target
-            up to 1:3.5R max and ratchets SL up to +0.50R..+0.65R of gain.
-        """
         changed = False
         is_short = pos["tx_side"] == "SELL"
         entry = float(pos["entry_price"])
@@ -1622,7 +1626,6 @@ class IntradayV3Engine:
             fuel_score = max(0, min(100, score))
             pos["fuel_score"] = fuel_score
 
-        # Slippage + Brokerage + Theta-Adjusted Cost-to-Cost Buffer
         if pos["type"] == "MCX_FUT":
             est_ch = float(pos.get("est_charges", 45.0))
             p_units = max(float(pos.get("pnl_units", 1)), 1.0)
@@ -1632,7 +1635,6 @@ class IntradayV3Engine:
         else:
             est_ch = float(pos.get("est_charges", 65.0))
             q_units = max(float(pos.get("qty", 1)), 1.0)
-            # Option points needed to cover charges (~₹65) + entry/exit bid-ask slippage (~4.5 opt pts)
             req_opt_pts = (est_ch / q_units) + 4.5
             spot_pts_from_opt = req_opt_pts / DEFAULT_ATM_DELTA
             c2c_buf = round_to_tick(max(12.0, sp_entry * 0.00035, spot_pts_from_opt), tick_sz)
@@ -2351,6 +2353,14 @@ class IntradayV3Engine:
         idx = pos["symbol"]
         self.last_exit_ts[pos_key] = time.time()
 
+        # Wipe any stale pre-trade ARM/pending setup on exit (unless exited by a fresh OPP_ARM reversal)
+        if not str(exit_reason).startswith("OPP_ARM_"):
+            if pos["type"] == "MCX_FUT":
+                self.vwap_mcx_15m.armed_setup[idx] = None
+            else:
+                self.vwap_maru_5m.armed_setup[idx] = None
+                self.vwap_maru_5m.pending_entry[idx] = None
+
         df_curr = self.latest_dfs.get(idx)
         if df_curr is not None and not df_curr.empty:
             self.last_exit_candle_ts[pos_key] = str(df_curr["timestamp"].iloc[-1])
@@ -2432,7 +2442,14 @@ class IntradayV3Engine:
         if raw_df.empty:
             return None
 
-        df_1m = add_full_indicators(raw_df, with_1h_sentiment=False)
+        # Fetch active Index Futures 1m volume so Spot VWAP matches volume-weighted TradingView VWAP
+        fut_vol_df = None
+        if not is_mcx:
+            fut_ik = self.fut_contracts.get(idx, {}).get("instrument_key", "")
+            if fut_ik:
+                fut_vol_df = fetch_intraday_candles(fut_ik, 1)
+
+        df_1m = add_full_indicators(raw_df, with_1h_sentiment=False, fut_vol_df=fut_vol_df)
         self.latest_dfs[idx] = df_1m
 
         curr_1m = df_1m.iloc[-1]
@@ -2450,7 +2467,7 @@ class IntradayV3Engine:
             pcr = self.analyze_pcr(idx, chain)
 
         warmup_df = self.mcx_warmup_15m.get(idx) if is_mcx else None
-        df_tf = build_resampled_tf_df(raw_df, tf_mins=tf_mins, warmup_df=warmup_df, with_1h_sentiment=is_mcx)
+        df_tf = build_resampled_tf_df(df_1m, tf_mins=tf_mins, warmup_df=warmup_df, with_1h_sentiment=is_mcx)
         self.latest_tf_dfs[idx] = df_tf
 
         if idx not in self.replayed_today_symbols and not df_tf.empty:
@@ -2814,10 +2831,10 @@ class IntradayV3Engine:
         holiday_checked_0922 = False
 
         notify(
-            f"🌅 <b>V3 FUEL-ADAPTIVE ENGINE • ONLINE (5M SPOT + 15M MCX)</b>\n"
+            f"🌅 <b>V3 FUEL-ADAPTIVE ENGINE • ONLINE (5M FUT-VOL VWAP + 15M MCX)</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⛽ <b>Fuel Trail:</b> Slippage-Covered C2C, Structural Grace &amp; Opp-VWAP Exit\n"
+            f"⛽ <b>Updates:</b> Fut-Vol Anchored VWAP, 40m Fresh ARM, Clean Exit Wipe &amp; Slippage C2C\n"
             f"🛢️ <b>MCX Mini Fut:</b> 15M Fresh Rejection + ₹{MCX_MAX_RISK_RUPEES:.0f} Risk Cap"
         )
         self.dashboard_msg_id = None
