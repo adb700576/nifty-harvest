@@ -21,7 +21,7 @@ except ImportError:
     HAS_UPSTOX_SDK = False
 
 # ==============================================================================
-# 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUEL-ADAPTIVE + OPP-ARM REVERSAL EXIT)
+# 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUEL-ADAPTIVE + SLIPPAGE-SAFE C2C)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -108,7 +108,7 @@ MCX_MINI_SYMBOLS = {
     "NATURALGAS": "NATGASMINI",
     "GOLD":       "GOLDM",
     "SILVER":     "SILVERM",
-    "COPPER":     "COPPERM",
+    "COPPER":     "COPPER",
 }
 
 _MCX_BOD_CACHE = None
@@ -1438,7 +1438,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED FUEL-ADAPTIVE ENGINE (STRUCTURAL GRACE + WAVE RATCHET TRAIL)
+# 6. UNIFIED FUEL-ADAPTIVE ENGINE (SLIPPAGE-SAFE C2C + WAVE RATCHET TRAIL)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1526,14 +1526,13 @@ class IntradayV3Engine:
 
     def _compute_fuel_and_dynamic_trail(self, pos: dict, opt_ltp: float, spot_ltp: float = None) -> bool:
         """
-        Wave-Aware Fuel-Adaptive Trail (One-Way Ratchet + Structural Entry Grace):
+        Wave-Aware Fuel-Adaptive Trail with Slippage + Brokerage + Theta-Covered Cost-to-Cost:
+          - Computes slippage-aware c2c_sl (covering brokerage, taxes, bid-ask slippage & theta decay)
+            and only activates c2c_sl once spot has safely cleared c2c_sl + 2 ticks.
           - Entry Grace (first 3 mins): Allows minor pullbacks above VWAP without premature shakeouts,
             but cuts SL by 50% immediately if VWAP breaks with volume (>= 1.4x).
-          - Wave-1 Protection: Once trade reaches >= 0.65R (spot) or >= 0.85R (option), any fuel drop
-            (<= 35%), VWAP break, or 35% peak retrace immediately locks Cost + Brokerage so a failed
-            second wave never turns into a loss.
           - Wave-2 Expansion (capped at 1:3.5R): If fuel re-ignites (>= 70%) past 1.15R, shifts target
-            up to 1:3.5R max and ratchets SL up to +0.55R..+1.35R profit.
+            up to 1:3.5R max and ratchets SL up to +0.50R..+0.65R of gain.
         """
         changed = False
         is_short = pos["tx_side"] == "SELL"
@@ -1575,7 +1574,6 @@ class IntradayV3Engine:
         pos["sp_max_r"] = sp_max_r
         retrace_pct = (1.0 - (curr_opt_gain / max_gain)) if max_gain > 0 else 0.0
 
-        # Elapsed seconds since entry for structural grace period
         elapsed_sec = ENTRY_GRACE_SEC + 1
         try:
             today_s = datetime.now(IST).strftime("%Y-%m-%d")
@@ -1624,31 +1622,43 @@ class IntradayV3Engine:
             fuel_score = max(0, min(100, score))
             pos["fuel_score"] = fuel_score
 
+        # Slippage + Brokerage + Theta-Adjusted Cost-to-Cost Buffer
         if pos["type"] == "MCX_FUT":
             est_ch = float(pos.get("est_charges", 45.0))
             p_units = max(float(pos.get("pnl_units", 1)), 1.0)
-            c2c_buf = round_to_tick((est_ch / p_units) + (2.0 * tick_sz), tick_sz)
+            charges_pts = est_ch / p_units
+            slippage_pts = max(4.0 * tick_sz, sp_entry * 0.00025)
+            c2c_buf = round_to_tick(charges_pts + slippage_pts, tick_sz)
         else:
-            c2c_buf = round_to_tick(max(2.5, sp_entry * 0.00015), tick_sz)
-        c2c_sl = round_to_tick((sp_entry + c2c_buf) if is_ce_dir else (sp_entry - c2c_buf), tick_sz)
+            est_ch = float(pos.get("est_charges", 65.0))
+            q_units = max(float(pos.get("qty", 1)), 1.0)
+            # Option points needed to cover charges (~₹65) + entry/exit bid-ask slippage (~4.5 opt pts)
+            req_opt_pts = (est_ch / q_units) + 4.5
+            spot_pts_from_opt = req_opt_pts / DEFAULT_ATM_DELTA
+            c2c_buf = round_to_tick(max(12.0, sp_entry * 0.00035, spot_pts_from_opt), tick_sz)
 
-        # RULE 1: Wave-1 Achieved (>= 1.0R Spot) -> Ratchet SL to Cost + Brokerage
-        if sp_r_now >= 1.0 or sp_max_r >= 1.0:
+        c2c_sl = round_to_tick((sp_entry + c2c_buf) if is_ce_dir else (sp_entry - c2c_buf), tick_sz)
+        spot_safely_past_c2c = (
+            (spot_ltp > c2c_sl + (2.0 * tick_sz)) if is_ce_dir else (spot_ltp < c2c_sl - (2.0 * tick_sz))
+        )
+
+        # RULE 1: Wave-1 Achieved (>= 1.0R Spot) -> Ratchet SL to Slippage-Covered Cost-to-Cost
+        if (sp_r_now >= 1.0 or sp_max_r >= 1.0) and spot_safely_past_c2c:
             better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
             if better_sl:
                 pos["spot_sl"] = c2c_sl
-                pos["trail_stage"] = f"1R+BRK({fuel_score}%)"
+                pos["trail_stage"] = f"1R+SLIP({fuel_score}%)"
                 sp_sl = c2c_sl
                 changed = True
 
-        # RULE 2: Post-Wave-1 Exhaustion / VWAP Breakdown / 35% Retrace -> Immediate Cost + Brokerage Lock
-        in_decent_profit = (sp_max_r >= 0.65) or (opt_max_r >= 0.85)
+        # RULE 2: Post-Wave-1 Exhaustion / VWAP Breakdown / 35% Retrace -> Slippage-Covered C2C Lock
+        in_decent_profit = (sp_max_r >= 0.70) or (opt_max_r >= 0.85)
         fuel_exhausted = (fuel_score <= 35) or vwap_broken or (retrace_pct >= 0.35 and opt_max_r >= 0.70)
-        if in_decent_profit and fuel_exhausted:
+        if in_decent_profit and fuel_exhausted and spot_safely_past_c2c:
             better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
             if better_sl:
                 pos["spot_sl"] = c2c_sl
-                pos["trail_stage"] = f"WAVE1-LOCK({fuel_score}%)"
+                pos["trail_stage"] = f"WAVE1-C2C({fuel_score}%)"
                 sp_sl = c2c_sl
                 changed = True
 
@@ -1674,8 +1684,6 @@ class IntradayV3Engine:
                 changed = True
 
         # RULE 4: Structural Entry Grace vs Immediate Cut
-        # - During first 3 mins: if VWAP breaks with strong counter volume (>= 1.4x), cut SL immediately to 0.50R.
-        # - After 3 mins: if price never reached 0.25R and fuel is dead (<= 25%), tighten SL to 0.65R.
         if sp_max_r < 0.25 and not pos.get("trail_stage"):
             if elapsed_sec <= ENTRY_GRACE_SEC and vwap_broken and vol_ratio >= 1.40:
                 cut_sl = round_to_tick(
@@ -2809,7 +2817,7 @@ class IntradayV3Engine:
             f"🌅 <b>V3 FUEL-ADAPTIVE ENGINE • ONLINE (5M SPOT + 15M MCX)</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⛽ <b>Fuel Trail:</b> Structural Grace, Wave-1 C2C Lock, Wave-2 1:3.5R Cap &amp; Opp-VWAP Exit\n"
+            f"⛽ <b>Fuel Trail:</b> Slippage-Covered C2C, Structural Grace &amp; Opp-VWAP Exit\n"
             f"🛢️ <b>MCX Mini Fut:</b> 15M Fresh Rejection + ₹{MCX_MAX_RISK_RUPEES:.0f} Risk Cap"
         )
         self.dashboard_msg_id = None
