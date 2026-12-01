@@ -21,7 +21,7 @@ except ImportError:
     HAS_UPSTOX_SDK = False
 
 # ==============================================================================
-# 1. CONFIGURATION & GOOGLE SHEETS SYNC (OPTION B: 5M INDEX SPOT + 15M MCX MINI)
+# 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUEL-ADAPTIVE 5M SPOT + 15M MCX MINI)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -31,7 +31,7 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
     handlers=[logging.StreamHandler(sys.stdout)],
 )
-log = logging.getLogger("V3_INDEX_5M_SPOT_MCX_15M_ENGINE")
+log = logging.getLogger("V3_FUEL_ADAPTIVE_ENGINE")
 
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -53,16 +53,19 @@ WHIPSAW_MIN_VWAP_SLOPE = 0.0006 # Minimum 0.06% VWAP slope over 6 bars to avoid 
 STARTUP_WARMUP_SEC = 0          # No artificial startup delay
 DASHBOARD_PULSE_SEC = 10.0
 
-# Strategy 1 (Index Options - 5m Spot Option B): Arm + Pullback Rejection + 1:2 Target + +50% Option Lock
+# Strategy 1 (Index Options - 5m Spot): Arm + Pullback Rejection + Fuel-Adaptive Dynamic SL/Target
 ENTRY_BUFFER_PCT = 0.0003       # 0.03% buffer for Spot Entry & SL
 MARU_MAX_ARM_BARS = 30          # 30 x 5m bars (2.5 hrs) for Index Options
-MARU_RRR_TARGET = 2.00          # Fixed 1:2 Target on Spot (1R -> Cost-to-Cost)
-OPTION_PROFIT_LOCK_PCT = 0.50   # Lock profit if real option rallies +50%
+MARU_RRR_TARGET = 2.00          # Initial 1:2 Target on Spot (expands up to 1:3.5R on Turbo Fuel)
+TURBO_RRR_TARGET = 3.50         # Expanded Target when Fuel Score >= 70%
+OPTION_PROFIT_LOCK_PCT = 0.65   # Hard safety lock if option rallies +65%
 
-# Strategy 2 (MCX Mini Futures - 15m): Pure 3-Step VWAP + 1H Sentiment Filter (Immediate Entry on Rejection Close)
+# Strategy 2 (MCX Mini Futures - 15m): Pure 3-Step VWAP + 1H Sentiment Filter (Fresh Rejection Close)
 MCX_MAX_ARM_BARS = 12           # 12 x 15m bars (3 hrs) for MCX Mini Futures
 MCX_VWAP_TOUCH_TOL_PCT = 0.0003 # 0.03% Pullback touch tolerance near VWAP
 MCX_MAX_FUT_RISK_PCT = 0.0085   # Max 0.85% Futures SL cap (blocks oversized candles)
+MCX_MAX_RISK_RUPEES = 1500.0    # Hard rupee risk cap per MCX trade (blocks oversized standard contracts)
+MCX_MAX_BAR_AGE_MIN = 5.0       # Only enter on fresh 15m rejection bars (blocks stale replay entries)
 
 DEFAULT_ATM_DELTA = 0.50
 MIN_OPTION_PREMIUM = 25.0
@@ -104,7 +107,7 @@ MCX_MINI_SYMBOLS = {
     "NATURALGAS": "NATGASMINI",
     "GOLD":       "GOLDM",
     "SILVER":     "SILVERM",
-    "COPPER":     "COPPER",
+    "COPPER":     "COPPERM",
 }
 
 _MCX_BOD_CACHE = None
@@ -278,7 +281,6 @@ def _normalize_time_str(val) -> str:
 
 
 def _read_journal_rows_safely(filepath: str) -> list:
-    """Reads trade_journal.csv safely even if older rows had 22 columns (without peak_price/max_r)."""
     if not os.path.isfile(filepath):
         return []
     out = []
@@ -836,7 +838,6 @@ def fetch_intraday_candles(instrument_key: str, interval_min: int = 1) -> pd.Dat
 
 
 def fetch_historical_warmup_candles(instrument_key: str, interval_min: int = 15, days_back: int = 4) -> pd.DataFrame:
-    """Fetches multi-day historical candles so MCX 1H EMA-20 sentiment filter is primed at 09:00 open."""
     if not instrument_key:
         return pd.DataFrame()
     now_ist = datetime.now(IST)
@@ -896,7 +897,7 @@ def fetch_option_chain(spot_key: str, expiry_date: str) -> list:
 
 
 # ==============================================================================
-# 4. TECHNICAL INDICATORS & 5M SPOT (OPTION B) / 15M MCX VWAP STRATEGIES
+# 4. TECHNICAL INDICATORS & 5M SPOT / 15M MCX VWAP STRATEGIES
 # ==============================================================================
 def add_full_indicators(df: pd.DataFrame, with_1h_sentiment: bool = False) -> pd.DataFrame:
     if df.empty:
@@ -1003,15 +1004,6 @@ def is_vwap_whipsaw_chop(df_tf: pd.DataFrame, is_mcx_15m: bool = False) -> tuple
 
 
 class FiveMinVwapReversalStrategy:
-    """
-    Option B (Exact Match to High-Performing 5m Index Spot + Real Option Backtest):
-      1. Runs directly on Index Spot (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, SENSEX).
-      2. ARM on any VWAP cross bar (is_ce_arm / is_pe_arm).
-      3. Direct re-arming if a valid VWAP pullback rejection bar prints while flat.
-      4. Pullback + Rejection wick touching/sweeping VWAP within 0.03% buffer.
-      5. Spot-controlled 1:2 R:R target + 1R cost-to-cost SL shift + +50% real option profit lock.
-    """
-
     def __init__(self):
         self.armed_setup = {}
         self.pending_entry = {}
@@ -1216,13 +1208,9 @@ class FiveMinVwapReversalStrategy:
 
 class FifteenMinMcxVwapSentimentStrategy:
     """
-    15-Minute MCX Mini Futures Strategy (Immediate Entry on VWAP Rejection Close):
-      1. Step 1 (ARM): Strong 15m candle (body >= 45% range) crossing above/below VWAP.
-      2. Step 2 (Pullback Rejection at VWAP): Strictly AFTER the ARM bar, waits up to 12 x 15m bars
-         for a rejection wick near/sweeping VWAP aligned with 1H Sentiment (+1 BUY / -1 SELL).
-      3. Step 3 (Immediate Entry + Candle High/Low Buffer SL): Enters immediately upon the close
-         of the rejection candle without waiting for next-bar high/low breakout; places SL at
-         rejection candle Low - buffer (BUY) or High + buffer (SELL) within 0.85% max risk cap.
+    15-Minute MCX Mini Futures Strategy (Fresh Immediate Entry on VWAP Rejection Close):
+      - Enters immediately upon close of a fresh (<= 5m old) rejection candle aligned with 1H Sentiment.
+      - Enforces MCX_MAX_RISK_RUPEES cap so oversized contracts are never entered.
     """
 
     def __init__(self):
@@ -1287,6 +1275,8 @@ class FifteenMinMcxVwapSentimentStrategy:
         whipsaw_lbl: str,
         has_open_position: bool,
         tick_size: float = 0.05,
+        pnl_mult: int = 1,
+        now_ist: datetime = None,
     ) -> dict:
         if df_15m.empty or len(df_15m) < 2:
             return {"action": "NONE", "status": "SCAN 15M MCX"}
@@ -1326,13 +1316,25 @@ class FifteenMinMcxVwapSentimentStrategy:
                 self.armed_setup[idx] = arm
                 just_armed = True
 
-            # Immediate entry upon VWAP rejection candle close (SL at candle Low - buf / High + buf)
-            if arm is not None and not just_armed and not has_open_position and arm["arm_bar_ts"] != bar_ts:
+            # Check bar freshness so stale bars after restart are never entered late
+            bar_is_fresh = True
+            if now_ist is not None:
+                try:
+                    bar_close_dt = closed_bar["timestamp"].to_pydatetime() + timedelta(minutes=15)
+                    if bar_close_dt.tzinfo is None:
+                        bar_close_dt = bar_close_dt.replace(tzinfo=IST)
+                    age_min = (now_ist - bar_close_dt).total_seconds() / 60.0
+                    bar_is_fresh = age_min <= MCX_MAX_BAR_AGE_MIN
+                except Exception:
+                    bar_is_fresh = True
+
+            if arm is not None and not just_armed and not has_open_position and arm["arm_bar_ts"] != bar_ts and bar_is_fresh:
                 if arm["side"] == "CE" and self._is_buy_pullback_rejection(closed_bar, bar_buf) and sent_now == 1:
                     sp_entry = round_to_tick(live_fut, tick_size)
                     sp_sl = round_to_tick(low_px - bar_buf, tick_size)
                     sp_risk = round(sp_entry - sp_sl, 2)
-                    if sp_risk > 0 and (sp_risk / sp_entry) <= MCX_MAX_FUT_RISK_PCT:
+                    rupee_risk = sp_risk * max(int(pnl_mult), 1)
+                    if sp_risk > 0 and (sp_risk / sp_entry) <= MCX_MAX_FUT_RISK_PCT and rupee_risk <= MCX_MAX_RISK_RUPEES:
                         sp_tgt = round_to_tick(sp_entry + (MARU_RRR_TARGET * sp_risk), tick_size)
                         arm_t = arm["arm_time"]
                         self.armed_setup[idx] = None
@@ -1347,7 +1349,8 @@ class FifteenMinMcxVwapSentimentStrategy:
                     sp_entry = round_to_tick(live_fut, tick_size)
                     sp_sl = round_to_tick(high_px + bar_buf, tick_size)
                     sp_risk = round(sp_sl - sp_entry, 2)
-                    if sp_risk > 0 and (sp_risk / sp_entry) <= MCX_MAX_FUT_RISK_PCT:
+                    rupee_risk = sp_risk * max(int(pnl_mult), 1)
+                    if sp_risk > 0 and (sp_risk / sp_entry) <= MCX_MAX_FUT_RISK_PCT and rupee_risk <= MCX_MAX_RISK_RUPEES:
                         sp_tgt = round_to_tick(sp_entry - (MARU_RRR_TARGET * sp_risk), tick_size)
                         arm_t = arm["arm_time"]
                         self.armed_setup[idx] = None
@@ -1383,7 +1386,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
     try:
         payload = {
             "quantity": qty, "product": "I", "validity": "DAY", "price": limit_price,
-            "tag": "V3_INDEX5M_MCX15M", "instrument_token": instrument_key,
+            "tag": "V3_FUEL_ADAPTIVE", "instrument_token": instrument_key,
             "order_type": "LIMIT", "transaction_type": side,
             "disclosed_quantity": 0, "trigger_price": 0, "is_amo": False,
         }
@@ -1396,7 +1399,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED ENGINE (OPTION B + CLOUD SYNC + HISTORICAL SL GUARD)
+# 6. UNIFIED FUEL-ADAPTIVE ENGINE
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1482,9 +1485,16 @@ class IntradayV3Engine:
         except Exception:
             pass
 
-    def _update_peak_and_spot_1r_shift(self, pos: dict, opt_ltp: float, spot_ltp: float = None) -> bool:
-        """Updates peak price & max R; shifts Spot SL to cost-to-cost at 1R. Must NOT acquire self.pos_lock."""
-        shifted = False
+    def _compute_fuel_and_dynamic_trail(self, pos: dict, opt_ltp: float, spot_ltp: float = None) -> bool:
+        """
+        Non-Conventional Fuel-Adaptive Dynamic SL & Target Engine (Lock-Free):
+          1. Updates option/future peak price and max R.
+          2. Computes real-time Fuel Score (0-100%) using 1m volume surge, VWAP/EMA20 alignment & exhaustion wicks.
+          3. Fuel Exhaustion / VWAP Breakdown in profit -> immediately locks SL to Cost + Brokerage.
+          4. Turbo Fuel (>= 70%) past 1.1R -> expands Target from 1:2R to 1:3.5R & locks 55% of spot gain.
+          5. Dead Fuel (<= 25%) with stalled price -> tightens initial SL by 35%.
+        """
+        changed = False
         is_short = pos["tx_side"] == "SELL"
         entry = float(pos["entry_price"])
         r_unit = max(float(pos.get("r_unit", 1.0)), 1e-6)
@@ -1493,25 +1503,134 @@ class IntradayV3Engine:
         if is_short:
             new_peak = min(prev_peak, opt_ltp)
             max_gain = entry - new_peak
+            curr_opt_gain = entry - opt_ltp
         else:
             new_peak = max(prev_peak, opt_ltp)
             max_gain = new_peak - entry
+            curr_opt_gain = opt_ltp - entry
 
         pos["peak_price"] = round(new_peak, 2)
-        pos["max_r"] = round(max(0.0, max_gain / r_unit), 2)
+        opt_max_r = round(max(0.0, max_gain / r_unit), 2)
+        pos["max_r"] = opt_max_r
 
-        if spot_ltp is not None and spot_ltp > 0:
-            pos["last_spot"] = spot_ltp
-            sp_entry = float(pos.get("spot_entry", 0.0))
-            sp_risk = float(pos.get("spot_risk", 0.0))
-            if sp_entry > 0 and sp_risk > 0 and not pos.get("trail_stage"):
-                is_ce_dir = pos["side"] == "CE"
-                sp_gain = (spot_ltp - sp_entry) if is_ce_dir else (sp_entry - spot_ltp)
-                if sp_gain >= sp_risk:
-                    pos["spot_sl"] = sp_entry
-                    pos["trail_stage"] = "1R COST-TO-COST"
-                    shifted = True
-        return shifted
+        if spot_ltp is None or spot_ltp <= 0:
+            spot_ltp = float(pos.get("last_spot", 0.0))
+        if spot_ltp <= 0:
+            return False
+
+        pos["last_spot"] = spot_ltp
+        is_ce_dir = pos["side"] == "CE"
+        tick_sz = float(pos.get("tick_size", 0.05))
+        sp_entry = float(pos.get("spot_entry", 0.0))
+        sp_risk = max(float(pos.get("spot_risk", 1.0)), tick_sz)
+        sp_sl = float(pos.get("spot_sl", 0.0))
+        sp_tgt = float(pos.get("spot_target", 0.0))
+        if sp_entry <= 0:
+            return False
+
+        sp_gain = (spot_ltp - sp_entry) if is_ce_dir else (sp_entry - spot_ltp)
+        sp_r_now = sp_gain / sp_risk
+        retrace_pct = (1.0 - (curr_opt_gain / max_gain)) if max_gain > 0 else 0.0
+
+        # Calculate real-time Fuel Score (0-100%) from latest 1m structure
+        idx = pos["symbol"]
+        df_1m = self.latest_dfs.get(idx)
+        fuel_score = int(pos.get("fuel_score", 50))
+        vwap_broken = False
+
+        if df_1m is not None and len(df_1m) >= 3:
+            last_bar = df_1m.iloc[-1]
+            prev_bar = df_1m.iloc[-2]
+            vol_ratio = float(last_bar.get("vol_ratio", 1.0))
+            ema20_1m = float(last_bar.get("ema20", spot_ltp))
+            vwap_1m = float(last_bar.get("vwap", spot_ltp))
+
+            against_ema = (spot_ltp < ema20_1m) if is_ce_dir else (spot_ltp > ema20_1m)
+            vwap_broken = (spot_ltp < vwap_1m) if is_ce_dir else (spot_ltp > vwap_1m)
+            heavy_counter_wick = (
+                (float(prev_bar["upper_wick_ratio"]) > 0.55 and float(prev_bar["close"]) < float(prev_bar["open"]))
+                if is_ce_dir else
+                (float(prev_bar["lower_wick_ratio"]) > 0.55 and float(prev_bar["close"]) > float(prev_bar["open"]))
+            )
+
+            score = 50
+            if vol_ratio >= 1.50:
+                score += 25
+            elif vol_ratio < 0.75:
+                score -= 20
+
+            if not vwap_broken and not against_ema:
+                score += 20
+            elif vwap_broken:
+                score -= 30
+            else:
+                score -= 15
+
+            if heavy_counter_wick:
+                score -= 25
+
+            fuel_score = max(0, min(100, score))
+            pos["fuel_score"] = fuel_score
+
+        # Brokerage-covered Cost-to-Cost SL
+        if pos["type"] == "MCX_FUT":
+            est_ch = float(pos.get("est_charges", 45.0))
+            p_units = max(float(pos.get("pnl_units", 1)), 1.0)
+            c2c_buf = round_to_tick((est_ch / p_units) + (2.0 * tick_sz), tick_sz)
+        else:
+            c2c_buf = round_to_tick(max(2.5, sp_entry * 0.00015), tick_sz)
+        c2c_sl = round_to_tick((sp_entry + c2c_buf) if is_ce_dir else (sp_entry - c2c_buf), tick_sz)
+
+        # RULE 1: Standard 1R Spot Achievement -> Lock Cost + Brokerage
+        if sp_r_now >= 1.0:
+            better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
+            if better_sl:
+                pos["spot_sl"] = c2c_sl
+                pos["trail_stage"] = f"1R+BRK({fuel_score}%)"
+                sp_sl = c2c_sl
+                changed = True
+
+        # RULE 2: Fuel Exhaustion / VWAP Breakdown / 35% Peak Retrace in Profit -> Immediate Cost + Brokerage Lock
+        in_decent_profit = (sp_r_now >= 0.55) or (opt_max_r >= 0.85)
+        fuel_exhausted = (fuel_score <= 35) or vwap_broken or (retrace_pct >= 0.35 and opt_max_r >= 0.70)
+        if in_decent_profit and fuel_exhausted:
+            better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
+            if better_sl:
+                pos["spot_sl"] = c2c_sl
+                pos["trail_stage"] = f"FUEL-LOCK C2C({fuel_score}%)"
+                sp_sl = c2c_sl
+                changed = True
+
+        # RULE 3: Turbo Fuel (>= 70%) past 1.10R -> Expand Target to 1:3.5R + Trail 55% of Gain
+        if fuel_score >= 70 and sp_r_now >= 1.10:
+            expanded_tgt = round_to_tick(
+                (sp_entry + TURBO_RRR_TARGET * sp_risk) if is_ce_dir else (sp_entry - TURBO_RRR_TARGET * sp_risk),
+                tick_sz,
+            )
+            lock_sl = round_to_tick(
+                max(c2c_sl, sp_entry + 0.55 * sp_gain) if is_ce_dir else min(c2c_sl, sp_entry - 0.55 * sp_gain),
+                tick_sz,
+            )
+            if (is_ce_dir and expanded_tgt > sp_tgt) or (not is_ce_dir and expanded_tgt < sp_tgt):
+                pos["spot_target"] = expanded_tgt
+                changed = True
+            if (is_ce_dir and lock_sl > pos["spot_sl"]) or (not is_ce_dir and lock_sl < pos["spot_sl"]):
+                pos["spot_sl"] = lock_sl
+                pos["trail_stage"] = f"TURBO-TRAIL({fuel_score}%)"
+                changed = True
+
+        # RULE 4: Dead / Choppy Fuel (<= 25%) right after entry -> Tighten initial SL by 35%
+        if sp_r_now < 0.15 and fuel_score <= 25 and not pos.get("trail_stage"):
+            tight_sl = round_to_tick(
+                (sp_entry - 0.65 * sp_risk) if is_ce_dir else (sp_entry + 0.65 * sp_risk),
+                tick_sz,
+            )
+            if (is_ce_dir and tight_sl > sp_sl) or (not is_ce_dir and tight_sl < sp_sl):
+                pos["spot_sl"] = tight_sl
+                pos["trail_stage"] = f"TIGHT-SL({fuel_score}%)"
+                changed = True
+
+        return changed
 
     def _update_post_exit_peaks(self, quotes: dict):
         if not quotes:
@@ -1565,7 +1684,6 @@ class IntradayV3Engine:
         sync_active_positions_to_google_sheet(serializable)
 
     def _check_historical_1m_breach_while_offline(self, pos: dict, today_str: str) -> tuple:
-        """Checks 1m intraday candles since entry_time so missed SL/Target hits during bot downtime are caught accurately."""
         sp_key = pos.get("spot_key", "")
         entry_t_str = str(pos.get("entry_time", "")).strip()
         if not sp_key or not entry_t_str:
@@ -1594,13 +1712,13 @@ class IntradayV3Engine:
                         sp_sl = sp_entry
                         trailed = True
                         pos["spot_sl"] = sp_entry
-                        pos["trail_stage"] = "1R COST-TO-COST"
+                        pos["trail_stage"] = "1R+BRK"
 
                 if sp_sl > 0 and ((is_ce_dir and bl <= sp_sl) or (not is_ce_dir and bh >= sp_sl)):
                     reason = "SPOT_COST_TO_COST_SL" if trailed else "SPOT_SL_HIT"
                     return reason, sp_sl
                 if sp_tgt > 0 and ((is_ce_dir and bh >= sp_tgt) or (not is_ce_dir and bl <= sp_tgt)):
-                    return "SPOT_TARGET_1_2_HIT", sp_tgt
+                    return "SPOT_TARGET_HIT", sp_tgt
         except Exception:
             pass
         return None, None
@@ -1643,7 +1761,7 @@ class IntradayV3Engine:
                     curr_ltp = float(live_quotes.get(inst_key, {}).get("last_price", pos.get("last_ltp", entry)))
                     curr_spot = float(live_quotes.get(sp_key, {}).get("last_price", pos.get("last_spot", pos.get("spot_entry", 0.0))))
                     pos["last_ltp"] = curr_ltp
-                    self._update_peak_and_spot_1r_shift(pos, curr_ltp, curr_spot)
+                    self._compute_fuel_and_dynamic_trail(pos, curr_ltp, curr_spot)
 
                     self.active_positions[pos_key] = pos
                     self.trade_counter = max(self.trade_counter, int(pos.get("trade_no", 0)), len(self.closed_trades))
@@ -1658,9 +1776,9 @@ class IntradayV3Engine:
                     sp_sl = float(pos.get("spot_sl", 0.0))
                     sp_tgt = float(pos.get("spot_target", 0.0))
                     if curr_spot > 0 and sp_tgt > 0 and ((is_ce_dir and curr_spot >= sp_tgt) or (not is_ce_dir and curr_spot <= sp_tgt)):
-                        immediate_exits.append((pos_key, curr_ltp, "SPOT_TARGET_1_2_HIT"))
+                        immediate_exits.append((pos_key, curr_ltp, "SPOT_TARGET_HIT"))
                     elif pos["type"] == "INDEX_OPT" and curr_ltp >= entry * (1.0 + OPTION_PROFIT_LOCK_PCT):
-                        immediate_exits.append((pos_key, curr_ltp, "OPT_+50%_TARGET"))
+                        immediate_exits.append((pos_key, curr_ltp, "OPT_+65%_TARGET"))
                     elif curr_spot > 0 and sp_sl > 0 and ((is_ce_dir and curr_spot <= sp_sl) or (not is_ce_dir and curr_spot >= sp_sl)):
                         reason = "SPOT_COST_TO_COST_SL" if pos.get("trail_stage") else "SPOT_SL_HIT"
                         immediate_exits.append((pos_key, curr_ltp, reason))
@@ -1836,12 +1954,13 @@ class IntradayV3Engine:
 
                 if opt_match:
                     pos["last_ltp"] = ltp
-                    self._update_peak_and_spot_1r_shift(pos, ltp, None)
+                    if self._compute_fuel_and_dynamic_trail(pos, ltp, None):
+                        needs_save = True
                     if pos["type"] == "INDEX_OPT" and ltp >= float(pos["entry_price"]) * (1.0 + OPTION_PROFIT_LOCK_PCT):
-                        exits_to_run.append((pos_key, ltp, "OPT_+50%_TARGET"))
+                        exits_to_run.append((pos_key, ltp, "OPT_+65%_TARGET"))
 
                 if spot_match:
-                    if self._update_peak_and_spot_1r_shift(pos, pos.get("last_ltp", pos["entry_price"]), ltp):
+                    if self._compute_fuel_and_dynamic_trail(pos, pos.get("last_ltp", pos["entry_price"]), ltp):
                         needs_save = True
                     is_ce_dir = pos["side"] == "CE"
                     sp_sl = float(pos.get("spot_sl", 0.0))
@@ -1849,9 +1968,9 @@ class IntradayV3Engine:
                     exit_opt_ltp = float(pos.get("last_ltp", pos["entry_price"]))
 
                     if sp_tgt > 0 and ((is_ce_dir and ltp >= sp_tgt) or (not is_ce_dir and ltp <= sp_tgt)):
-                        exits_to_run.append((pos_key, exit_opt_ltp, "SPOT_TARGET_1_2_HIT"))
+                        exits_to_run.append((pos_key, exit_opt_ltp, "SPOT_TARGET_HIT"))
                     elif sp_sl > 0 and ((is_ce_dir and ltp <= sp_sl) or (not is_ce_dir and ltp >= sp_sl)):
-                        reason = "SPOT_COST_TO_COST_SL" if pos.get("trail_stage") else "SPOT_SL_HIT"
+                        reason = "FUEL_DYNAMIC_SL" if pos.get("trail_stage") else "SPOT_SL_HIT"
                         exits_to_run.append((pos_key, exit_opt_ltp, reason))
 
         if needs_save and not exits_to_run:
@@ -1970,7 +2089,7 @@ class IntradayV3Engine:
         ]
 
     # ==========================================================================
-    # CLASSIC SINGLE PINNED TELEGRAM DASHBOARD
+    # CLASSIC SINGLE PINNED TELEGRAM DASHBOARD (WITH 1R & LIVE FUEL METER)
     # ==========================================================================
     def render_live_dashboard(self, hhmm: str):
         with self.dashboard_lock:
@@ -1984,7 +2103,7 @@ class IntradayV3Engine:
                 pulse_dot = "🟢" if self.dashboard_pulse else "⚪"
                 status_header = f"{pulse_dot} <b>BOT LIVE</b>"
 
-            mode_badge = "<code>PAPER 5M-SPOT • 15M-MCX</code>" if PAPER_MODE else "<code>LIVE 5M-SPOT • 15M-MCX</code>"
+            mode_badge = "<code>PAPER FUEL-ADAPTIVE</code>" if PAPER_MODE else "<code>LIVE FUEL-ADAPTIVE</code>"
 
             with self.pos_lock:
                 active_snap = sorted(self.active_positions.values(), key=lambda x: x["trade_no"])
@@ -2029,12 +2148,16 @@ class IntradayV3Engine:
                     trail_tag = f" | 🛡️<code>{pos['trail_stage']}</code>" if pos.get("trail_stage") else ""
                     p_icon = "🟢" if pnl >= 0 else "🔴"
                     sp_now = float(pos.get("last_spot", pos.get("spot_entry", 0.0)))
+                    sp_entry = float(pos.get("spot_entry", 0.0))
+                    sp_risk = float(pos.get("spot_risk", 0.0))
+                    sp_1r = round(sp_entry + sp_risk, 2) if pos["side"] == "CE" else round(sp_entry - sp_risk, 2)
                     sp_sl = float(pos.get("spot_sl", 0.0))
                     sp_tgt = float(pos.get("spot_target", 0.0))
+                    fuel_pct = int(pos.get("fuel_score", 50))
                     lines.extend([
                         f"• <b>#{pos['trade_no']} {pos['symbol']}</b> <code>{pos['strike']} {pos['display_side']}</code> (<code>{pos['qty']} Qty</code>){trail_tag}",
                         f"  In: <b>₹{pos['entry_price']:.2f}</b> ({pos['entry_time'][:5]}) → LTP: <b>₹{ltp:.2f}</b> | Peak: <b>₹{peak_px:.2f}</b> (<code>1:{max_r:.1f}R</code>) | Net: {p_icon} <b>₹{pnl:+,.2f}</b>",
-                        f"  Ref: <code>{sp_now:.2f}</code> | SL: <code>{sp_sl:.2f}</code> | Tgt (1:2): <code>{sp_tgt:.2f}</code>",
+                        f"  Ref: <code>{sp_now:.2f}</code> | SL: <code>{sp_sl:.2f}</code> | 1R: <code>{sp_1r:.2f}</code> | Tgt: <code>{sp_tgt:.2f}</code> | Fuel: <code>{fuel_pct}%</code>",
                     ])
 
             lines.extend(["", f"📒 <b>TODAY'S CLOSED TRADES</b>"])
@@ -2108,7 +2231,7 @@ class IntradayV3Engine:
                                 if q_opt.get("last_price"):
                                     pos["last_ltp"] = float(q_opt["last_price"])
                                 sp_val = self.latest_spot_ltp.get(pos["symbol"])
-                                if self._update_peak_and_spot_1r_shift(pos, pos["last_ltp"], sp_val):
+                                if self._compute_fuel_and_dynamic_trail(pos, pos["last_ltp"], sp_val):
                                     needs_save = True
 
                         self._update_post_exit_peaks(quotes)
@@ -2128,7 +2251,7 @@ class IntradayV3Engine:
         if not pos:
             return
 
-        self._update_peak_and_spot_1r_shift(pos, ltp, pos.get("last_spot"))
+        self._compute_fuel_and_dynamic_trail(pos, ltp, pos.get("last_spot"))
         idx = pos["symbol"]
         self.last_exit_ts[pos_key] = time.time()
 
@@ -2204,9 +2327,6 @@ class IntradayV3Engine:
             return False
         return True
 
-    # ==========================================================================
-    # UNIFIED EVALUATOR: OPTION B (5M INDEX SPOT + 15M MCX MINI FUTURES)
-    # ==========================================================================
     def evaluate_instrument(self, idx: str, cfg: dict, now_ist: datetime):
         is_mcx = cfg["type"] == "MCX_FUT"
         tf_mins = int(cfg.get("tf_mins", 15 if is_mcx else 5))
@@ -2279,6 +2399,8 @@ class IntradayV3Engine:
                 whipsaw_lbl=whipsaw_lbl,
                 has_open_position=has_open_pos,
                 tick_size=cfg.get("tick_size", 0.05),
+                pnl_mult=int(cfg.get("pnl_multiplier", 1)),
+                now_ist=now_ist,
             )
         else:
             sig = self.vwap_maru_5m.evaluate_spot_tick_and_5m_bars(
@@ -2337,6 +2459,10 @@ class IntradayV3Engine:
             pnl_mult = int(cfg.get("pnl_multiplier", lot_size))
             tick_sz = cfg.get("tick_size", 0.05)
 
+            if (spot_risk * max(pnl_mult, 1)) > MCX_MAX_RISK_RUPEES:
+                log.info(f"[{idx}] Skipped MCX entry: rupee risk ₹{spot_risk * pnl_mult:.0f} > cap ₹{MCX_MAX_RISK_RUPEES:.0f}")
+                return
+
             ltp = float(fetch_ltp_quote([inst_key]).get(inst_key, {}).get("last_price", spot_price))
             qty = min(lot_size, cfg["freeze_qty"])
             total_est_ch = fetch_exact_trade_charges(inst_key, ltp, ltp, pnl_mult, "MCX_FUT").get("total", 45.0)
@@ -2355,7 +2481,7 @@ class IntradayV3Engine:
                         "strike": sym, "side": side, "tx_side": tx_side, "display_side": tx_side,
                         "lots": 1, "lot_size": lot_size, "qty": qty, "pnl_units": pnl_mult,
                         "tick_size": tick_sz, "entry_price": fill, "r_unit": spot_risk,
-                        "peak_price": fill, "max_r": 0.0,
+                        "peak_price": fill, "max_r": 0.0, "fuel_score": 65,
                         "est_charges": total_est_ch, "last_ltp": fill, "last_spot": spot_price,
                         "spot_entry": spot_entry, "spot_sl": spot_sl, "spot_target": spot_target, "spot_risk": spot_risk,
                         "sl": spot_sl, "target": spot_target,
@@ -2367,7 +2493,7 @@ class IntradayV3Engine:
                 notify(
                     f"\n🎯 <b>NEW 15M MCX ENTRY #{t_no} • {idx}</b>\n"
                     f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Pullback <code>{sig['entry_candle_time']}</code>)\n"
-                    f"📊 <b>Contract:</b> <code>{sym} {tx_side}</code> @ <b>₹{fill:.2f}</b> | Fut SL: <code>{spot_sl:.2f}</code> | Fut Tgt (1:2): <code>{spot_target:.2f}</code>\n"
+                    f"📊 <b>Contract:</b> <code>{sym} {tx_side}</code> @ <b>₹{fill:.2f}</b> | Fut SL: <code>{spot_sl:.2f}</code> | Fut Tgt: <code>{spot_target:.2f}</code>\n"
                 )
                 self.render_live_dashboard(now_ist.strftime("%H:%M"))
         else:
@@ -2423,7 +2549,7 @@ class IntradayV3Engine:
                         "display_side": side, "lots": 1, "lot_size": int(cfg["lot_size"]),
                         "qty": qty, "pnl_units": qty, "tick_size": tick_sz,
                         "entry_price": fill, "r_unit": est_opt_r,
-                        "peak_price": fill, "max_r": 0.0,
+                        "peak_price": fill, "max_r": 0.0, "fuel_score": 65,
                         "est_charges": total_est_ch, "last_ltp": fill, "last_spot": spot_price,
                         "spot_entry": spot_entry, "spot_sl": spot_sl, "spot_target": spot_target, "spot_risk": spot_risk,
                         "sl": spot_sl, "target": spot_target,
@@ -2436,8 +2562,8 @@ class IntradayV3Engine:
                 notify(
                     f"\n🎯 <b>NEW 5M INDEX ENTRY #{t_no} • {idx}</b>\n"
                     f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Candle <code>{sig['entry_candle_time']}</code>)\n"
-                    f"📊 <b>ATM Option:</b> <code>{target_strike} {side}</code> @ <b>₹{fill:.2f}</b> (Opt +50% Lock: ₹{fill * 1.5:.2f})\n"
-                    f"📍 <b>Spot Trigger:</b> <code>{spot_entry:.2f}</code> | <b>Spot SL:</b> <code>{spot_sl:.2f}</code> | <b>Spot Tgt (1:2):</b> <code>{spot_target:.2f}</code>\n"
+                    f"📊 <b>ATM Option:</b> <code>{target_strike} {side}</code> @ <b>₹{fill:.2f}</b> (Opt +65% Lock: ₹{fill * 1.65:.2f})\n"
+                    f"📍 <b>Spot Trigger:</b> <code>{spot_entry:.2f}</code> | <b>Spot SL:</b> <code>{spot_sl:.2f}</code> | <b>Spot Tgt:</b> <code>{spot_target:.2f}</code>\n"
                 )
                 self.render_live_dashboard(now_ist.strftime("%H:%M"))
 
@@ -2461,7 +2587,7 @@ class IntradayV3Engine:
             sp_key = pos.get("spot_key", "")
             curr_spot = float(quotes.get(sp_key, {}).get("last_price", self.latest_spot_ltp.get(pos["symbol"], pos.get("last_spot", 0.0))))
 
-            if self._update_peak_and_spot_1r_shift(pos, ltp, curr_spot):
+            if self._compute_fuel_and_dynamic_trail(pos, ltp, curr_spot):
                 needs_save = True
 
             is_ce_dir = pos["side"] == "CE"
@@ -2474,11 +2600,11 @@ class IntradayV3Engine:
             elif pos["type"] == "MCX_FUT" and hhmm >= mcx_exit_t:
                 exit_reason = "MCX_EOD_EXIT_2315"
             elif curr_spot > 0 and sp_tgt > 0 and ((is_ce_dir and curr_spot >= sp_tgt) or (not is_ce_dir and curr_spot <= sp_tgt)):
-                exit_reason = "SPOT_TARGET_1_2_HIT"
+                exit_reason = "SPOT_TARGET_HIT"
             elif pos["type"] == "INDEX_OPT" and ltp >= float(pos["entry_price"]) * (1.0 + OPTION_PROFIT_LOCK_PCT):
-                exit_reason = "OPT_+50%_TARGET"
+                exit_reason = "OPT_+65%_TARGET"
             elif curr_spot > 0 and sp_sl > 0 and ((is_ce_dir and curr_spot <= sp_sl) or (not is_ce_dir and curr_spot >= sp_sl)):
-                exit_reason = "SPOT_COST_TO_COST_SL" if pos.get("trail_stage") else "SPOT_SL_HIT"
+                exit_reason = "FUEL_DYNAMIC_SL" if pos.get("trail_stage") else "SPOT_SL_HIT"
 
             if exit_reason:
                 self.close_position_now(pos_key, ltp, exit_reason, now_ist)
@@ -2577,11 +2703,11 @@ class IntradayV3Engine:
         holiday_checked_0922 = False
 
         notify(
-            f"🌅 <b>V3 QUANT ENGINE • ONLINE (OPTION B: 5M SPOT + 15M MCX)</b>\n"
+            f"🌅 <b>V3 FUEL-ADAPTIVE ENGINE • ONLINE (5M SPOT + 15M MCX)</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"🧠 <b>Index Options:</b> 5M Spot VWAP Arm + Pullback Rejection (+50% Opt Lock, Pure SL/Tgt)\n"
-            f"🛢️ <b>MCX Mini Fut:</b> 15M 3-Step VWAP + 1H Sentiment Filter (Immediate Entry on VWAP Rejection Close)"
+            f"⛽ <b>Fuel Trail:</b> Dynamic SL tightening, Exhaustion/VWAP C2C Lock &amp; Turbo 1:3.5R Target Shift\n"
+            f"🛢️ <b>MCX Mini Fut:</b> 15M Fresh Rejection + ₹{MCX_MAX_RISK_RUPEES:.0f} Risk Cap"
         )
         self.dashboard_msg_id = None
         self.start_heartbeat_thread()
