@@ -1482,7 +1482,9 @@ class IntradayV3Engine:
         except Exception:
             pass
 
-    def _update_peak_and_spot_1r_shift(self, pos: dict, opt_ltp: float, spot_ltp: float = None):
+    def _update_peak_and_spot_1r_shift(self, pos: dict, opt_ltp: float, spot_ltp: float = None) -> bool:
+        """Updates peak price & max R; shifts Spot SL to cost-to-cost at 1R. Must NOT acquire self.pos_lock."""
+        shifted = False
         is_short = pos["tx_side"] == "SELL"
         entry = float(pos["entry_price"])
         r_unit = max(float(pos.get("r_unit", 1.0)), 1e-6)
@@ -1508,7 +1510,8 @@ class IntradayV3Engine:
                 if sp_gain >= sp_risk:
                     pos["spot_sl"] = sp_entry
                     pos["trail_stage"] = "1R COST-TO-COST"
-                    self.save_active_positions_state()
+                    shifted = True
+        return shifted
 
     def _update_post_exit_peaks(self, quotes: dict):
         if not quotes:
@@ -1824,6 +1827,7 @@ class IntradayV3Engine:
     def on_tick_price(self, instrument_key: str, ltp: float):
         norm_key = instrument_key.replace(":", "|")
         exits_to_run = []
+        needs_save = False
 
         with self.pos_lock:
             for pos_key, pos in self.active_positions.items():
@@ -1837,7 +1841,8 @@ class IntradayV3Engine:
                         exits_to_run.append((pos_key, ltp, "OPT_+50%_TARGET"))
 
                 if spot_match:
-                    self._update_peak_and_spot_1r_shift(pos, pos.get("last_ltp", pos["entry_price"]), ltp)
+                    if self._update_peak_and_spot_1r_shift(pos, pos.get("last_ltp", pos["entry_price"]), ltp):
+                        needs_save = True
                     is_ce_dir = pos["side"] == "CE"
                     sp_sl = float(pos.get("spot_sl", 0.0))
                     sp_tgt = float(pos.get("spot_target", 0.0))
@@ -1848,6 +1853,9 @@ class IntradayV3Engine:
                     elif sp_sl > 0 and ((is_ce_dir and ltp <= sp_sl) or (not is_ce_dir and ltp >= sp_sl)):
                         reason = "SPOT_COST_TO_COST_SL" if pos.get("trail_stage") else "SPOT_SL_HIT"
                         exits_to_run.append((pos_key, exit_opt_ltp, reason))
+
+        if needs_save and not exits_to_run:
+            self.save_active_positions_state()
 
         for pos_key, exit_ltp, reason in exits_to_run:
             with self.pos_lock:
@@ -2084,6 +2092,7 @@ class IntradayV3Engine:
                     all_live_keys = list(dict.fromkeys(opt_keys + trk_keys + spot_keys))
 
                     quotes = fetch_ltp_quote(all_live_keys)
+                    needs_save = False
                     if quotes:
                         for idx, cfg in INDICES.items():
                             sk = cfg.get("spot_key")
@@ -2099,9 +2108,13 @@ class IntradayV3Engine:
                                 if q_opt.get("last_price"):
                                     pos["last_ltp"] = float(q_opt["last_price"])
                                 sp_val = self.latest_spot_ltp.get(pos["symbol"])
-                                self._update_peak_and_spot_1r_shift(pos, pos["last_ltp"], sp_val)
+                                if self._update_peak_and_spot_1r_shift(pos, pos["last_ltp"], sp_val):
+                                    needs_save = True
 
                         self._update_post_exit_peaks(quotes)
+
+                    if needs_save:
+                        self.save_active_positions_state()
 
                     self.render_live_dashboard(datetime.now(IST).strftime("%H:%M"))
                 except Exception:
@@ -2440,6 +2453,7 @@ class IntradayV3Engine:
         opt_keys = [p["instrument_key"] for _, p in pos_items]
         sp_keys = [p["spot_key"] for _, p in pos_items if p.get("spot_key")]
         quotes = fetch_ltp_quote(list(dict.fromkeys(opt_keys + sp_keys)))
+        needs_save = False
 
         for pos_key, pos in pos_items:
             ltp = float(quotes.get(pos["instrument_key"], {}).get("last_price", pos.get("last_ltp", pos["entry_price"])))
@@ -2447,7 +2461,8 @@ class IntradayV3Engine:
             sp_key = pos.get("spot_key", "")
             curr_spot = float(quotes.get(sp_key, {}).get("last_price", self.latest_spot_ltp.get(pos["symbol"], pos.get("last_spot", 0.0))))
 
-            self._update_peak_and_spot_1r_shift(pos, ltp, curr_spot)
+            if self._update_peak_and_spot_1r_shift(pos, ltp, curr_spot):
+                needs_save = True
 
             is_ce_dir = pos["side"] == "CE"
             sp_sl = float(pos.get("spot_sl", 0.0))
@@ -2467,6 +2482,10 @@ class IntradayV3Engine:
 
             if exit_reason:
                 self.close_position_now(pos_key, ltp, exit_reason, now_ist)
+                needs_save = False
+
+        if needs_save:
+            self.save_active_positions_state()
 
     def shutdown_cleanly(self, now_ist: datetime, reason_label: str):
         if reason_label == "MANUAL STOP":
