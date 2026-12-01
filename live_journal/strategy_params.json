@@ -1,15 +1,15 @@
 {
-  "brain_version": "v2026.11.30.2335",
-  "target_session_date": "2026-12-01",
-  "is_expiry_day": true,
-  "driver_gear": 2,
+  "brain_version": "v2026.12.01.2335",
+  "target_session_date": "2026-12-02",
+  "is_expiry_day": false,
+  "driver_gear": 1,
   "capital_per_trade": 25000.0,
   "mcx_capital_per_trade": 150000.0,
   "max_daily_loss_inr": 3750.0,
-  "index_max_risk_inr": 1250.0,
-  "mcx_max_risk_inr": 3750.0,
-  "min_fuel_score": 44.0,
-  "expiry_slope_fuel_score": 31.0,
+  "index_max_risk_inr": 1062.5,
+  "mcx_max_risk_inr": 3187.5,
+  "min_fuel_score": 46.0,
+  "expiry_slope_fuel_score": 33.0,
   "expiry_slope_start": "13:45",
   "expiry_slope_end": "14:45",
   "expiry_strike_offset": 0,
@@ -51,11 +51,31 @@
       "cooldown": false
     },
     "MIDCPNIFTY": {
-      "min_fuel": 44.0,
+      "min_fuel": 47.0,
+      "cooldown": true
+    },
+    "SENSEX": {
+      "min_fuel": 46.0,
       "cooldown": false
+    },
+    "CRUDEOIL": {
+      "min_fuel": 46.0,
+      "cooldown": false
+    },
+    "BANKNIFTY": {
+      "min_fuel": 46.0,
+      "cooldown": false
+    },
+    "COPPER": {
+      "min_fuel": 49.0,
+      "cooldown": true
+    },
+    "FINNIFTY": {
+      "min_fuel": 49.0,
+      "cooldown": true
     }
   },
-  "last_lesson": "High Precision -> Upshift Gear 2 (PF 857.86)",
+  "last_lesson": "SHIELD TRIGGERED -> Gear 2->1 | Risk & Fuel tightened (Day \u20b9-20641) | MIDCPNIFTY Cooldown (Fuel 47.0+) | COPPER Cooldown (Fuel 49.0+) | FINNIFTY Cooldown (Fuel 49.0+)",
   "sl_buffer_mult": 0.12,
   "last_tuned": "2026-11-21 16:52 IST",
   "event_mode": false,
