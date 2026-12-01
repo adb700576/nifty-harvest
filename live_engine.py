@@ -21,7 +21,7 @@ except ImportError:
     HAS_UPSTOX_SDK = False
 
 # ==============================================================================
-# 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUT-VOL VWAP + FRESH ARM + FUEL TRAIL)
+# 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUT-VOL VWAP + TF FUEL + NO MCX RISK CAP)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -54,20 +54,18 @@ STARTUP_WARMUP_SEC = 0          # No artificial startup delay
 DASHBOARD_PULSE_SEC = 10.0
 
 # Strategy 1 (Index Options - 5m Spot): Arm + Pullback Rejection + Fuel-Adaptive Dynamic SL/Target
-ENTRY_BUFFER_PCT = 0.0003       # 0.03% buffer for Spot Entry & SL
-MARU_MAX_ARM_BARS = 24           # 8 x 5m bars (40 mins max lifetime for fresh VWAP cross ARM)
+ENTRY_BUFFER_PCT = 0.0003            # 0.03% buffer for Spot Entry & SL
+MARU_MAX_ARM_BARS = 24               # 24 x 5m bars (120 mins max lifetime for fresh VWAP cross ARM)
 MAX_VWAP_PULLBACK_DIST_PCT = 0.0012  # Reject pullback entries closing > 0.12% away from VWAP
-MARU_RRR_TARGET = 2.00          # Initial 1:2 Target on Spot (expands up to 1:3.5R cap on Turbo Fuel)
-TURBO_RRR_TARGET = 3.50         # Hard Max Target Cap when Fuel Score >= 70%
-OPTION_PROFIT_LOCK_PCT = 0.65   # Hard safety lock if option rallies +65%
-ENTRY_GRACE_SEC = 180           # 3-minute structural breathing room unless VWAP breaks with volume
+MARU_RRR_TARGET = 2.00               # Initial 1:2 Target on Spot (expands up to 1:3.5R cap on Turbo Fuel)
+TURBO_RRR_TARGET = 3.50              # Hard Max Target Cap when Fuel Score >= 70%
+OPTION_PROFIT_LOCK_PCT = 0.65        # Hard safety lock if option rallies +65%
+ENTRY_GRACE_SEC = 180                # 3-minute structural breathing room for Index Options
 
-# Strategy 2 (MCX Mini Futures - 15m): Pure 3-Step VWAP + 1H Sentiment Filter (Fresh Rejection Close)
-MCX_MAX_ARM_BARS = 12           # 12 x 15m bars (3 hrs) for MCX Mini Futures
-MCX_VWAP_TOUCH_TOL_PCT = 0.0003 # 0.03% Pullback touch tolerance near VWAP
-MCX_MAX_FUT_RISK_PCT = 0.0085   # Max 0.85% Futures SL cap (blocks oversized candles)
-MCX_MAX_RISK_RUPEES = 1500.0    # Hard rupee risk cap per MCX trade (blocks oversized standard contracts)
-MCX_MAX_BAR_AGE_MIN = 5.0       # Only enter on fresh 15m rejection bars (blocks stale replay entries)
+# Strategy 2 (MCX Mini Futures - 15m): Pure 3-Step VWAP + 1H Sentiment Filter (No Rupee/Pct Risk Cap)
+MCX_MAX_ARM_BARS = 12                # 12 x 15m bars (3 hrs) for MCX Mini Futures
+MCX_VWAP_TOUCH_TOL_PCT = 0.0003      # 0.03% Pullback touch tolerance near VWAP
+MCX_MAX_BAR_AGE_MIN = 5.0            # Only enter on fresh 15m rejection bars (blocks stale replay entries)
 
 DEFAULT_ATM_DELTA = 0.50
 MIN_OPTION_PREMIUM = 25.0
@@ -1240,7 +1238,7 @@ class FiveMinVwapReversalStrategy:
 
 class FifteenMinMcxVwapSentimentStrategy:
     """
-    15-Minute MCX Mini Futures Strategy (Fresh Immediate Entry + Opposite-ARM Reversal Exit):
+    15-Minute MCX Mini Futures Strategy (No Temporary Risk Cap + Opposite-ARM Reversal Exit):
       - Enters immediately upon close of a fresh (<= 5m old) rejection candle aligned with 1H Sentiment.
       - Exits immediately if a confirmed 15m opposite-side strong VWAP cross ARM prints against an open position.
     """
@@ -1385,8 +1383,7 @@ class FifteenMinMcxVwapSentimentStrategy:
                     sp_entry = round_to_tick(live_fut, tick_size)
                     sp_sl = round_to_tick(low_px - bar_buf, tick_size)
                     sp_risk = round(sp_entry - sp_sl, 2)
-                    rupee_risk = sp_risk * max(int(pnl_mult), 1)
-                    if sp_risk > 0 and (sp_risk / sp_entry) <= MCX_MAX_FUT_RISK_PCT and rupee_risk <= MCX_MAX_RISK_RUPEES:
+                    if sp_risk > 0:
                         sp_tgt = round_to_tick(sp_entry + (MARU_RRR_TARGET * sp_risk), tick_size)
                         arm_t = arm["arm_time"]
                         self.armed_setup[idx] = None
@@ -1401,8 +1398,7 @@ class FifteenMinMcxVwapSentimentStrategy:
                     sp_entry = round_to_tick(live_fut, tick_size)
                     sp_sl = round_to_tick(high_px + bar_buf, tick_size)
                     sp_risk = round(sp_sl - sp_entry, 2)
-                    rupee_risk = sp_risk * max(int(pnl_mult), 1)
-                    if sp_risk > 0 and (sp_risk / sp_entry) <= MCX_MAX_FUT_RISK_PCT and rupee_risk <= MCX_MAX_RISK_RUPEES:
+                    if sp_risk > 0:
                         sp_tgt = round_to_tick(sp_entry - (MARU_RRR_TARGET * sp_risk), tick_size)
                         arm_t = arm["arm_time"]
                         self.armed_setup[idx] = None
@@ -1451,7 +1447,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED FUEL-ADAPTIVE ENGINE (FUT-VOL VWAP + CLEAN EXIT ARM WIPE)
+# 6. UNIFIED FUEL-ADAPTIVE ENGINE (TF-ALIGNED FUEL + MCX SWING PROTECTION)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1564,6 +1560,7 @@ class IntradayV3Engine:
 
         pos["last_spot"] = spot_ltp
         is_ce_dir = pos["side"] == "CE"
+        is_mcx_pos = pos["type"] == "MCX_FUT"
         tick_sz = float(pos.get("tick_size", 0.05))
         sp_entry = float(pos.get("spot_entry", 0.0))
         sp_risk = max(float(pos.get("spot_risk", 1.0)), tick_sz)
@@ -1587,20 +1584,24 @@ class IntradayV3Engine:
             pass
 
         idx = pos["symbol"]
-        df_1m = self.latest_dfs.get(idx)
+        # Use the trade's own timeframe (5m for Index, 15m for MCX) for Fuel Score calculation
+        df_fuel = self.latest_tf_dfs.get(idx)
+        if df_fuel is None or len(df_fuel) < 3:
+            df_fuel = self.latest_dfs.get(idx)
+
         fuel_score = int(pos.get("fuel_score", 50))
         vwap_broken = False
         vol_ratio = 1.0
 
-        if df_1m is not None and len(df_1m) >= 3:
-            last_bar = df_1m.iloc[-1]
-            prev_bar = df_1m.iloc[-2]
+        if df_fuel is not None and len(df_fuel) >= 3:
+            last_bar = df_fuel.iloc[-1]
+            prev_bar = df_fuel.iloc[-2]
             vol_ratio = float(last_bar.get("vol_ratio", 1.0))
-            ema20_1m = float(last_bar.get("ema20", spot_ltp))
-            vwap_1m = float(last_bar.get("vwap", spot_ltp))
+            ema20_tf = float(last_bar.get("ema20", spot_ltp))
+            vwap_tf = float(last_bar.get("vwap", spot_ltp))
 
-            against_ema = (spot_ltp < ema20_1m) if is_ce_dir else (spot_ltp > ema20_1m)
-            vwap_broken = (spot_ltp < vwap_1m) if is_ce_dir else (spot_ltp > vwap_1m)
+            against_ema = (spot_ltp < ema20_tf) if is_ce_dir else (spot_ltp > ema20_tf)
+            vwap_broken = (spot_ltp < vwap_tf) if is_ce_dir else (spot_ltp > vwap_tf)
             heavy_counter_wick = (
                 (float(prev_bar["upper_wick_ratio"]) > 0.55 and float(prev_bar["close"]) < float(prev_bar["open"]))
                 if is_ce_dir else
@@ -1626,7 +1627,7 @@ class IntradayV3Engine:
             fuel_score = max(0, min(100, score))
             pos["fuel_score"] = fuel_score
 
-        if pos["type"] == "MCX_FUT":
+        if is_mcx_pos:
             est_ch = float(pos.get("est_charges", 45.0))
             p_units = max(float(pos.get("pnl_units", 1)), 1.0)
             charges_pts = est_ch / p_units
@@ -1654,7 +1655,7 @@ class IntradayV3Engine:
                 changed = True
 
         # RULE 2: Post-Wave-1 Exhaustion / VWAP Breakdown / 35% Retrace -> Slippage-Covered C2C Lock
-        in_decent_profit = (sp_max_r >= 0.70) or (opt_max_r >= 0.85)
+        in_decent_profit = (sp_max_r >= 0.75) or (opt_max_r >= 0.85)
         fuel_exhausted = (fuel_score <= 35) or vwap_broken or (retrace_pct >= 0.35 and opt_max_r >= 0.70)
         if in_decent_profit and fuel_exhausted and spot_safely_past_c2c:
             better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
@@ -1685,8 +1686,8 @@ class IntradayV3Engine:
                 pos["trail_stage"] = f"WAVE2-RATCHET({fuel_score}%)"
                 changed = True
 
-        # RULE 4: Structural Entry Grace vs Immediate Cut
-        if sp_max_r < 0.25 and not pos.get("trail_stage"):
+        # RULE 4: Index Options Only — Keep full 15m swing SL intact for MCX_FUT
+        if not is_mcx_pos and sp_max_r < 0.25 and not pos.get("trail_stage"):
             if elapsed_sec <= ENTRY_GRACE_SEC and vwap_broken and vol_ratio >= 1.40:
                 cut_sl = round_to_tick(
                     (sp_entry - 0.50 * sp_risk) if is_ce_dir else (sp_entry + 0.50 * sp_risk),
@@ -2587,10 +2588,6 @@ class IntradayV3Engine:
             pnl_mult = int(cfg.get("pnl_multiplier", lot_size))
             tick_sz = cfg.get("tick_size", 0.05)
 
-            if (spot_risk * max(pnl_mult, 1)) > MCX_MAX_RISK_RUPEES:
-                log.info(f"[{idx}] Skipped MCX entry: rupee risk ₹{spot_risk * pnl_mult:.0f} > cap ₹{MCX_MAX_RISK_RUPEES:.0f}")
-                return
-
             ltp = float(fetch_ltp_quote([inst_key]).get(inst_key, {}).get("last_price", spot_price))
             qty = min(lot_size, cfg["freeze_qty"])
             total_est_ch = fetch_exact_trade_charges(inst_key, ltp, ltp, pnl_mult, "MCX_FUT").get("total", 45.0)
@@ -2834,8 +2831,8 @@ class IntradayV3Engine:
             f"🌅 <b>V3 FUEL-ADAPTIVE ENGINE • ONLINE (5M FUT-VOL VWAP + 15M MCX)</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⛽ <b>Updates:</b> Fut-Vol Anchored VWAP, 40m Fresh ARM, Clean Exit Wipe &amp; Slippage C2C\n"
-            f"🛢️ <b>MCX Mini Fut:</b> 15M Fresh Rejection + ₹{MCX_MAX_RISK_RUPEES:.0f} Risk Cap"
+            f"⛽ <b>Updates:</b> TF-Aligned Fuel Score, MCX Swing SL Protection &amp; Risk Cap Removed\n"
+            f"🛢️ <b>MCX Mini Fut:</b> 15M Fresh Rejection + Opp-ARM Reversal Exit"
         )
         self.dashboard_msg_id = None
         self.start_heartbeat_thread()
