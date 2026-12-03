@@ -50,9 +50,9 @@ PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
 _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
 
-# Session & Prime Time Slots (IST)
+# Session & Prime Time Slots (IST) - Fixed 09:15-10:00 & 14:00-15:00
 SESSION_MAX_RUNTIME_SEC = 20700
-INDEX_WINDOWS = (("09:15", "10:15"), ("14:00", "15:00"))
+INDEX_WINDOWS = (("09:15", "10:00"), ("14:00", "15:00"))
 INDEX_EXIT_TIME = "15:15"
 
 MCX_WINDOWS = (("09:00", "22:15"),)
@@ -64,19 +64,17 @@ WHIPSAW_MIN_VWAP_SLOPE = 0.0006 # Minimum 0.06% VWAP slope over 6 bars to avoid 
 STARTUP_WARMUP_SEC = 0          # No artificial startup delay
 DASHBOARD_PULSE_SEC = 10.0
 
-# Strategy 1 (Index Options - 5m Spot): Strict Arm + Pullback Rejection + Fuel-Adaptive Dynamic SL/Target
+# Strategy 1 (Index Options - 5m Spot): ARM -> Rejection Candle -> Breakout Entry
 ENTRY_BUFFER_PCT = 0.0003            # 0.03% buffer for Spot Entry & SL
 MARU_MAX_ARM_BARS = 24               # 24 x 5m bars (120 mins max lifetime for fresh VWAP cross ARM)
-MAX_VWAP_PULLBACK_DIST_PCT = 0.0012  # Reject pullback entries closing > 0.12% away from VWAP
 MARU_RRR_TARGET = 2.00               # Initial 1:2 Target on Spot (expands up to 1:3.5R cap on Turbo Fuel)
 TURBO_RRR_TARGET = 3.50              # Hard Max Target Cap when Fuel Score >= 70%
 OPTION_PROFIT_LOCK_PCT = 0.65        # Hard safety lock if option rallies +65%
 ENTRY_GRACE_SEC = 180                # 3-minute structural breathing room for Index Options
 
-# Strategy 2 (MCX Mini Futures - 15m): Pure 3-Step VWAP + 1H Sentiment Filter (No Rupee/Pct Risk Cap)
+# Strategy 2 (MCX Mini Futures - 15m): ARM -> Rejection Candle -> Breakout Entry + 1H Sentiment
 MCX_MAX_ARM_BARS = 12                # 12 x 15m bars (3 hrs) for MCX Mini Futures
-MCX_VWAP_TOUCH_TOL_PCT = 0.0003      # 0.03% Pullback touch tolerance near VWAP
-MCX_MAX_BAR_AGE_MIN = 5.0            # Only enter on fresh 15m rejection bars (blocks stale replay entries)
+MCX_VWAP_TOUCH_TOL_PCT = 0.0003      # 0.03% VWAP tolerance
 
 DEFAULT_ATM_DELTA = 0.50
 MIN_OPTION_PREMIUM = 25.0
@@ -1112,36 +1110,45 @@ def is_vwap_whipsaw_chop(df_tf: pd.DataFrame, is_mcx_15m: bool = False) -> tuple
 
 
 class FiveMinVwapReversalStrategy:
+    """
+    5-Minute Index Options Strategy:
+      1. ARM: Candle crosses VWAP with Strong Body (body > both wicks) OR Rejection Wick (uw > lw for PE, lw > uw for CE).
+      2. Rejection Candle: Any candle near/above/below VWAP (exact touch NOT required) with rejection wick -> sets Pending Entry.
+      3. Entry: Next candle breaks Rejection Candle's Low - Buffer (PE) or High + Buffer (CE).
+    """
+
     def __init__(self):
         self.armed_setup = {}
         self.pending_entry = {}
         self.last_eval_bar_ts = {}
 
     def _is_ce_arm_candle(self, bar: pd.Series, buf: float) -> bool:
-        body_ok = float(bar["body"]) >= 0.40 * max(float(bar["high"]) - float(bar["low"]), 0.01)
         o, l, c, vwap = float(bar["open"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
-        return body_ok and (o <= vwap or l <= vwap + buf) and (c >= vwap + buf)
+        body, uw, lw = float(bar["body"]), float(bar["upper_wick"]), float(bar["lower_wick"])
+        strong_body = (body > uw) and (body > lw)
+        wick_reject = lw > uw
+        return (strong_body or wick_reject) and (o <= vwap or l <= vwap + buf) and (c >= vwap + buf)
 
     def _is_pe_arm_candle(self, bar: pd.Series, buf: float) -> bool:
-        body_ok = float(bar["body"]) >= 0.40 * max(float(bar["high"]) - float(bar["low"]), 0.01)
         o, h, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["close"]), float(bar["vwap"])
-        return body_ok and (o >= vwap or h >= vwap - buf) and (c <= vwap - buf)
+        body, uw, lw = float(bar["body"]), float(bar["upper_wick"]), float(bar["lower_wick"])
+        strong_body = (body > uw) and (body > lw)
+        wick_reject = uw > lw
+        return (strong_body or wick_reject) and (o >= vwap or h >= vwap - buf) and (c <= vwap - buf)
 
-    def _is_ce_entry_candle(self, bar: pd.Series, buf: float) -> bool:
+    def _is_ce_rejection_candle(self, bar: pd.Series, buf: float) -> bool:
         if not (float(bar["lower_wick"]) > float(bar["upper_wick"])):
             return False
-        o, l, c, vwap = float(bar["open"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
-        blo, bhi = min(o, c), max(o, c)
-        close_dist_pct = abs(c - vwap) / max(vwap, 1.0)
-        return (l <= vwap + buf) and (bhi >= vwap - buf) and (blo >= vwap - 2.0 * buf) and (close_dist_pct <= MAX_VWAP_PULLBACK_DIST_PCT)
+        c, vwap = float(bar["close"]), float(bar["vwap"])
+        near_vwap = abs(c - vwap) / max(vwap, 1.0) <= 0.0015
+        return near_vwap and (c >= vwap - 2.0 * buf)
 
-    def _is_pe_entry_candle(self, bar: pd.Series, buf: float) -> bool:
+    def _is_pe_rejection_candle(self, bar: pd.Series, buf: float) -> bool:
         if not (float(bar["upper_wick"]) > float(bar["lower_wick"])):
             return False
-        o, h, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["close"]), float(bar["vwap"])
-        blo, bhi = min(o, c), max(o, c)
-        close_dist_pct = abs(c - vwap) / max(vwap, 1.0)
-        return (h >= vwap - buf) and (blo <= vwap + buf) and (bhi <= vwap + 2.0 * buf) and (close_dist_pct <= MAX_VWAP_PULLBACK_DIST_PCT)
+        c, vwap = float(bar["close"]), float(bar["vwap"])
+        near_vwap = abs(c - vwap) / max(vwap, 1.0) <= 0.0015
+        return near_vwap and (c <= vwap + 2.0 * buf)
 
     def replay_today_completed_bars(self, idx: str, df_5m: pd.DataFrame, tick_size: float = 0.05):
         if df_5m.empty or len(df_5m) < 2:
@@ -1192,6 +1199,7 @@ class FiveMinVwapReversalStrategy:
         if df_5m.empty or len(df_5m) < 2:
             return {"action": "NONE", "status": "SCAN 5M SPOT"}
 
+        # Step 3: Entry triggers when live price breaks Rejection Candle's High+Buffer (CE) or Low-Buffer (PE)
         pend = self.pending_entry.get(idx)
         if pend is not None and not has_open_position:
             if pend["side"] == "CE":
@@ -1256,6 +1264,7 @@ class FiveMinVwapReversalStrategy:
                     self.pending_entry[idx] = None
                     arm = None
 
+            # Step 1: Mark ARM
             just_armed = False
             if self._is_ce_arm_candle(closed_bar, bar_buf) and (arm is None or arm["side"] == "PE"):
                 self.pending_entry[idx] = None
@@ -1274,7 +1283,7 @@ class FiveMinVwapReversalStrategy:
                 self.armed_setup[idx] = arm
                 just_armed = True
 
-            # OPPOSITE-ARM REVERSAL EXIT: Decisive 5m VWAP cross against open position (after >= 1 bar hold)
+            # OPPOSITE-ARM REVERSAL EXIT
             if has_open_position and open_pos_side and arm is not None and arm["side"] != open_pos_side:
                 bar_after_entry = True
                 if open_pos_entry_time:
@@ -1291,9 +1300,9 @@ class FiveMinVwapReversalStrategy:
                         "status": f"OPP_ARM {arm['side']}@{bar_hhmm}",
                     }
 
-            # STRICT ARM + PULLBACK ONLY (DIRECT single-candle entries disabled; entries only after 09:20)
+            # Step 2: Rejection Candle near/above/below VWAP (touch NOT required) -> sets/refreshes Pending Entry
             if arm is not None and not just_armed and not has_open_position and arm["arm_bar_ts"] != bar_ts and bar_hhmm >= "09:20":
-                if arm["side"] == "CE" and self._is_ce_entry_candle(closed_bar, bar_buf):
+                if arm["side"] == "CE" and self._is_ce_rejection_candle(closed_bar, bar_buf):
                     sp_entry = round_to_tick(high_px + bar_buf, tick_size)
                     sp_sl = round_to_tick(low_px - bar_buf, tick_size)
                     sp_risk = round(sp_entry - sp_sl, 2)
@@ -1303,7 +1312,7 @@ class FiveMinVwapReversalStrategy:
                             "side": "CE", "arm_time": arm["arm_time"], "candle_time": bar_hhmm,
                             "spot_entry": sp_entry, "spot_sl": sp_sl, "spot_target": sp_tgt, "spot_risk": sp_risk,
                         }
-                elif arm["side"] == "PE" and self._is_pe_entry_candle(closed_bar, bar_buf):
+                elif arm["side"] == "PE" and self._is_pe_rejection_candle(closed_bar, bar_buf):
                     sp_entry = round_to_tick(low_px - bar_buf, tick_size)
                     sp_sl = round_to_tick(high_px + bar_buf, tick_size)
                     sp_risk = round(sp_sl - sp_entry, 2)
@@ -1327,38 +1336,44 @@ class FiveMinVwapReversalStrategy:
 
 class FifteenMinMcxVwapSentimentStrategy:
     """
-    15-Minute MCX Mini Futures Strategy (No Temporary Risk Cap + Opposite-ARM Reversal Exit):
-      - Enters immediately upon close of a fresh (<= 5m old) rejection candle aligned with 1H Sentiment.
-      - Exits immediately if a confirmed 15m opposite-side strong VWAP cross ARM prints against an open position.
+    15-Minute MCX Mini Futures Strategy (Same Exact 3-Step Logic + 1H Sentiment):
+      1. ARM: Candle crosses VWAP with Strong Body (body > both wicks) OR Rejection Wick (lw > uw for BUY, uw > lw for SELL).
+      2. Rejection Candle: Any candle near/above/below VWAP (exact touch NOT required) with rejection wick -> sets Pending Entry.
+      3. Entry: Next candle breaks Rejection Candle's High+Buffer (BUY) or Low-Buffer (SELL).
     """
 
     def __init__(self):
         self.armed_setup = {}
+        self.pending_entry = {}
         self.last_eval_bar_ts = {}
 
     def _is_strong_buy_arm(self, bar: pd.Series, buf: float) -> bool:
-        body_ok = float(bar["body"]) >= 0.45 * max(float(bar["high"]) - float(bar["low"]), 0.01)
-        return body_ok and (float(bar["open"]) <= float(bar["vwap"]) + buf) and (float(bar["close"]) >= float(bar["vwap"]) + buf)
+        o, l, c, vwap = float(bar["open"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
+        body, uw, lw = float(bar["body"]), float(bar["upper_wick"]), float(bar["lower_wick"])
+        strong_body = (body > uw) and (body > lw)
+        wick_reject = lw > uw
+        return (strong_body or wick_reject) and (o <= vwap or l <= vwap + buf) and (c >= vwap + buf)
 
     def _is_strong_sell_arm(self, bar: pd.Series, buf: float) -> bool:
-        body_ok = float(bar["body"]) >= 0.45 * max(float(bar["high"]) - float(bar["low"]), 0.01)
-        return body_ok and (float(bar["open"]) >= float(bar["vwap"]) - buf) and (float(bar["close"]) <= float(bar["vwap"]) - buf)
+        o, h, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["close"]), float(bar["vwap"])
+        body, uw, lw = float(bar["body"]), float(bar["upper_wick"]), float(bar["lower_wick"])
+        strong_body = (body > uw) and (body > lw)
+        wick_reject = uw > lw
+        return (strong_body or wick_reject) and (o >= vwap or h >= vwap - buf) and (c <= vwap - buf)
 
-    def _is_buy_pullback_rejection(self, bar: pd.Series, buf: float) -> bool:
+    def _is_buy_rejection_candle(self, bar: pd.Series, buf: float) -> bool:
         if not (float(bar["lower_wick"]) > float(bar["upper_wick"])):
             return False
-        o, l, c, vwap = float(bar["open"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
-        tol = max(buf, abs(c) * MCX_VWAP_TOUCH_TOL_PCT)
-        blo, bhi = min(o, c), max(o, c)
-        return (l <= vwap + tol) and (bhi >= vwap - buf) and (blo >= vwap - 2.0 * tol) and (c > vwap)
+        c, vwap = float(bar["close"]), float(bar["vwap"])
+        near_vwap = abs(c - vwap) / max(vwap, 1.0) <= 0.0020
+        return near_vwap and (c >= vwap - 2.0 * buf)
 
-    def _is_sell_pullback_rejection(self, bar: pd.Series, buf: float) -> bool:
+    def _is_sell_rejection_candle(self, bar: pd.Series, buf: float) -> bool:
         if not (float(bar["upper_wick"]) > float(bar["lower_wick"])):
             return False
-        o, h, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["close"]), float(bar["vwap"])
-        tol = max(buf, abs(c) * MCX_VWAP_TOUCH_TOL_PCT)
-        blo, bhi = min(o, c), max(o, c)
-        return (h >= vwap - tol) and (blo <= vwap + buf) and (bhi <= vwap + 2.0 * tol) and (c < vwap)
+        c, vwap = float(bar["close"]), float(bar["vwap"])
+        near_vwap = abs(c - vwap) / max(vwap, 1.0) <= 0.0020
+        return near_vwap and (c <= vwap + 2.0 * buf)
 
     def replay_today_completed_bars(self, idx: str, df_15m: pd.DataFrame, tick_size: float = 0.05):
         if df_15m.empty or len(df_15m) < 2:
@@ -1403,6 +1418,38 @@ class FifteenMinMcxVwapSentimentStrategy:
         if df_15m.empty or len(df_15m) < 2:
             return {"action": "NONE", "status": "SCAN 15M MCX"}
 
+        # Step 3: Entry triggers when live price breaks Rejection Candle's High+Buffer (BUY) or Low-Buffer (SELL)
+        pend = self.pending_entry.get(idx)
+        if pend is not None and not has_open_position:
+            if pend["side"] == "CE":
+                if live_fut <= pend["spot_sl"]:
+                    self.pending_entry[idx] = None
+                    pend = None
+                elif live_fut >= pend["spot_entry"]:
+                    self.pending_entry[idx] = None
+                    self.armed_setup[idx] = None
+                    return {
+                        "action": "ENTER", "side": "CE", "setup": "15M_MCX_BUY",
+                        "arm_time": pend["arm_time"], "entry_candle_time": pend["candle_time"],
+                        "spot_entry": pend["spot_entry"], "spot_sl": pend["spot_sl"],
+                        "spot_target": pend["spot_target"], "spot_risk": pend["spot_risk"],
+                        "status": f"ENTER BUY@{pend['spot_entry']}",
+                    }
+            elif pend["side"] == "PE":
+                if live_fut >= pend["spot_sl"]:
+                    self.pending_entry[idx] = None
+                    pend = None
+                elif live_fut <= pend["spot_entry"]:
+                    self.pending_entry[idx] = None
+                    self.armed_setup[idx] = None
+                    return {
+                        "action": "ENTER", "side": "PE", "setup": "15M_MCX_SELL",
+                        "arm_time": pend["arm_time"], "entry_candle_time": pend["candle_time"],
+                        "spot_entry": pend["spot_entry"], "spot_sl": pend["spot_sl"],
+                        "spot_target": pend["spot_target"], "spot_risk": pend["spot_risk"],
+                        "status": f"ENTER SELL@{pend['spot_entry']}",
+                    }
+
         closed_bar = df_15m.iloc[-2]
         bar_ts = str(closed_bar["timestamp"])
         bar_hhmm = closed_bar["timestamp"].strftime("%H:%M")
@@ -1411,6 +1458,7 @@ class FifteenMinMcxVwapSentimentStrategy:
 
         if is_whipsaw and not has_open_position:
             self.armed_setup[idx] = None
+            self.pending_entry[idx] = None
             return {"action": "NONE", "status": whipsaw_lbl or "CHOP_15M"}
 
         if self.last_eval_bar_ts.get(idx) != bar_ts:
@@ -1426,14 +1474,18 @@ class FifteenMinMcxVwapSentimentStrategy:
                 arm["bars_elapsed"] += 1
                 if arm["bars_elapsed"] > MCX_MAX_ARM_BARS or (arm["side"] == "CE" and close_px < vwap_px - 2.0 * bar_buf) or (arm["side"] == "PE" and close_px > vwap_px + 2.0 * bar_buf):
                     self.armed_setup[idx] = None
+                    self.pending_entry[idx] = None
                     arm = None
 
+            # Step 1: Mark ARM
             just_armed = False
             if self._is_strong_buy_arm(closed_bar, bar_buf) and (arm is None or arm["side"] == "PE"):
+                self.pending_entry[idx] = None
                 arm = {"side": "CE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts, "bars_elapsed": 0}
                 self.armed_setup[idx] = arm
                 just_armed = True
             elif self._is_strong_sell_arm(closed_bar, bar_buf) and (arm is None or arm["side"] == "CE"):
+                self.pending_entry[idx] = None
                 arm = {"side": "PE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts, "bars_elapsed": 0}
                 self.armed_setup[idx] = arm
                 just_armed = True
@@ -1456,51 +1508,37 @@ class FifteenMinMcxVwapSentimentStrategy:
                         "status": f"OPP_ARM {opp_lbl}@{bar_hhmm}",
                     }
 
-            bar_is_fresh = True
-            if now_ist is not None:
-                try:
-                    bar_close_dt = closed_bar["timestamp"].to_pydatetime() + timedelta(minutes=15)
-                    if bar_close_dt.tzinfo is None:
-                        bar_close_dt = bar_close_dt.replace(tzinfo=IST)
-                    age_min = (now_ist - bar_close_dt).total_seconds() / 60.0
-                    bar_is_fresh = age_min <= MCX_MAX_BAR_AGE_MIN
-                except Exception:
-                    bar_is_fresh = True
-
-            if arm is not None and not just_armed and not has_open_position and arm["arm_bar_ts"] != bar_ts and bar_is_fresh:
-                if arm["side"] == "CE" and self._is_buy_pullback_rejection(closed_bar, bar_buf) and sent_now == 1:
-                    sp_entry = round_to_tick(live_fut, tick_size)
+            # Step 2: Rejection Candle near/above/below VWAP (touch NOT required) -> sets/refreshes Pending Entry
+            if arm is not None and not just_armed and not has_open_position and arm["arm_bar_ts"] != bar_ts:
+                if arm["side"] == "CE" and self._is_buy_rejection_candle(closed_bar, bar_buf) and sent_now == 1:
+                    sp_entry = round_to_tick(high_px + bar_buf, tick_size)
                     sp_sl = round_to_tick(low_px - bar_buf, tick_size)
                     sp_risk = round(sp_entry - sp_sl, 2)
                     if sp_risk > 0:
                         sp_tgt = round_to_tick(sp_entry + (MARU_RRR_TARGET * sp_risk), tick_size)
-                        arm_t = arm["arm_time"]
-                        self.armed_setup[idx] = None
-                        return {
-                            "action": "ENTER", "side": "CE", "setup": "15M_MCX_BUY",
-                            "arm_time": arm_t, "entry_candle_time": bar_hhmm,
+                        self.pending_entry[idx] = {
+                            "side": "CE", "arm_time": arm["arm_time"], "candle_time": bar_hhmm,
                             "spot_entry": sp_entry, "spot_sl": sp_sl,
                             "spot_target": sp_tgt, "spot_risk": sp_risk,
-                            "status": f"ENTER BUY@{sp_entry}",
                         }
-                elif arm["side"] == "PE" and self._is_sell_pullback_rejection(closed_bar, bar_buf) and sent_now == -1:
-                    sp_entry = round_to_tick(live_fut, tick_size)
+                elif arm["side"] == "PE" and self._is_sell_rejection_candle(closed_bar, bar_buf) and sent_now == -1:
+                    sp_entry = round_to_tick(low_px - bar_buf, tick_size)
                     sp_sl = round_to_tick(high_px + bar_buf, tick_size)
                     sp_risk = round(sp_sl - sp_entry, 2)
                     if sp_risk > 0:
                         sp_tgt = round_to_tick(sp_entry - (MARU_RRR_TARGET * sp_risk), tick_size)
-                        arm_t = arm["arm_time"]
-                        self.armed_setup[idx] = None
-                        return {
-                            "action": "ENTER", "side": "PE", "setup": "15M_MCX_SELL",
-                            "arm_time": arm_t, "entry_candle_time": bar_hhmm,
+                        self.pending_entry[idx] = {
+                            "side": "PE", "arm_time": arm["arm_time"], "candle_time": bar_hhmm,
                             "spot_entry": sp_entry, "spot_sl": sp_sl,
                             "spot_target": sp_tgt, "spot_risk": sp_risk,
-                            "status": f"ENTER SELL@{sp_entry}",
                         }
 
+        pend_now = self.pending_entry.get(idx)
         arm_now = self.armed_setup.get(idx)
-        if arm_now:
+        if pend_now:
+            side_lbl = "BUY" if pend_now["side"] == "CE" else "SELL"
+            st = f"PEND {side_lbl}@{pend_now['spot_entry']}"
+        elif arm_now:
             side_lbl = "BUY" if arm_now["side"] == "CE" else "SELL"
             st = f"ARM {side_lbl}@{arm_now['arm_time']} [{sent_tag}]"
         else:
@@ -2362,7 +2400,7 @@ class IntradayV3Engine:
             else:
                 lines.append("<i>No closed trades yet today.</i>")
 
-            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m VWAP • 09:15-10:15 &amp; 14:00-15:00)</b>"])
+            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m VWAP • 09:15-10:00 &amp; 14:00-15:00)</b>"])
             for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
                 s = self.last_summaries.get(idx)
                 if s:
@@ -2446,6 +2484,7 @@ class IntradayV3Engine:
         if not str(exit_reason).startswith("OPP_ARM_"):
             if pos["type"] == "MCX_FUT":
                 self.vwap_mcx_15m.armed_setup[idx] = None
+                self.vwap_mcx_15m.pending_entry[idx] = None
             else:
                 self.vwap_maru_5m.armed_setup[idx] = None
                 self.vwap_maru_5m.pending_entry[idx] = None
@@ -2572,12 +2611,13 @@ class IntradayV3Engine:
         if not in_window:
             if is_mcx:
                 self.vwap_mcx_15m.armed_setup[idx] = None
+                self.vwap_mcx_15m.pending_entry[idx] = None
             else:
                 self.vwap_maru_5m.armed_setup[idx] = None
                 self.vwap_maru_5m.pending_entry[idx] = None
             with self.pos_lock:
                 open_cnt = sum(1 for p in self.active_positions.values() if p["symbol"] == idx)
-            slot_txt = "09:00-22:15" if is_mcx else "09:15-10:15/14-15"
+            slot_txt = "09:00-22:15" if is_mcx else "09:15-10/14-15"
             st_lbl = f"ACTIVE({open_cnt}) | SLOT {slot_txt}" if open_cnt > 0 else f"SLOT {slot_txt}"
             return {
                 "idx": idx, "is_mcx": is_mcx,
@@ -2707,7 +2747,7 @@ class IntradayV3Engine:
                 est_max_gain = round(((abs(spot_target - fill)) * pnl_mult) - total_est_ch, 2)
                 notify(
                     f"\n🎯 <b>NEW 15M MCX ENTRY #{t_no} • {idx}</b>\n"
-                    f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Pullback <code>{sig['entry_candle_time']}</code>)\n"
+                    f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Rej <code>{sig['entry_candle_time']}</code>)\n"
                     f"📊 <b>Contract:</b> <code>{sym} {tx_side}</code> @ <b>₹{fill:.2f}</b> | Fut SL: <code>{spot_sl:.2f}</code> | Fut Tgt: <code>{spot_target:.2f}</code>\n"
                     f"🛡️ <b>Est Risk:</b> <b>₹-{est_max_loss:,.2f}</b> | 🎯 <b>Est Target:</b> <b>₹+{est_max_gain:,.2f}</b>\n"
                 )
@@ -2779,7 +2819,7 @@ class IntradayV3Engine:
                 est_max_gain = round((est_opt_r * MARU_RRR_TARGET * qty) - total_est_ch, 2)
                 notify(
                     f"\n🎯 <b>NEW 5M INDEX ENTRY #{t_no} • {idx}</b>\n"
-                    f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Candle <code>{sig['entry_candle_time']}</code>)\n"
+                    f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Rej <code>{sig['entry_candle_time']}</code>)\n"
                     f"📊 <b>ATM Option:</b> <code>{target_strike} {side}</code> @ <b>₹{fill:.2f}</b> (Opt +65% Lock: ₹{fill * 1.65:.2f})\n"
                     f"📍 <b>Spot Trigger:</b> <code>{spot_entry:.2f}</code> | <b>Spot SL:</b> <code>{spot_sl:.2f}</code> | <b>Spot Tgt:</b> <code>{spot_target:.2f}</code>\n"
                     f"🛡️ <b>Est Risk:</b> <b>₹-{est_max_loss:,.2f}</b> | 🎯 <b>Est Target (1:2R):</b> <b>₹+{est_max_gain:,.2f}</b>\n"
@@ -2925,8 +2965,8 @@ class IntradayV3Engine:
             f"🌅 <b>V3 FUEL-ADAPTIVE ENGINE • ONLINE (5M FUT-VOL VWAP + 15M MCX)</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⏰ <b>Index Slots:</b> <code>09:15-10:15 &amp; 14:00-15:00 IST</code> (Strict ARM + Pullback)\n"
-            f"🛢️ <b>MCX Mini Fut:</b> 15M Fresh Rejection + Opp-ARM Reversal Exit"
+            f"⏰ <b>Index Slots:</b> <code>09:15-10:00 &amp; 14:00-15:00 IST</code> (ARM → Rej → Break)\n"
+            f"🛢️ <b>MCX Mini Fut:</b> 15M ARM → Rej → Breakout Entry"
         )
         self.dashboard_msg_id = None
         self.start_heartbeat_thread()
