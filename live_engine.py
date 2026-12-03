@@ -64,7 +64,7 @@ WHIPSAW_MIN_VWAP_SLOPE = 0.0006 # Minimum 0.06% VWAP slope over 6 bars to avoid 
 STARTUP_WARMUP_SEC = 0          # No artificial startup delay
 DASHBOARD_PULSE_SEC = 10.0
 
-# Strategy 1 (Index Options - 5m Spot): ARM -> Rejection Candle -> Breakout Entry
+# Strategy 1 (Index Options - 5m Spot): Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry
 ENTRY_BUFFER_PCT = 0.0003            # 0.03% buffer for Spot Entry & SL
 MARU_MAX_ARM_BARS = 24               # 24 x 5m bars (120 mins max lifetime for fresh VWAP cross ARM)
 MARU_RRR_TARGET = 2.00               # Initial 1:2 Target on Spot (expands up to 1:3.5R cap on Turbo Fuel)
@@ -72,7 +72,7 @@ TURBO_RRR_TARGET = 3.50              # Hard Max Target Cap when Fuel Score >= 70
 OPTION_PROFIT_LOCK_PCT = 0.65        # Hard safety lock if option rallies +65%
 ENTRY_GRACE_SEC = 180                # 3-minute structural breathing room for Index Options
 
-# Strategy 2 (MCX Mini Futures - 15m): ARM -> Rejection Candle -> Breakout Entry + 1H Sentiment
+# Strategy 2 (MCX Mini Futures - 15m): Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry + 1H Sentiment
 MCX_MAX_ARM_BARS = 12                # 12 x 15m bars (3 hrs) for MCX Mini Futures
 MCX_VWAP_TOUCH_TOL_PCT = 0.0003      # 0.03% VWAP tolerance
 
@@ -1111,9 +1111,10 @@ def is_vwap_whipsaw_chop(df_tf: pd.DataFrame, is_mcx_15m: bool = False) -> tuple
 
 class FiveMinVwapReversalStrategy:
     """
-    5-Minute Index Options Strategy:
-      1. ARM: Candle crosses VWAP with Strong Body (body > both wicks) OR Rejection Wick (uw > lw for PE, lw > uw for CE).
-      2. Rejection Candle: Any candle near/above/below VWAP (exact touch NOT required) with rejection wick -> sets Pending Entry.
+    5-Minute Index Options Strategy (Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry):
+      1. ARM: Candle MUST actually cross VWAP (max(open, high) >= vwap & close <= vwap - buf for PE;
+         min(open, low) <= vwap & close >= vwap + buf for CE) with Strong Body (body > both wicks) OR Rejection Wick.
+      2. Rejection Candle: Candle near/above/below VWAP with rejection wick -> sets Pending Entry.
       3. Entry: Next candle breaks Rejection Candle's Low - Buffer (PE) or High + Buffer (CE).
     """
 
@@ -1127,14 +1128,16 @@ class FiveMinVwapReversalStrategy:
         body, uw, lw = float(bar["body"]), float(bar["upper_wick"]), float(bar["lower_wick"])
         strong_body = (body > uw) and (body > lw)
         wick_reject = lw > uw
-        return (strong_body or wick_reject) and (o <= vwap or l <= vwap + buf) and (c >= vwap + buf)
+        crossed_vwap = (min(o, l) <= vwap) and (c >= vwap + buf)
+        return (strong_body or wick_reject) and crossed_vwap
 
     def _is_pe_arm_candle(self, bar: pd.Series, buf: float) -> bool:
         o, h, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["close"]), float(bar["vwap"])
         body, uw, lw = float(bar["body"]), float(bar["upper_wick"]), float(bar["lower_wick"])
         strong_body = (body > uw) and (body > lw)
         wick_reject = uw > lw
-        return (strong_body or wick_reject) and (o >= vwap or h >= vwap - buf) and (c <= vwap - buf)
+        crossed_vwap = (max(o, h) >= vwap) and (c <= vwap - buf)
+        return (strong_body or wick_reject) and crossed_vwap
 
     def _is_ce_rejection_candle(self, bar: pd.Series, buf: float) -> bool:
         if not (float(bar["lower_wick"]) > float(bar["upper_wick"])):
@@ -1151,38 +1154,8 @@ class FiveMinVwapReversalStrategy:
         return near_vwap and (c <= vwap + 2.0 * buf)
 
     def replay_today_completed_bars(self, idx: str, df_5m: pd.DataFrame, tick_size: float = 0.05):
-        if df_5m.empty or len(df_5m) < 2:
-            return
-        start_idx = max(0, len(df_5m) - 1 - MARU_MAX_ARM_BARS)
-        for i in range(start_idx, len(df_5m) - 1):
-            bar = df_5m.iloc[i]
-            bar_ts = str(bar["timestamp"])
-            bar_hhmm = bar["timestamp"].strftime("%H:%M")
-            if not ("09:15" <= bar_hhmm <= "15:00"):
-                continue
-            close_px = float(bar["close"])
-            high_px = float(bar["high"])
-            low_px = float(bar["low"])
-            vwap_px = float(bar["vwap"])
-            bar_buf = calc_pct_buffer(close_px, tick_size)
-
-            arm = self.armed_setup.get(idx)
-            if arm is not None:
-                arm["bars_elapsed"] += 1
-                if arm["bars_elapsed"] > MARU_MAX_ARM_BARS or (arm["side"] == "CE" and (low_px <= arm["arm_anchor_sl"] or close_px < vwap_px - 2.0 * bar_buf)) or (arm["side"] == "PE" and (high_px >= arm["arm_anchor_sl"] or close_px > vwap_px + 2.0 * bar_buf)):
-                    self.armed_setup[idx] = None
-                    arm = None
-
-            if self._is_ce_arm_candle(bar, bar_buf) and (arm is None or arm["side"] == "PE"):
-                self.armed_setup[idx] = {
-                    "side": "CE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts,
-                    "arm_anchor_sl": round_to_tick(low_px - bar_buf, tick_size), "bars_elapsed": 0,
-                }
-            elif self._is_pe_arm_candle(bar, bar_buf) and (arm is None or arm["side"] == "CE"):
-                self.armed_setup[idx] = {
-                    "side": "PE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts,
-                    "arm_anchor_sl": round_to_tick(high_px + bar_buf, tick_size), "bars_elapsed": 0,
-                }
+        # Do not replay stale pre-boot bars; only arm on fresh live completed bars
+        return
 
     def evaluate_spot_tick_and_5m_bars(
         self,
@@ -1264,7 +1237,7 @@ class FiveMinVwapReversalStrategy:
                     self.pending_entry[idx] = None
                     arm = None
 
-            # Step 1: Mark ARM
+            # Step 1: Mark ARM (must actually cross VWAP)
             just_armed = False
             if self._is_ce_arm_candle(closed_bar, bar_buf) and (arm is None or arm["side"] == "PE"):
                 self.pending_entry[idx] = None
@@ -1300,7 +1273,7 @@ class FiveMinVwapReversalStrategy:
                         "status": f"OPP_ARM {arm['side']}@{bar_hhmm}",
                     }
 
-            # Step 2: Rejection Candle near/above/below VWAP (touch NOT required) -> sets/refreshes Pending Entry
+            # Step 2: Rejection Candle near/above/below VWAP -> sets/refreshes Pending Entry
             if arm is not None and not just_armed and not has_open_position and arm["arm_bar_ts"] != bar_ts and bar_hhmm >= "09:20":
                 if arm["side"] == "CE" and self._is_ce_rejection_candle(closed_bar, bar_buf):
                     sp_entry = round_to_tick(high_px + bar_buf, tick_size)
@@ -1336,10 +1309,7 @@ class FiveMinVwapReversalStrategy:
 
 class FifteenMinMcxVwapSentimentStrategy:
     """
-    15-Minute MCX Mini Futures Strategy (Same Exact 3-Step Logic + 1H Sentiment):
-      1. ARM: Candle crosses VWAP with Strong Body (body > both wicks) OR Rejection Wick (lw > uw for BUY, uw > lw for SELL).
-      2. Rejection Candle: Any candle near/above/below VWAP (exact touch NOT required) with rejection wick -> sets Pending Entry.
-      3. Entry: Next candle breaks Rejection Candle's High+Buffer (BUY) or Low-Buffer (SELL).
+    15-Minute MCX Mini Futures Strategy (Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry + 1H Sentiment)
     """
 
     def __init__(self):
@@ -1352,14 +1322,16 @@ class FifteenMinMcxVwapSentimentStrategy:
         body, uw, lw = float(bar["body"]), float(bar["upper_wick"]), float(bar["lower_wick"])
         strong_body = (body > uw) and (body > lw)
         wick_reject = lw > uw
-        return (strong_body or wick_reject) and (o <= vwap or l <= vwap + buf) and (c >= vwap + buf)
+        crossed_vwap = (min(o, l) <= vwap) and (c >= vwap + buf)
+        return (strong_body or wick_reject) and crossed_vwap
 
     def _is_strong_sell_arm(self, bar: pd.Series, buf: float) -> bool:
         o, h, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["close"]), float(bar["vwap"])
         body, uw, lw = float(bar["body"]), float(bar["upper_wick"]), float(bar["lower_wick"])
         strong_body = (body > uw) and (body > lw)
         wick_reject = uw > lw
-        return (strong_body or wick_reject) and (o >= vwap or h >= vwap - buf) and (c <= vwap - buf)
+        crossed_vwap = (max(o, h) >= vwap) and (c <= vwap - buf)
+        return (strong_body or wick_reject) and crossed_vwap
 
     def _is_buy_rejection_candle(self, bar: pd.Series, buf: float) -> bool:
         if not (float(bar["lower_wick"]) > float(bar["upper_wick"])):
@@ -1376,30 +1348,8 @@ class FifteenMinMcxVwapSentimentStrategy:
         return near_vwap and (c <= vwap + 2.0 * buf)
 
     def replay_today_completed_bars(self, idx: str, df_15m: pd.DataFrame, tick_size: float = 0.05):
-        if df_15m.empty or len(df_15m) < 2:
-            return
-        start_idx = max(0, len(df_15m) - 1 - MCX_MAX_ARM_BARS)
-        for i in range(start_idx, len(df_15m) - 1):
-            bar = df_15m.iloc[i]
-            bar_ts = str(bar["timestamp"])
-            bar_hhmm = bar["timestamp"].strftime("%H:%M")
-            if not ("09:00" <= bar_hhmm <= "22:15"):
-                continue
-            close_px = float(bar["close"])
-            vwap_px = float(bar["vwap"])
-            bar_buf = calc_pct_buffer(close_px, tick_size)
-
-            arm = self.armed_setup.get(idx)
-            if arm is not None:
-                arm["bars_elapsed"] += 1
-                if arm["bars_elapsed"] > MCX_MAX_ARM_BARS or (arm["side"] == "CE" and close_px < vwap_px - 2.0 * bar_buf) or (arm["side"] == "PE" and close_px > vwap_px + 2.0 * bar_buf):
-                    self.armed_setup[idx] = None
-                    arm = None
-
-            if self._is_strong_buy_arm(bar, bar_buf) and (arm is None or arm["side"] == "PE"):
-                self.armed_setup[idx] = {"side": "CE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts, "bars_elapsed": 0}
-            elif self._is_strong_sell_arm(bar, bar_buf) and (arm is None or arm["side"] == "CE"):
-                self.armed_setup[idx] = {"side": "PE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts, "bars_elapsed": 0}
+        # Do not replay stale pre-boot bars; only arm on fresh live completed bars
+        return
 
     def evaluate_fut_tick_and_15m_bars(
         self,
@@ -1477,7 +1427,7 @@ class FifteenMinMcxVwapSentimentStrategy:
                     self.pending_entry[idx] = None
                     arm = None
 
-            # Step 1: Mark ARM
+            # Step 1: Mark ARM (must actually cross VWAP)
             just_armed = False
             if self._is_strong_buy_arm(closed_bar, bar_buf) and (arm is None or arm["side"] == "PE"):
                 self.pending_entry[idx] = None
@@ -1508,7 +1458,7 @@ class FifteenMinMcxVwapSentimentStrategy:
                         "status": f"OPP_ARM {opp_lbl}@{bar_hhmm}",
                     }
 
-            # Step 2: Rejection Candle near/above/below VWAP (touch NOT required) -> sets/refreshes Pending Entry
+            # Step 2: Rejection Candle near/above/below VWAP -> sets/refreshes Pending Entry
             if arm is not None and not just_armed and not has_open_position and arm["arm_bar_ts"] != bar_ts:
                 if arm["side"] == "CE" and self._is_buy_rejection_candle(closed_bar, bar_buf) and sent_now == 1:
                     sp_entry = round_to_tick(high_px + bar_buf, tick_size)
@@ -2965,8 +2915,8 @@ class IntradayV3Engine:
             f"🌅 <b>V3 FUEL-ADAPTIVE ENGINE • ONLINE (5M FUT-VOL VWAP + 15M MCX)</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⏰ <b>Index Slots:</b> <code>09:15-10:00 &amp; 14:00-15:00 IST</code> (ARM → Rej → Break)\n"
-            f"🛢️ <b>MCX Mini Fut:</b> 15M ARM → Rej → Breakout Entry"
+            f"⏰ <b>Index Slots:</b> <code>09:15-10:00 &amp; 14:00-15:00 IST</code> (VWAP Cross ARM → Rej → Break)\n"
+            f"🛢️ <b>MCX Mini Fut:</b> 15M VWAP Cross ARM → Rej → Breakout Entry"
         )
         self.dashboard_msg_id = None
         self.start_heartbeat_thread()
