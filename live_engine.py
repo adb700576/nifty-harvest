@@ -20,6 +20,12 @@ try:
 except ImportError:
     HAS_UPSTOX_SDK = False
 
+try:
+    import gspread
+    HAS_GSPREAD = True
+except ImportError:
+    HAS_GSPREAD = False
+
 # ==============================================================================
 # 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUT-VOL VWAP + TF FUEL + NO MCX RISK CAP)
 # ==============================================================================
@@ -37,11 +43,16 @@ UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GSHEET_WEBHOOK_URL = os.getenv("GSHEET_WEBHOOK_URL", "").strip()
+GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
+GSHEET_ID = os.getenv("GSHEET_ID", "17NC91VerU4oDJK2b78shPE3KML0P-VVR8sj7v4iu0AU").strip()
 PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
+
+_GSHEET_LOCK = threading.Lock()
+_GSHEET_BOOK = None
 
 # Session & Prime Time Slots (IST)
 SESSION_MAX_RUNTIME_SEC = 20700
-INDEX_WINDOWS = (("09:15", "15:00"),)
+INDEX_WINDOWS = (("09:15", "10:15"), ("14:00", "15:00"))
 INDEX_EXIT_TIME = "15:15"
 
 MCX_WINDOWS = (("09:00", "22:15"),)
@@ -53,7 +64,7 @@ WHIPSAW_MIN_VWAP_SLOPE = 0.0006 # Minimum 0.06% VWAP slope over 6 bars to avoid 
 STARTUP_WARMUP_SEC = 0          # No artificial startup delay
 DASHBOARD_PULSE_SEC = 10.0
 
-# Strategy 1 (Index Options - 5m Spot): Arm + Pullback Rejection + Fuel-Adaptive Dynamic SL/Target
+# Strategy 1 (Index Options - 5m Spot): Strict Arm + Pullback Rejection + Fuel-Adaptive Dynamic SL/Target
 ENTRY_BUFFER_PCT = 0.0003            # 0.03% buffer for Spot Entry & SL
 MARU_MAX_ARM_BARS = 24               # 24 x 5m bars (120 mins max lifetime for fresh VWAP cross ARM)
 MAX_VWAP_PULLBACK_DIST_PCT = 0.0012  # Reject pullback entries closing > 0.12% away from VWAP
@@ -144,7 +155,7 @@ def _safe_int(val, default: int = 0) -> int:
 
 def is_scheduled_handover_window(now_ist: datetime) -> bool:
     hhmm = now_ist.strftime("%H:%M")
-    return ("14:35" <= hhmm <= "15:05") or ("16:35" <= hhmm <= "17:05")
+    return ("14:35" <= hhmm <= "15:05") or ("16:35" <= hhmm <= "17:05") or ("20:25" <= hhmm <= "20:50")
 
 
 def is_overnight_dead_hours(now_ist: datetime) -> bool:
@@ -252,7 +263,7 @@ def _normalize_date_str(val) -> str:
     if len(s) >= 10 and s[4] == "-" and s[7] == "-" and "T" not in s:
         return s[:10]
     try:
-        dt = pd.to_datetime(s, errors="coerce")
+        dt = pd.to_datetime(s, dayfirst=True, errors="coerce")
         if pd.notna(dt):
             if dt.tzinfo is not None:
                 dt = dt.tz_convert(IST)
@@ -308,50 +319,123 @@ def _read_journal_rows_safely(filepath: str) -> list:
     return out
 
 
+def _get_gsheet_book():
+    global _GSHEET_BOOK
+    if not HAS_GSPREAD or not GSHEET_ID:
+        return None
+    if _GSHEET_BOOK is not None:
+        return _GSHEET_BOOK
+    try:
+        if GOOGLE_CREDENTIALS_JSON:
+            creds_dict = json.loads(GOOGLE_CREDENTIALS_JSON)
+            gc = gspread.service_account_from_dict(creds_dict)
+        elif os.path.isfile("service_account.json"):
+            gc = gspread.service_account(filename="service_account.json")
+        else:
+            return None
+        _GSHEET_BOOK = gc.open_by_key(GSHEET_ID)
+        return _GSHEET_BOOK
+    except Exception as e:
+        log.warning(f"[GSHEET AUTH] Connection warning: {e}")
+        _GSHEET_BOOK = None
+        return None
+
+
+def _get_trades_worksheet():
+    book = _get_gsheet_book()
+    if book is None:
+        return None
+    ws = book.sheet1
+    first_row = ws.row_values(1)
+    if not first_row:
+        ws.append_row(JOURNAL_FIELDNAMES, value_input_option="USER_ENTERED")
+    return ws
+
+
+def _get_active_worksheet():
+    book = _get_gsheet_book()
+    if book is None:
+        return None
+    try:
+        return book.worksheet("ActivePositions")
+    except gspread.WorksheetNotFound:
+        return book.add_worksheet(title="ActivePositions", rows=5, cols=5)
+
+
 def push_trade_to_google_sheet(trade_row: dict, action: str = "LOG_TRADE"):
-    if not GSHEET_WEBHOOK_URL:
-        return
-    for attempt in range(2):
-        try:
-            requests.post(
-                GSHEET_WEBHOOK_URL,
-                json={"action": action, "trade": trade_row},
-                timeout=10,
-            )
-            if action == "LOG_TRADE":
-                log.info(f"[GSHEET] Synced Trade #{trade_row['trade_no']} ({trade_row['setup']}) to Google Sheets.")
-            return
-        except Exception as e:
-            if attempt == 0:
-                time.sleep(1.0)
-            else:
-                log.warning(f"[GSHEET] Sync warning ({action}): {e}")
+    global _GSHEET_BOOK
+    with _GSHEET_LOCK:
+        for attempt in range(2):
+            try:
+                ws = _get_trades_worksheet()
+                if ws is None:
+                    break
+                if action == "LOG_TRADE":
+                    row_vals = [trade_row.get(k, "") for k in JOURNAL_FIELDNAMES]
+                    ws.append_row(row_vals, value_input_option="USER_ENTERED")
+                    log.info(f"[GSHEET] Synced Trade #{trade_row['trade_no']} ({trade_row['setup']}) to BOT_TRADES.")
+                    return
+                elif action == "UPDATE_PEAK":
+                    values = ws.get_all_values()
+                    if len(values) > 1:
+                        t_date = _normalize_date_str(trade_row.get("date"))
+                        t_sym = str(trade_row.get("symbol", "")).strip().upper()
+                        t_etime = _normalize_time_str(trade_row.get("entry_time"))[:5]
+                        t_contract = str(trade_row.get("contract", "")).strip()
+                        peak_col = JOURNAL_FIELDNAMES.index("peak_price") + 1
+                        maxr_col = JOURNAL_FIELDNAMES.index("max_r") + 1
+                        for r_idx in range(len(values) - 1, 0, -1):
+                            rv = values[r_idx]
+                            if len(rv) < 6:
+                                continue
+                            if (
+                                _normalize_date_str(rv[1]) == t_date
+                                and str(rv[4]).strip().upper() == t_sym
+                                and _normalize_time_str(rv[2])[:5] == t_etime
+                                and str(rv[5]).strip() == t_contract
+                            ):
+                                ws.update_cell(r_idx + 1, peak_col, round(_safe_float(trade_row.get("peak_price")), 2))
+                                ws.update_cell(r_idx + 1, maxr_col, round(_safe_float(trade_row.get("max_r")), 2))
+                                break
+                    return
+            except Exception as e:
+                _GSHEET_BOOK = None
+                if attempt == 0:
+                    time.sleep(1.0)
+                else:
+                    log.warning(f"[GSHEET] Sync warning ({action}): {e}")
 
 
 def sync_active_positions_to_google_sheet(positions_dict: dict):
-    if not GSHEET_WEBHOOK_URL:
-        return
-    try:
-        requests.post(
-            GSHEET_WEBHOOK_URL,
-            json={"action": "SYNC_ACTIVE", "positions": positions_dict},
-            timeout=10,
-        )
-    except Exception as e:
-        log.warning(f"[GSHEET ACTIVE] Sync warning: {e}")
+    global _GSHEET_BOOK
+    with _GSHEET_LOCK:
+        try:
+            ws = _get_active_worksheet()
+            if ws is None:
+                return
+            payload_str = json.dumps(positions_dict)
+            ts_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+            ws.update(range_name="A1:B1", values=[[payload_str, ts_str]])
+        except Exception as e:
+            _GSHEET_BOOK = None
+            log.warning(f"[GSHEET ACTIVE] Sync warning: {e}")
 
 
 def fetch_active_positions_from_google_sheet() -> dict:
-    if not GSHEET_WEBHOOK_URL:
-        return {}
-    try:
-        res = requests.get(GSHEET_WEBHOOK_URL, params={"action": "GET_ACTIVE"}, timeout=12)
-        if res.status_code == 200 and res.text.strip():
-            data = res.json()
-            if isinstance(data, dict) and isinstance(data.get("positions"), dict):
-                return data["positions"]
-    except Exception as e:
-        log.warning(f"[GSHEET ACTIVE] Restore warning: {e}")
+    global _GSHEET_BOOK
+    with _GSHEET_LOCK:
+        try:
+            ws = _get_active_worksheet()
+            if ws is None:
+                return {}
+            val = ws.acell("A1").value
+            if val and val.strip():
+                data = json.loads(val)
+                if isinstance(data, dict):
+                    return data
+        except Exception as e:
+            _GSHEET_BOOK = None
+            log.warning(f"[GSHEET ACTIVE] Restore warning: {e}")
     return {}
 
 
@@ -382,19 +466,35 @@ def update_journal_peak_in_csv(date_str: str, symbol: str, entry_time: str, cont
 
 
 def restore_journal_from_google_sheet():
-    if not GSHEET_WEBHOOK_URL:
-        return
-    try:
-        res = requests.get(GSHEET_WEBHOOK_URL, params={"action": "GET_TRADES"}, timeout=15)
-        if res.status_code != 200 or not res.text.strip():
-            log.info("[GSHEET RESTORE] Empty response from Google Sheets.")
-            return
-        resp = res.json()
-        sheet_trades = resp.get("trades", []) if isinstance(resp, dict) else (resp if isinstance(resp, list) else [])
-        if not sheet_trades:
-            log.info("[GSHEET RESTORE] No rows returned from Google Sheets.")
-            return
+    global _GSHEET_BOOK
+    sheet_trades = []
+    with _GSHEET_LOCK:
+        for attempt in range(3):
+            try:
+                ws = _get_trades_worksheet()
+                if ws is None:
+                    log.info("[GSHEET RESTORE] Google Sheets credentials not configured.")
+                    return
+                all_vals = ws.get_all_values()
+                if len(all_vals) <= 1:
+                    log.info("[GSHEET RESTORE] No trade rows in BOT_TRADES sheet yet.")
+                    return
+                headers = [h.strip() for h in all_vals[0]]
+                for rv in all_vals[1:]:
+                    if not any(str(c).strip() for c in rv):
+                        continue
+                    row_dict = {headers[i]: (rv[i] if i < len(rv) else "") for i in range(len(headers))}
+                    sheet_trades.append(row_dict)
+                break
+            except Exception as e:
+                _GSHEET_BOOK = None
+                if attempt < 2:
+                    time.sleep(1.5)
+                else:
+                    log.warning(f"[GSHEET RESTORE] Read warning after retries: {e}")
+                    return
 
+    try:
         os.makedirs(os.path.dirname(JOURNAL_FILE), exist_ok=True)
         existing_rows = []
         seen_keys = set()
@@ -458,7 +558,7 @@ def restore_journal_from_google_sheet():
                 writer.writeheader()
                 for r in existing_rows:
                     writer.writerow({k: r.get(k, "") for k in JOURNAL_FIELDNAMES})
-            log.info(f"[GSHEET RESTORE] Synced {len(existing_rows)} total trade(s) ({added_count} newly restored) into {JOURNAL_FILE}.")
+            log.info(f"[GSHEET RESTORE] Synced {len(existing_rows)} total trade(s) ({added_count} newly restored from BOT_TRADES) into {JOURNAL_FILE}.")
     except Exception as e:
         log.warning(f"[GSHEET RESTORE] Sync warning: {e}")
 
@@ -1018,12 +1118,14 @@ class FiveMinVwapReversalStrategy:
         self.last_eval_bar_ts = {}
 
     def _is_ce_arm_candle(self, bar: pd.Series, buf: float) -> bool:
+        body_ok = float(bar["body"]) >= 0.40 * max(float(bar["high"]) - float(bar["low"]), 0.01)
         o, l, c, vwap = float(bar["open"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
-        return (o <= vwap or l <= vwap + buf) and (c >= vwap + buf)
+        return body_ok and (o <= vwap or l <= vwap + buf) and (c >= vwap + buf)
 
     def _is_pe_arm_candle(self, bar: pd.Series, buf: float) -> bool:
+        body_ok = float(bar["body"]) >= 0.40 * max(float(bar["high"]) - float(bar["low"]), 0.01)
         o, h, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["close"]), float(bar["vwap"])
-        return (o >= vwap or h >= vwap - buf) and (c <= vwap - buf)
+        return body_ok and (o >= vwap or h >= vwap - buf) and (c <= vwap - buf)
 
     def _is_ce_entry_candle(self, bar: pd.Series, buf: float) -> bool:
         if not (float(bar["lower_wick"]) > float(bar["upper_wick"])):
@@ -1189,21 +1291,8 @@ class FiveMinVwapReversalStrategy:
                         "status": f"OPP_ARM {arm['side']}@{bar_hhmm}",
                     }
 
-            if arm is None and not just_armed and not has_open_position:
-                if self._is_ce_entry_candle(closed_bar, bar_buf) and close_px >= vwap_px:
-                    arm = {
-                        "side": "CE", "arm_time": bar_hhmm, "arm_bar_ts": "DIRECT",
-                        "arm_anchor_sl": round_to_tick(low_px - bar_buf, tick_size), "bars_elapsed": 0,
-                    }
-                    self.armed_setup[idx] = arm
-                elif self._is_pe_entry_candle(closed_bar, bar_buf) and close_px <= vwap_px:
-                    arm = {
-                        "side": "PE", "arm_time": bar_hhmm, "arm_bar_ts": "DIRECT",
-                        "arm_anchor_sl": round_to_tick(high_px + bar_buf, tick_size), "bars_elapsed": 0,
-                    }
-                    self.armed_setup[idx] = arm
-
-            if arm is not None and not has_open_position and arm["arm_bar_ts"] != bar_ts:
+            # STRICT ARM + PULLBACK ONLY (DIRECT single-candle entries disabled; entries only after 09:20)
+            if arm is not None and not just_armed and not has_open_position and arm["arm_bar_ts"] != bar_ts and bar_hhmm >= "09:20":
                 if arm["side"] == "CE" and self._is_ce_entry_candle(closed_bar, bar_buf):
                     sp_entry = round_to_tick(high_px + bar_buf, tick_size)
                     sp_sl = round_to_tick(low_px - bar_buf, tick_size)
@@ -1584,7 +1673,6 @@ class IntradayV3Engine:
             pass
 
         idx = pos["symbol"]
-        # Use the trade's own timeframe (5m for Index, 15m for MCX) for Fuel Score calculation
         df_fuel = self.latest_tf_dfs.get(idx)
         if df_fuel is None or len(df_fuel) < 3:
             df_fuel = self.latest_dfs.get(idx)
@@ -2274,7 +2362,7 @@ class IntradayV3Engine:
             else:
                 lines.append("<i>No closed trades yet today.</i>")
 
-            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m VWAP • 09:15-15:00)</b>"])
+            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m VWAP • 09:15-10:15 &amp; 14:00-15:00)</b>"])
             for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
                 s = self.last_summaries.get(idx)
                 if s:
@@ -2489,7 +2577,7 @@ class IntradayV3Engine:
                 self.vwap_maru_5m.pending_entry[idx] = None
             with self.pos_lock:
                 open_cnt = sum(1 for p in self.active_positions.values() if p["symbol"] == idx)
-            slot_txt = "09:00-22:15" if is_mcx else "09:15-15:00"
+            slot_txt = "09:00-22:15" if is_mcx else "09:15-10:15/14-15"
             st_lbl = f"ACTIVE({open_cnt}) | SLOT {slot_txt}" if open_cnt > 0 else f"SLOT {slot_txt}"
             return {
                 "idx": idx, "is_mcx": is_mcx,
@@ -2615,10 +2703,13 @@ class IntradayV3Engine:
                     }
                 self.subscribe_tick_instrument(inst_key)
                 self.save_active_positions_state()
+                est_max_loss = round((spot_risk * pnl_mult) + total_est_ch, 2)
+                est_max_gain = round(((abs(spot_target - fill)) * pnl_mult) - total_est_ch, 2)
                 notify(
                     f"\n🎯 <b>NEW 15M MCX ENTRY #{t_no} • {idx}</b>\n"
                     f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Pullback <code>{sig['entry_candle_time']}</code>)\n"
                     f"📊 <b>Contract:</b> <code>{sym} {tx_side}</code> @ <b>₹{fill:.2f}</b> | Fut SL: <code>{spot_sl:.2f}</code> | Fut Tgt: <code>{spot_target:.2f}</code>\n"
+                    f"🛡️ <b>Est Risk:</b> <b>₹-{est_max_loss:,.2f}</b> | 🎯 <b>Est Target:</b> <b>₹+{est_max_gain:,.2f}</b>\n"
                 )
                 self.render_live_dashboard(now_ist.strftime("%H:%M"))
         else:
@@ -2684,11 +2775,14 @@ class IntradayV3Engine:
                 self.subscribe_tick_instrument(inst_key)
                 self.subscribe_tick_instrument(cfg["spot_key"])
                 self.save_active_positions_state()
+                est_max_loss = round((est_opt_r * qty) + total_est_ch, 2)
+                est_max_gain = round((est_opt_r * MARU_RRR_TARGET * qty) - total_est_ch, 2)
                 notify(
                     f"\n🎯 <b>NEW 5M INDEX ENTRY #{t_no} • {idx}</b>\n"
                     f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Candle <code>{sig['entry_candle_time']}</code>)\n"
                     f"📊 <b>ATM Option:</b> <code>{target_strike} {side}</code> @ <b>₹{fill:.2f}</b> (Opt +65% Lock: ₹{fill * 1.65:.2f})\n"
                     f"📍 <b>Spot Trigger:</b> <code>{spot_entry:.2f}</code> | <b>Spot SL:</b> <code>{spot_sl:.2f}</code> | <b>Spot Tgt:</b> <code>{spot_target:.2f}</code>\n"
+                    f"🛡️ <b>Est Risk:</b> <b>₹-{est_max_loss:,.2f}</b> | 🎯 <b>Est Target (1:2R):</b> <b>₹+{est_max_gain:,.2f}</b>\n"
                 )
                 self.render_live_dashboard(now_ist.strftime("%H:%M"))
 
@@ -2831,7 +2925,7 @@ class IntradayV3Engine:
             f"🌅 <b>V3 FUEL-ADAPTIVE ENGINE • ONLINE (5M FUT-VOL VWAP + 15M MCX)</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⛽ <b>Updates:</b> TF-Aligned Fuel Score, MCX Swing SL Protection &amp; Risk Cap Removed\n"
+            f"⏰ <b>Index Slots:</b> <code>09:15-10:15 &amp; 14:00-15:00 IST</code> (Strict ARM + Pullback)\n"
             f"🛢️ <b>MCX Mini Fut:</b> 15M Fresh Rejection + Opp-ARM Reversal Exit"
         )
         self.dashboard_msg_id = None
