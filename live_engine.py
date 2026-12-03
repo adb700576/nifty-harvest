@@ -27,7 +27,7 @@ except ImportError:
     HAS_GSPREAD = False
 
 # ==============================================================================
-# 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUT-VOL VWAP + TF FUEL + NO MCX RISK CAP)
+# 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUT-VOL VWAP + TF FUEL + GOLDEN RULE-4)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -70,7 +70,7 @@ MARU_MAX_ARM_BARS = 24               # 24 x 5m bars (120 mins max lifetime for f
 MARU_RRR_TARGET = 2.00               # Initial 1:2 Target on Spot (expands up to 1:3.5R cap on Turbo Fuel)
 TURBO_RRR_TARGET = 3.50              # Hard Max Target Cap when Fuel Score >= 70%
 OPTION_PROFIT_LOCK_PCT = 0.65        # Hard safety lock if option rallies +65%
-ENTRY_GRACE_SEC = 180                # 3-minute structural breathing room for Index Options
+ENTRY_GRACE_SEC = 180                # 3-minute full 1.0R structural breathing room for Index Options
 
 # Strategy 2 (MCX Mini Futures - 15m): Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry + 1H Sentiment
 MCX_MAX_ARM_BARS = 12                # 12 x 15m bars (3 hrs) for MCX Mini Futures
@@ -1762,18 +1762,10 @@ class IntradayV3Engine:
                 pos["trail_stage"] = f"WAVE2-RATCHET({fuel_score}%)"
                 changed = True
 
-        # RULE 4: Index Options Only — Keep full 15m swing SL intact for MCX_FUT
+        # RULE 4 (GOLDEN BITMASK): Index Options Only — Full 1.0R breathing room for first 180s;
+        # tighten to 0.65R only after 180s if stalled (sp_max_r < 0.25) with weak fuel (<= 25%).
         if not is_mcx_pos and sp_max_r < 0.25 and not pos.get("trail_stage"):
-            if elapsed_sec <= ENTRY_GRACE_SEC and vwap_broken and vol_ratio >= 1.40:
-                cut_sl = round_to_tick(
-                    (sp_entry - 0.50 * sp_risk) if is_ce_dir else (sp_entry + 0.50 * sp_risk),
-                    tick_sz,
-                )
-                if (is_ce_dir and cut_sl > sp_sl) or (not is_ce_dir and cut_sl < sp_sl):
-                    pos["spot_sl"] = cut_sl
-                    pos["trail_stage"] = f"VWAP-CUT({fuel_score}%)"
-                    changed = True
-            elif elapsed_sec > ENTRY_GRACE_SEC and fuel_score <= 25:
+            if elapsed_sec > ENTRY_GRACE_SEC and fuel_score <= 25:
                 tight_sl = round_to_tick(
                     (sp_entry - 0.65 * sp_risk) if is_ce_dir else (sp_entry + 0.65 * sp_risk),
                     tick_sz,
