@@ -26,8 +26,35 @@ try:
 except ImportError:
     HAS_GSPREAD = False
 
+from bitmask_core import (
+    BIT_CHOP_FILTER,
+    BIT_1R_C2C_LOCK,
+    BIT_WAVE2_TURBO,
+    BIT_GR4_TIGHT_SL,
+    BIT_OPP_ARM_EXIT,
+    BIT_KALMAN_SMOOTH,
+    BIT_UNCAPPED_RALLY,
+    BIT_REGIME_GUARD,
+    DEFAULT_INDEX_MASK,
+    DEFAULT_MCX_MASK,
+    PROFILES_FILE,
+    has_bit,
+    decode_bitmask,
+    compute_kalman_series,
+    detect_market_regime,
+    apply_uncapped_rally_ratchet,
+    load_symbol_profiles,
+    save_symbol_profiles,
+)
+
+try:
+    from eod_self_learner import run_eod_self_learning
+    HAS_EOD_LEARNER = True
+except ImportError:
+    HAS_EOD_LEARNER = False
+
 # ==============================================================================
-# 1. CONFIGURATION & GOOGLE SHEETS SYNC (FUT-VOL VWAP + TF FUEL + GOLDEN RULE-4)
+# 1. CONFIGURATION & GOOGLE SHEETS SYNC (V4 AUTONOMOUS BITMASK TRADING AGENT)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -37,7 +64,7 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
     handlers=[logging.StreamHandler(sys.stdout)],
 )
-log = logging.getLogger("V3_FUEL_ADAPTIVE_ENGINE")
+log = logging.getLogger("V4_BITMASK_TRADING_AGENT")
 
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -67,9 +94,9 @@ DASHBOARD_PULSE_SEC = 10.0
 # Strategy 1 (Index Options - 5m Spot): Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry
 ENTRY_BUFFER_PCT = 0.0003            # 0.03% buffer for Spot Entry & SL
 MARU_MAX_ARM_BARS = 24               # 24 x 5m bars (120 mins max lifetime for fresh VWAP cross ARM)
-MARU_RRR_TARGET = 2.00               # Initial 1:2 Target on Spot (expands up to 1:3.5R cap on Turbo Fuel)
-TURBO_RRR_TARGET = 3.50              # Hard Max Target Cap when Fuel Score >= 70%
-OPTION_PROFIT_LOCK_PCT = 0.65        # Hard safety lock if option rallies +65%
+MARU_RRR_TARGET = 2.00               # Initial 1:2 Target on Spot (expands up to 1:3.5R or Uncapped Rally)
+TURBO_RRR_TARGET = 3.50              # Standard Wave-2 Target Cap when BIT_UNCAPPED_RALLY is OFF
+OPTION_PROFIT_LOCK_PCT = 0.65        # Hard safety lock when BIT_UNCAPPED_RALLY is OFF
 ENTRY_GRACE_SEC = 180                # 3-minute full 1.0R structural breathing room for Index Options
 
 # Strategy 2 (MCX Mini Futures - 15m): Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry + 1H Sentiment
@@ -82,6 +109,7 @@ MIN_OPTION_PREMIUM = 25.0
 JOURNAL_FILE = "live_journal/trade_journal.csv"
 ACTIVE_STATE_FILE = "live_journal/active_positions.json"
 DASHBOARD_STATE_FILE = "live_journal/dashboard_state_classic.json"
+TELEMETRY_FILE = "live_journal/market_telemetry.csv"
 LOCK_FILE = "live_journal/engine.lock"
 
 JOURNAL_FIELDNAMES = [
@@ -252,7 +280,7 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
 
 
 # ==============================================================================
-# ROBUST MULTI-FORMAT GOOGLE SHEETS + LOCAL JOURNAL SYNC
+# ROBUST MULTI-FORMAT GOOGLE SHEETS + LOCAL JOURNAL + AGENT MEMORY SYNC
 # ==============================================================================
 def _normalize_date_str(val) -> str:
     s = str(val or "").strip()
@@ -358,6 +386,60 @@ def _get_active_worksheet():
         return book.worksheet("ActivePositions")
     except gspread.WorksheetNotFound:
         return book.add_worksheet(title="ActivePositions", rows=5, cols=5)
+
+
+def restore_symbol_profiles_from_gsheet(base_profiles: dict) -> dict:
+    """Loads learned Bitmask profiles from Google Sheet 'SymbolProfiles' tab into agent memory."""
+    global _GSHEET_BOOK
+    with _GSHEET_LOCK:
+        try:
+            book = _get_gsheet_book()
+            if book is None:
+                return base_profiles
+            ws = book.worksheet("SymbolProfiles")
+            rows = ws.get_all_values()
+            if len(rows) > 1:
+                for rv in rows[1:]:
+                    if len(rv) < 2:
+                        continue
+                    sym = str(rv[0]).strip().upper()
+                    mask_val = _safe_int(rv[1], 0)
+                    if sym in base_profiles and mask_val > 0:
+                        base_profiles[sym]["mask"] = mask_val
+                        if len(rv) > 4 and str(rv[4]).strip():
+                            base_profiles[sym]["reason"] = str(rv[4]).strip()
+                        if len(rv) > 5 and str(rv[5]).strip():
+                            base_profiles[sym]["updated_at"] = str(rv[5]).strip()
+                save_symbol_profiles(base_profiles)
+                log.info("[AGENT MEMORY] Loaded learned SymbolProfiles from Google Sheets.")
+        except Exception:
+            pass
+    return base_profiles
+
+
+def log_market_telemetry(now_ist: datetime, idx: str, spot: float, vwap: float, regime: str, fuel: int, pcr: float, delta: float = 0.0, iv: float = 0.0):
+    """Silently logs 1-minute live telemetry + Option Greeks/IV so EOD Learner can analyze missed opportunities."""
+    try:
+        os.makedirs(os.path.dirname(TELEMETRY_FILE), exist_ok=True)
+        file_exists = os.path.isfile(TELEMETRY_FILE)
+        with open(TELEMETRY_FILE, mode="a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if not file_exists:
+                w.writerow(["date", "time", "symbol", "spot", "vwap", "regime", "fuel", "pcr", "delta", "iv"])
+            w.writerow([
+                now_ist.strftime("%Y-%m-%d"),
+                now_ist.strftime("%H:%M:%S"),
+                idx,
+                round(spot, 2),
+                round(vwap, 2),
+                regime,
+                int(fuel),
+                round(pcr, 2),
+                round(delta, 3),
+                round(iv, 2),
+            ])
+    except Exception:
+        pass
 
 
 def push_trade_to_google_sheet(trade_row: dict, action: str = "LOG_TRADE"):
@@ -995,7 +1077,7 @@ def fetch_option_chain(spot_key: str, expiry_date: str) -> list:
 
 
 # ==============================================================================
-# 4. TECHNICAL INDICATORS & 5M SPOT / 15M MCX VWAP STRATEGIES
+# 4. TECHNICAL INDICATORS + KALMAN RADAR + 5M SPOT / 15M MCX VWAP STRATEGIES
 # ==============================================================================
 def add_full_indicators(df: pd.DataFrame, with_1h_sentiment: bool = False, fut_vol_df: pd.DataFrame = None) -> pd.DataFrame:
     if df.empty:
@@ -1011,6 +1093,11 @@ def add_full_indicators(df: pd.DataFrame, with_1h_sentiment: bool = False, fut_v
 
     x["ema20"] = x["close"].ewm(span=20, adjust=False).mean()
     x["ema50"] = x["close"].ewm(span=50, adjust=False).mean()
+
+    # 1D Kalman Filter (Zero-lag smoothed price + velocity)
+    k_px, k_vel = compute_kalman_series(x["close"].to_numpy(dtype=np.float64))
+    x["kalman_px"] = k_px
+    x["kalman_vel"] = k_vel
 
     prev_close = x["close"].shift(1).fillna(x["open"])
     tr = pd.concat([
@@ -1111,11 +1198,7 @@ def is_vwap_whipsaw_chop(df_tf: pd.DataFrame, is_mcx_15m: bool = False) -> tuple
 
 class FiveMinVwapReversalStrategy:
     """
-    5-Minute Index Options Strategy (Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry):
-      1. ARM: Candle MUST actually cross VWAP (max(open, high) >= vwap & close <= vwap - buf for PE;
-         min(open, low) <= vwap & close >= vwap + buf for CE) with Strong Body (body > both wicks) OR Rejection Wick.
-      2. Rejection Candle: Candle near/above/below VWAP with rejection wick -> sets Pending Entry.
-      3. Entry: Next candle breaks Rejection Candle's Low - Buffer (PE) or High + Buffer (CE).
+    5-Minute Index Options Strategy (Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry + Bitmask Controls)
     """
 
     def __init__(self):
@@ -1154,7 +1237,6 @@ class FiveMinVwapReversalStrategy:
         return near_vwap and (c <= vwap + 2.0 * buf)
 
     def replay_today_completed_bars(self, idx: str, df_5m: pd.DataFrame, tick_size: float = 0.05):
-        # Do not replay stale pre-boot bars; only arm on fresh live completed bars
         return
 
     def evaluate_spot_tick_and_5m_bars(
@@ -1168,18 +1250,32 @@ class FiveMinVwapReversalStrategy:
         open_pos_side: str = None,
         open_pos_entry_time: str = "",
         tick_size: float = 0.05,
+        mask: int = DEFAULT_INDEX_MASK,
+        regime_info: dict = None,
     ) -> dict:
         if df_5m.empty or len(df_5m) < 2:
             return {"action": "NONE", "status": "SCAN 5M SPOT"}
 
+        regime = (regime_info or {}).get("regime", "NORMAL")
+
+        # Regime Guard (Bit 7): Auto-block entries in DEAD_CHOP
+        if has_bit(mask, BIT_REGIME_GUARD) and regime == "DEAD_CHOP" and not has_open_position:
+            self.armed_setup[idx] = None
+            self.pending_entry[idx] = None
+            return {"action": "NONE", "status": "REGIME_DEAD_CHOP"}
+
         # Step 3: Entry triggers when live price breaks Rejection Candle's High+Buffer (CE) or Low-Buffer (PE)
         pend = self.pending_entry.get(idx)
         if pend is not None and not has_open_position:
+            k_vel_now = float(df_5m.iloc[-1].get("kalman_vel", 0.0))
             if pend["side"] == "CE":
                 if live_spot <= pend["spot_sl"]:
                     self.pending_entry[idx] = None
                     pend = None
                 elif live_spot >= pend["spot_entry"]:
+                    # Kalman Filter confirmation (Bit 5): avoid false spike breakout if velocity is strongly negative
+                    if has_bit(mask, BIT_KALMAN_SMOOTH) and k_vel_now < -abs(pend["spot_risk"]) * 0.25:
+                        return {"action": "NONE", "status": f"KALMAN_WAIT CE@{pend['spot_entry']}"}
                     self.pending_entry[idx] = None
                     self.armed_setup[idx] = None
                     return {
@@ -1194,6 +1290,8 @@ class FiveMinVwapReversalStrategy:
                     self.pending_entry[idx] = None
                     pend = None
                 elif live_spot <= pend["spot_entry"]:
+                    if has_bit(mask, BIT_KALMAN_SMOOTH) and k_vel_now > abs(pend["spot_risk"]) * 0.25:
+                        return {"action": "NONE", "status": f"KALMAN_WAIT PE@{pend['spot_entry']}"}
                     self.pending_entry[idx] = None
                     self.armed_setup[idx] = None
                     return {
@@ -1208,7 +1306,7 @@ class FiveMinVwapReversalStrategy:
         bar_ts = str(closed_bar["timestamp"])
         bar_hhmm = closed_bar["timestamp"].strftime("%H:%M")
 
-        if is_whipsaw and not has_open_position:
+        if has_bit(mask, BIT_CHOP_FILTER) and is_whipsaw and not has_open_position:
             self.armed_setup[idx] = None
             self.pending_entry[idx] = None
             return {"action": "NONE", "status": whipsaw_lbl or "WHIPSAW_CHOP"}
@@ -1256,8 +1354,8 @@ class FiveMinVwapReversalStrategy:
                 self.armed_setup[idx] = arm
                 just_armed = True
 
-            # OPPOSITE-ARM REVERSAL EXIT
-            if has_open_position and open_pos_side and arm is not None and arm["side"] != open_pos_side:
+            # OPPOSITE-ARM REVERSAL EXIT (Controlled by BIT_OPP_ARM_EXIT)
+            if has_bit(mask, BIT_OPP_ARM_EXIT) and has_open_position and open_pos_side and arm is not None and arm["side"] != open_pos_side:
                 bar_after_entry = True
                 if open_pos_entry_time:
                     bar_after_entry = bar_hhmm > open_pos_entry_time[:5]
@@ -1298,18 +1396,19 @@ class FiveMinVwapReversalStrategy:
 
         pend_now = self.pending_entry.get(idx)
         arm_now = self.armed_setup.get(idx)
+        reg_tag = "🔥" if regime == "TRENDING" else ""
         if pend_now:
-            st = f"PEND {pend_now['side']}@{pend_now['spot_entry']}"
+            st = f"{reg_tag}PEND {pend_now['side']}@{pend_now['spot_entry']}"
         elif arm_now:
-            st = f"ARMED {arm_now['side']}@{arm_now['arm_time']}"
+            st = f"{reg_tag}ARMED {arm_now['side']}@{arm_now['arm_time']}"
         else:
-            st = "SCAN 5M SPOT"
+            st = f"{reg_tag}SCAN 5M SPOT"
         return {"action": "NONE", "status": st}
 
 
 class FifteenMinMcxVwapSentimentStrategy:
     """
-    15-Minute MCX Mini Futures Strategy (Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry + 1H Sentiment)
+    15-Minute MCX Mini Futures Strategy (Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry + 1H Sentiment + Bitmask Controls)
     """
 
     def __init__(self):
@@ -1348,7 +1447,6 @@ class FifteenMinMcxVwapSentimentStrategy:
         return near_vwap and (c <= vwap + 2.0 * buf)
 
     def replay_today_completed_bars(self, idx: str, df_15m: pd.DataFrame, tick_size: float = 0.05):
-        # Do not replay stale pre-boot bars; only arm on fresh live completed bars
         return
 
     def evaluate_fut_tick_and_15m_bars(
@@ -1364,18 +1462,29 @@ class FifteenMinMcxVwapSentimentStrategy:
         tick_size: float = 0.05,
         pnl_mult: int = 1,
         now_ist: datetime = None,
+        mask: int = DEFAULT_MCX_MASK,
+        regime_info: dict = None,
     ) -> dict:
         if df_15m.empty or len(df_15m) < 2:
             return {"action": "NONE", "status": "SCAN 15M MCX"}
 
+        regime = (regime_info or {}).get("regime", "NORMAL")
+        if has_bit(mask, BIT_REGIME_GUARD) and regime == "DEAD_CHOP" and not has_open_position:
+            self.armed_setup[idx] = None
+            self.pending_entry[idx] = None
+            return {"action": "NONE", "status": "REGIME_DEAD_CHOP"}
+
         # Step 3: Entry triggers when live price breaks Rejection Candle's High+Buffer (BUY) or Low-Buffer (SELL)
         pend = self.pending_entry.get(idx)
         if pend is not None and not has_open_position:
+            k_vel_now = float(df_15m.iloc[-1].get("kalman_vel", 0.0))
             if pend["side"] == "CE":
                 if live_fut <= pend["spot_sl"]:
                     self.pending_entry[idx] = None
                     pend = None
                 elif live_fut >= pend["spot_entry"]:
+                    if has_bit(mask, BIT_KALMAN_SMOOTH) and k_vel_now < -abs(pend["spot_risk"]) * 0.25:
+                        return {"action": "NONE", "status": f"KALMAN_WAIT BUY@{pend['spot_entry']}"}
                     self.pending_entry[idx] = None
                     self.armed_setup[idx] = None
                     return {
@@ -1390,6 +1499,8 @@ class FifteenMinMcxVwapSentimentStrategy:
                     self.pending_entry[idx] = None
                     pend = None
                 elif live_fut <= pend["spot_entry"]:
+                    if has_bit(mask, BIT_KALMAN_SMOOTH) and k_vel_now > abs(pend["spot_risk"]) * 0.25:
+                        return {"action": "NONE", "status": f"KALMAN_WAIT SELL@{pend['spot_entry']}"}
                     self.pending_entry[idx] = None
                     self.armed_setup[idx] = None
                     return {
@@ -1406,7 +1517,7 @@ class FifteenMinMcxVwapSentimentStrategy:
         sent_now = int(closed_bar.get("sentiment", 0))
         sent_tag = "+VE" if sent_now == 1 else ("-VE" if sent_now == -1 else "NEUT")
 
-        if is_whipsaw and not has_open_position:
+        if has_bit(mask, BIT_CHOP_FILTER) and is_whipsaw and not has_open_position:
             self.armed_setup[idx] = None
             self.pending_entry[idx] = None
             return {"action": "NONE", "status": whipsaw_lbl or "CHOP_15M"}
@@ -1441,7 +1552,7 @@ class FifteenMinMcxVwapSentimentStrategy:
                 just_armed = True
 
             # OPPOSITE-ARM REVERSAL EXIT for 15M MCX Futures
-            if has_open_position and open_pos_side and arm is not None and arm["side"] != open_pos_side:
+            if has_bit(mask, BIT_OPP_ARM_EXIT) and has_open_position and open_pos_side and arm is not None and arm["side"] != open_pos_side:
                 bar_after_entry = True
                 if open_pos_entry_time:
                     bar_after_entry = bar_hhmm > open_pos_entry_time[:5]
@@ -1485,14 +1596,15 @@ class FifteenMinMcxVwapSentimentStrategy:
 
         pend_now = self.pending_entry.get(idx)
         arm_now = self.armed_setup.get(idx)
+        reg_tag = "🔥" if regime == "TRENDING" else ""
         if pend_now:
             side_lbl = "BUY" if pend_now["side"] == "CE" else "SELL"
-            st = f"PEND {side_lbl}@{pend_now['spot_entry']}"
+            st = f"{reg_tag}PEND {side_lbl}@{pend_now['spot_entry']}"
         elif arm_now:
             side_lbl = "BUY" if arm_now["side"] == "CE" else "SELL"
-            st = f"ARM {side_lbl}@{arm_now['arm_time']} [{sent_tag}]"
+            st = f"{reg_tag}ARM {side_lbl}@{arm_now['arm_time']} [{sent_tag}]"
         else:
-            st = f"15M {sent_tag}"
+            st = f"{reg_tag}15M {sent_tag}"
         return {"action": "NONE", "status": st}
 
 
@@ -1511,7 +1623,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
     try:
         payload = {
             "quantity": qty, "product": "I", "validity": "DAY", "price": limit_price,
-            "tag": "V3_FUEL_ADAPTIVE", "instrument_token": instrument_key,
+            "tag": "V4_BITMASK_AGENT", "instrument_token": instrument_key,
             "order_type": "LIMIT", "transaction_type": side,
             "disclosed_quantity": 0, "trigger_price": 0, "is_amo": False,
         }
@@ -1524,7 +1636,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED FUEL-ADAPTIVE ENGINE (TF-ALIGNED FUEL + MCX SWING PROTECTION)
+# 6. UNIFIED V4 AUTONOMOUS BITMASK TRADING AGENT
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1536,6 +1648,10 @@ class IntradayV3Engine:
         self.vwap_mcx_15m = FifteenMinMcxVwapSentimentStrategy()
         self.open_pcr = {idx: None for idx in INDICES}
         self.pcr_history = {idx: deque(maxlen=6) for idx in INDICES}
+
+        # Load per-symbol Bitmask memory
+        self.symbol_profiles = load_symbol_profiles(INDICES)
+        self.latest_regimes = {idx: {"regime": "NORMAL", "efficiency": 0.5, "atr_ratio": 1.0, "reason": "INIT"} for idx in INDICES}
 
         self.last_exit_ts = {}
         self.last_exit_candle_ts = {}
@@ -1559,7 +1675,7 @@ class IntradayV3Engine:
         self.streamer = None
         self.ws_connected = False
         self.subscribed_keys = set()
-        self.bot_status_text = "BOT LIVE"
+        self.bot_status_text = "AGENT LIVE"
         self.stop_requested = False
         self.session_sched = {
             "is_holiday": False,
@@ -1575,6 +1691,17 @@ class IntradayV3Engine:
             "is_muhurat": False,
         }
 
+    def get_symbol_mask(self, idx: str) -> int:
+        prof = self.symbol_profiles.get(idx, {})
+        if "mask" in prof:
+            return int(prof["mask"])
+        return DEFAULT_MCX_MASK if INDICES[idx]["type"] == "MCX_FUT" else DEFAULT_INDEX_MASK
+
+    def is_uncapped_mode_active(self, idx: str, fuel_score: int = 50) -> bool:
+        mask = self.get_symbol_mask(idx)
+        regime = self.latest_regimes.get(idx, {}).get("regime", "NORMAL")
+        return has_bit(mask, BIT_UNCAPPED_RALLY) or (regime == "TRENDING" and fuel_score >= 75)
+
     def acquire_single_instance_lock(self) -> bool:
         os.makedirs("live_journal", exist_ok=True)
         curr_run_id = os.getenv("GITHUB_RUN_ID", str(os.getpid()))
@@ -1589,7 +1716,7 @@ class IntradayV3Engine:
                 if old_pid > 0 and old_pid != curr_pid and (time.time() - old_ts) < 21600:
                     try:
                         os.kill(old_pid, 0)
-                        log.warning(f"[OVERLAP GUARD] Another engine instance (PID {old_pid}) is already running. Exiting cleanly.")
+                        log.warning(f"[OVERLAP GUARD] Another agent instance (PID {old_pid}) is already running. Exiting cleanly.")
                         return False
                     except OSError:
                         pass
@@ -1646,6 +1773,10 @@ class IntradayV3Engine:
         if sp_entry <= 0:
             return False
 
+        idx = pos["symbol"]
+        mask = self.get_symbol_mask(idx)
+        regime = self.latest_regimes.get(idx, {}).get("regime", "NORMAL")
+
         sp_gain = (spot_ltp - sp_entry) if is_ce_dir else (sp_entry - spot_ltp)
         sp_r_now = sp_gain / sp_risk
         sp_max_r = max(float(pos.get("sp_max_r", 0.0)), round(sp_r_now, 2))
@@ -1660,14 +1791,13 @@ class IntradayV3Engine:
         except Exception:
             pass
 
-        idx = pos["symbol"]
         df_fuel = self.latest_tf_dfs.get(idx)
         if df_fuel is None or len(df_fuel) < 3:
             df_fuel = self.latest_dfs.get(idx)
 
         fuel_score = int(pos.get("fuel_score", 50))
         vwap_broken = False
-        vol_ratio = 1.0
+        k_vel_now = 0.0
 
         if df_fuel is not None and len(df_fuel) >= 3:
             last_bar = df_fuel.iloc[-1]
@@ -1675,6 +1805,7 @@ class IntradayV3Engine:
             vol_ratio = float(last_bar.get("vol_ratio", 1.0))
             ema20_tf = float(last_bar.get("ema20", spot_ltp))
             vwap_tf = float(last_bar.get("vwap", spot_ltp))
+            k_vel_now = float(last_bar.get("kalman_vel", 0.0))
 
             against_ema = (spot_ltp < ema20_tf) if is_ce_dir else (spot_ltp > ema20_tf)
             vwap_broken = (spot_ltp < vwap_tf) if is_ce_dir else (spot_ltp > vwap_tf)
@@ -1700,6 +1831,11 @@ class IntradayV3Engine:
             if heavy_counter_wick:
                 score -= 25
 
+            # Kalman Velocity bonus/penalty when BIT_KALMAN_SMOOTH is active
+            if has_bit(mask, BIT_KALMAN_SMOOTH):
+                if (is_ce_dir and k_vel_now > 0) or (not is_ce_dir and k_vel_now < 0):
+                    score += 10
+
             fuel_score = max(0, min(100, score))
             pos["fuel_score"] = fuel_score
 
@@ -1721,8 +1857,8 @@ class IntradayV3Engine:
             (spot_ltp > c2c_sl + (2.0 * tick_sz)) if is_ce_dir else (spot_ltp < c2c_sl - (2.0 * tick_sz))
         )
 
-        # RULE 1: Wave-1 Achieved (>= 1.0R Spot) -> Ratchet SL to Slippage-Covered Cost-to-Cost
-        if (sp_r_now >= 1.0 or sp_max_r >= 1.0) and spot_safely_past_c2c:
+        # RULE 1 (BIT_1R_C2C_LOCK): Wave-1 Achieved (>= 1.0R Spot) -> Ratchet SL to Slippage-Covered C2C
+        if has_bit(mask, BIT_1R_C2C_LOCK) and (sp_r_now >= 1.0 or sp_max_r >= 1.0) and spot_safely_past_c2c:
             better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
             if better_sl:
                 pos["spot_sl"] = c2c_sl
@@ -1733,7 +1869,7 @@ class IntradayV3Engine:
         # RULE 2: Post-Wave-1 Exhaustion / VWAP Breakdown / 35% Retrace -> Slippage-Covered C2C Lock
         in_decent_profit = (sp_max_r >= 0.75) or (opt_max_r >= 0.85)
         fuel_exhausted = (fuel_score <= 35) or vwap_broken or (retrace_pct >= 0.35 and opt_max_r >= 0.70)
-        if in_decent_profit and fuel_exhausted and spot_safely_past_c2c:
+        if has_bit(mask, BIT_1R_C2C_LOCK) and in_decent_profit and fuel_exhausted and spot_safely_past_c2c:
             better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
             if better_sl:
                 pos["spot_sl"] = c2c_sl
@@ -1741,8 +1877,8 @@ class IntradayV3Engine:
                 sp_sl = c2c_sl
                 changed = True
 
-        # RULE 3: Wave-2 Turbo Expansion (Fuel >= 70% past 1.15R, capped at 1:3.5R) -> One-Way Profit Ratchet
-        if fuel_score >= 70 and sp_r_now >= 1.15:
+        # RULE 3 (BIT_WAVE2_TURBO): Wave-2 Turbo Expansion (Fuel >= 70% past 1.15R)
+        if has_bit(mask, BIT_WAVE2_TURBO) and fuel_score >= 70 and sp_r_now >= 1.15:
             expanded_tgt = round_to_tick(
                 (sp_entry + TURBO_RRR_TARGET * sp_risk) if is_ce_dir else (sp_entry - TURBO_RRR_TARGET * sp_risk),
                 tick_sz,
@@ -1762,9 +1898,8 @@ class IntradayV3Engine:
                 pos["trail_stage"] = f"WAVE2-RATCHET({fuel_score}%)"
                 changed = True
 
-        # RULE 4 (GOLDEN BITMASK): Index Options Only — Full 1.0R breathing room for first 180s;
-        # tighten to 0.65R only after 180s if stalled (sp_max_r < 0.25) with weak fuel (<= 25%).
-        if not is_mcx_pos and sp_max_r < 0.25 and not pos.get("trail_stage"):
+        # RULE 4 (BIT_GR4_TIGHT_SL): Index Options Only — Full 1.0R breathing room for first 180s
+        if has_bit(mask, BIT_GR4_TIGHT_SL) and not is_mcx_pos and sp_max_r < 0.25 and not pos.get("trail_stage"):
             if elapsed_sec > ENTRY_GRACE_SEC and fuel_score <= 25:
                 tight_sl = round_to_tick(
                     (sp_entry - 0.65 * sp_risk) if is_ce_dir else (sp_entry + 0.65 * sp_risk),
@@ -1774,6 +1909,11 @@ class IntradayV3Engine:
                     pos["spot_sl"] = tight_sl
                     pos["trail_stage"] = f"TIGHT-SL({fuel_score}%)"
                     changed = True
+
+        # RULE 5 (BIT_UNCAPPED_RALLY): Jackpot Rally Catcher (200-300+ pt moves in Trending regime)
+        if self.is_uncapped_mode_active(idx, fuel_score):
+            if apply_uncapped_rally_ratchet(pos, spot_ltp, opt_ltp, fuel_score, k_vel_now, regime, round_to_tick):
+                changed = True
 
         return changed
 
@@ -1902,6 +2042,8 @@ class IntradayV3Engine:
                     inst_key = pos["instrument_key"]
                     sp_key = pos.get("spot_key", "")
                     entry = float(pos["entry_price"])
+                    sym = pos["symbol"]
+                    uncapped = pos.get("uncapped_active") or self.is_uncapped_mode_active(sym, int(pos.get("fuel_score", 50)))
 
                     curr_ltp = float(live_quotes.get(inst_key, {}).get("last_price", pos.get("last_ltp", entry)))
                     curr_spot = float(live_quotes.get(sp_key, {}).get("last_price", pos.get("last_spot", pos.get("spot_entry", 0.0))))
@@ -1922,7 +2064,7 @@ class IntradayV3Engine:
                     sp_tgt = float(pos.get("spot_target", 0.0))
                     if curr_spot > 0 and sp_tgt > 0 and ((is_ce_dir and curr_spot >= sp_tgt) or (not is_ce_dir and curr_spot <= sp_tgt)):
                         immediate_exits.append((pos_key, curr_ltp, "SPOT_TARGET_HIT"))
-                    elif pos["type"] == "INDEX_OPT" and curr_ltp >= entry * (1.0 + OPTION_PROFIT_LOCK_PCT):
+                    elif pos["type"] == "INDEX_OPT" and not uncapped and curr_ltp >= entry * (1.0 + OPTION_PROFIT_LOCK_PCT):
                         immediate_exits.append((pos_key, curr_ltp, "OPT_+65%_TARGET"))
                     elif curr_spot > 0 and sp_sl > 0 and ((is_ce_dir and curr_spot <= sp_sl) or (not is_ce_dir and curr_spot >= sp_sl)):
                         reason = "SPOT_COST_TO_COST_SL" if pos.get("trail_stage") else "SPOT_SL_HIT"
@@ -2096,12 +2238,14 @@ class IntradayV3Engine:
             for pos_key, pos in self.active_positions.items():
                 opt_match = pos["instrument_key"].replace(":", "|") == norm_key
                 spot_match = pos.get("spot_key", "").replace(":", "|") == norm_key
+                sym = pos["symbol"]
+                uncapped = pos.get("uncapped_active") or self.is_uncapped_mode_active(sym, int(pos.get("fuel_score", 50)))
 
                 if opt_match:
                     pos["last_ltp"] = ltp
                     if self._compute_fuel_and_dynamic_trail(pos, ltp, None):
                         needs_save = True
-                    if pos["type"] == "INDEX_OPT" and ltp >= float(pos["entry_price"]) * (1.0 + OPTION_PROFIT_LOCK_PCT):
+                    if pos["type"] == "INDEX_OPT" and not uncapped and ltp >= float(pos["entry_price"]) * (1.0 + OPTION_PROFIT_LOCK_PCT):
                         exits_to_run.append((pos_key, ltp, "OPT_+65%_TARGET"))
 
                 if spot_match:
@@ -2246,9 +2390,9 @@ class IntradayV3Engine:
                 status_header = f"🟠 <b>{self.bot_status_text}</b>"
             else:
                 pulse_dot = "🟢" if self.dashboard_pulse else "⚪"
-                status_header = f"{pulse_dot} <b>BOT LIVE</b>"
+                status_header = f"{pulse_dot} <b>AGENT LIVE</b>"
 
-            mode_badge = "<code>PAPER FUEL-ADAPTIVE</code>" if PAPER_MODE else "<code>LIVE FUEL-ADAPTIVE</code>"
+            mode_badge = "<code>PAPER V4-BITMASK</code>" if PAPER_MODE else "<code>LIVE V4-BITMASK</code>"
 
             with self.pos_lock:
                 active_snap = sorted(self.active_positions.values(), key=lambda x: x["trade_no"])
@@ -2342,7 +2486,7 @@ class IntradayV3Engine:
             else:
                 lines.append("<i>No closed trades yet today.</i>")
 
-            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m VWAP • 09:15-10:30 &amp; 14:00-15:00)</b>"])
+            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m VWAP + KALMAN • 09:15-10:30 &amp; 14:00-15:00)</b>"])
             for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
                 s = self.last_summaries.get(idx)
                 if s:
@@ -2350,7 +2494,7 @@ class IntradayV3Engine:
                         f"• <b>{s['idx']}:</b> <code>{s['spot']}</code> (VWAP <code>{s['vwap']}</code>) | PCR <b>{s['pcr']:.2f}</b> | <code>{s['short_status']}</code>"
                     )
 
-            lines.extend(["", f"🛢️ <b>MCX MINI LIVE (15m VWAP + 1H SENTIMENT • 09:00-22:15)</b>"])
+            lines.extend(["", f"🛢️ <b>MCX MINI LIVE (15m VWAP + 1H SENTIMENT + KALMAN • 09:00-22:15)</b>"])
             for idx in ("CRUDEOIL", "NATURALGAS", "GOLD", "SILVER", "COPPER"):
                 s = self.last_summaries.get(idx)
                 if s:
@@ -2422,7 +2566,6 @@ class IntradayV3Engine:
         idx = pos["symbol"]
         self.last_exit_ts[pos_key] = time.time()
 
-        # Wipe any stale pre-trade ARM/pending setup on exit (unless exited by a fresh OPP_ARM reversal)
         if not str(exit_reason).startswith("OPP_ARM_"):
             if pos["type"] == "MCX_FUT":
                 self.vwap_mcx_15m.armed_setup[idx] = None
@@ -2506,13 +2649,13 @@ class IntradayV3Engine:
     def evaluate_instrument(self, idx: str, cfg: dict, now_ist: datetime):
         is_mcx = cfg["type"] == "MCX_FUT"
         tf_mins = int(cfg.get("tf_mins", 15 if is_mcx else 5))
+        sym_mask = self.get_symbol_mask(idx)
 
         base_key = cfg.get("spot_key", "")
         raw_df = fetch_intraday_candles(base_key, 1) if base_key else pd.DataFrame()
         if raw_df.empty:
             return None
 
-        # Fetch active Index Futures 1m volume so Spot VWAP matches volume-weighted TradingView VWAP
         fut_vol_df = None
         if not is_mcx:
             fut_ik = self.fut_contracts.get(idx, {}).get("instrument_key", "")
@@ -2531,14 +2674,30 @@ class IntradayV3Engine:
 
         chain, active_expiry, is_today_exp = [], "", False
         pcr = 0.0
+        atm_delta, atm_iv = 0.0, 0.0
         if not is_mcx:
             active_expiry, is_today_exp = self.get_smart_expiry(idx, now_ist)
             chain = fetch_option_chain(cfg["spot_key"], active_expiry)
             pcr = self.analyze_pcr(idx, chain)
+            if chain:
+                step = cfg.get("step", 50)
+                atm_st = int(round(spot_now / step) * step)
+                atm_r = next((r for r in chain if r.get("strike_price") == atm_st), None)
+                if atm_r:
+                    ce_g = atm_r.get("call_options", {}).get("option_greeks", {})
+                    atm_delta = float(ce_g.get("delta", 0.0))
+                    atm_iv = float(ce_g.get("iv", 0.0))
 
         warmup_df = self.mcx_warmup_15m.get(idx) if is_mcx else None
         df_tf = build_resampled_tf_df(df_1m, tf_mins=tf_mins, warmup_df=warmup_df, with_1h_sentiment=is_mcx)
         self.latest_tf_dfs[idx] = df_tf
+
+        # Detect live Market Weather (TRENDING vs NORMAL vs DEAD_CHOP)
+        reg_info = detect_market_regime(df_tf, is_mcx=is_mcx)
+        self.latest_regimes[idx] = reg_info
+
+        # Record live telemetry & Greeks in background for EOD self-learning
+        log_market_telemetry(now_ist, idx, spot_now, vwap_1m, reg_info["regime"], 50, pcr, atm_delta, atm_iv)
 
         if idx not in self.replayed_today_symbols and not df_tf.empty:
             self.replayed_today_symbols.add(idx)
@@ -2590,6 +2749,8 @@ class IntradayV3Engine:
                 tick_size=cfg.get("tick_size", 0.05),
                 pnl_mult=int(cfg.get("pnl_multiplier", 1)),
                 now_ist=now_ist,
+                mask=sym_mask,
+                regime_info=reg_info,
             )
         else:
             sig = self.vwap_maru_5m.evaluate_spot_tick_and_5m_bars(
@@ -2602,6 +2763,8 @@ class IntradayV3Engine:
                 open_pos_side=open_pos_side,
                 open_pos_entry_time=open_pos_entry_t,
                 tick_size=cfg.get("tick_size", 0.05),
+                mask=sym_mask,
+                regime_info=reg_info,
             )
 
         if sig["action"] == "EXIT_OPP_ARM" and has_open_pos:
@@ -2625,7 +2788,7 @@ class IntradayV3Engine:
 
         if sym_active:
             short_status = f"ACTIVE [{tf_mins}M]"
-        elif is_whipsaw:
+        elif has_bit(sym_mask, BIT_CHOP_FILTER) and is_whipsaw:
             short_status = whipsaw_lbl
         else:
             short_status = sig.get("status", f"SCAN {tf_mins}M VWAP")
@@ -2650,6 +2813,7 @@ class IntradayV3Engine:
         spot_target = float(sig["spot_target"])
         spot_risk = max(float(sig["spot_risk"]), 1.0)
         setup_lbl = sig["setup"]
+        uncapped_now = self.is_uncapped_mode_active(idx, 65)
 
         if cfg["type"] == "MCX_FUT":
             tx_side = "BUY" if side == "CE" else "SELL"
@@ -2677,6 +2841,7 @@ class IntradayV3Engine:
                         "lots": 1, "lot_size": lot_size, "qty": qty, "pnl_units": pnl_mult,
                         "tick_size": tick_sz, "entry_price": fill, "r_unit": spot_risk,
                         "peak_price": fill, "max_r": 0.0, "sp_max_r": 0.0, "fuel_score": 65,
+                        "uncapped_active": uncapped_now,
                         "est_charges": total_est_ch, "last_ltp": fill, "last_spot": spot_price,
                         "spot_entry": spot_entry, "spot_sl": spot_sl, "spot_target": spot_target, "spot_risk": spot_risk,
                         "sl": spot_sl, "target": spot_target,
@@ -2687,8 +2852,9 @@ class IntradayV3Engine:
                 self.save_active_positions_state()
                 est_max_loss = round((spot_risk * pnl_mult) + total_est_ch, 2)
                 est_max_gain = round(((abs(spot_target - fill)) * pnl_mult) - total_est_ch, 2)
+                mode_tag = "🔥 UNCAPPED RALLY" if uncapped_now else "1:2R→3.5R"
                 notify(
-                    f"\n🎯 <b>NEW 15M MCX ENTRY #{t_no} • {idx}</b>\n"
+                    f"\n🎯 <b>NEW 15M MCX ENTRY #{t_no} • {idx}</b> [{mode_tag}]\n"
                     f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Rej <code>{sig['entry_candle_time']}</code>)\n"
                     f"📊 <b>Contract:</b> <code>{sym} {tx_side}</code> @ <b>₹{fill:.2f}</b> | Fut SL: <code>{spot_sl:.2f}</code> | Fut Tgt: <code>{spot_target:.2f}</code>\n"
                     f"🛡️ <b>Est Risk:</b> <b>₹-{est_max_loss:,.2f}</b> | 🎯 <b>Est Target:</b> <b>₹+{est_max_gain:,.2f}</b>\n"
@@ -2748,6 +2914,7 @@ class IntradayV3Engine:
                         "qty": qty, "pnl_units": qty, "tick_size": tick_sz,
                         "entry_price": fill, "r_unit": est_opt_r,
                         "peak_price": fill, "max_r": 0.0, "sp_max_r": 0.0, "fuel_score": 65,
+                        "uncapped_active": uncapped_now,
                         "est_charges": total_est_ch, "last_ltp": fill, "last_spot": spot_price,
                         "spot_entry": spot_entry, "spot_sl": spot_sl, "spot_target": spot_target, "spot_risk": spot_risk,
                         "sl": spot_sl, "target": spot_target,
@@ -2759,10 +2926,11 @@ class IntradayV3Engine:
                 self.save_active_positions_state()
                 est_max_loss = round((est_opt_r * qty) + total_est_ch, 2)
                 est_max_gain = round((est_opt_r * MARU_RRR_TARGET * qty) - total_est_ch, 2)
+                mode_tag = "🔥 UNCAPPED RALLY" if uncapped_now else f"Opt +65% Lock: ₹{fill * 1.65:.2f}"
                 notify(
-                    f"\n🎯 <b>NEW 5M INDEX ENTRY #{t_no} • {idx}</b>\n"
+                    f"\n🎯 <b>NEW 5M INDEX ENTRY #{t_no} • {idx}</b> [{mode_tag}]\n"
                     f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Rej <code>{sig['entry_candle_time']}</code>)\n"
-                    f"📊 <b>ATM Option:</b> <code>{target_strike} {side}</code> @ <b>₹{fill:.2f}</b> (Opt +65% Lock: ₹{fill * 1.65:.2f})\n"
+                    f"📊 <b>ATM Option:</b> <code>{target_strike} {side}</code> @ <b>₹{fill:.2f}</b>\n"
                     f"📍 <b>Spot Trigger:</b> <code>{spot_entry:.2f}</code> | <b>Spot SL:</b> <code>{spot_sl:.2f}</code> | <b>Spot Tgt:</b> <code>{spot_target:.2f}</code>\n"
                     f"🛡️ <b>Est Risk:</b> <b>₹-{est_max_loss:,.2f}</b> | 🎯 <b>Est Target (1:2R):</b> <b>₹+{est_max_gain:,.2f}</b>\n"
                 )
@@ -2787,6 +2955,8 @@ class IntradayV3Engine:
             pos["last_ltp"] = ltp
             sp_key = pos.get("spot_key", "")
             curr_spot = float(quotes.get(sp_key, {}).get("last_price", self.latest_spot_ltp.get(pos["symbol"], pos.get("last_spot", 0.0))))
+            sym = pos["symbol"]
+            uncapped = pos.get("uncapped_active") or self.is_uncapped_mode_active(sym, int(pos.get("fuel_score", 50)))
 
             if self._compute_fuel_and_dynamic_trail(pos, ltp, curr_spot):
                 needs_save = True
@@ -2802,7 +2972,7 @@ class IntradayV3Engine:
                 exit_reason = "MCX_EOD_EXIT_2315"
             elif curr_spot > 0 and sp_tgt > 0 and ((is_ce_dir and curr_spot >= sp_tgt) or (not is_ce_dir and curr_spot <= sp_tgt)):
                 exit_reason = "SPOT_TARGET_HIT"
-            elif pos["type"] == "INDEX_OPT" and ltp >= float(pos["entry_price"]) * (1.0 + OPTION_PROFIT_LOCK_PCT):
+            elif pos["type"] == "INDEX_OPT" and not uncapped and ltp >= float(pos["entry_price"]) * (1.0 + OPTION_PROFIT_LOCK_PCT):
                 exit_reason = "OPT_+65%_TARGET"
             elif curr_spot > 0 and sp_sl > 0 and ((is_ce_dir and curr_spot <= sp_sl) or (not is_ce_dir and curr_spot >= sp_sl)):
                 exit_reason = "FUEL_DYNAMIC_SL" if pos.get("trail_stage") else "SPOT_SL_HIT"
@@ -2834,6 +3004,14 @@ class IntradayV3Engine:
             self.streamer = None
             self.ws_connected = False
 
+        # Run EOD Self-Learner on market close so agent updates tomorrow's Bitmask profiles
+        if reason_label == "EOD CLOSED" and HAS_EOD_LEARNER:
+            try:
+                log.info("[EOD SELF-LEARNER] Analyzing today's trades & missed rallies...")
+                run_eod_self_learning()
+            except Exception as e:
+                log.warning(f"[EOD SELF-LEARNER] Warning: {e}")
+
         self.render_live_dashboard(now_ist.strftime("%H:%M"))
         if reason_label != "SESSION HANDOVER":
             notify(
@@ -2864,7 +3042,7 @@ class IntradayV3Engine:
                 f"🔴 <b>MARKET CLOSED • {wk_label}</b>\n"
                 f"────────────────────────────\n"
                 f"📅 <b>Date:</b> <code>{now_ist.strftime('%d-%b-%Y (%A)')}</code>\n"
-                f"💤 <i>No live trading session today. Engine standing down cleanly.</i>"
+                f"💤 <i>No live trading session today. Agent standing down cleanly.</i>"
             )
             self.release_single_instance_lock()
             return
@@ -2895,20 +3073,32 @@ class IntradayV3Engine:
         signal.signal(signal.SIGTERM, lambda s, f: setattr(self, "stop_requested", True))
         signal.signal(signal.SIGINT, lambda s, f: setattr(self, "stop_requested", True))
 
+        # Restore learned Bitmask profiles from Google Sheets + local JSON memory
+        self.symbol_profiles = restore_symbol_profiles_from_gsheet(self.symbol_profiles)
         self.load_today_state_from_journal()
         self.init_contracts()
         self.load_active_positions_state()
-        self.bot_status_text = "BOT LIVE"
+        self.bot_status_text = "AGENT LIVE"
         session_start_ts = time.time()
         self.engine_boot_ts = session_start_ts
         holiday_checked_0922 = False
 
+        uncapped_syms = [
+            s for s in INDICES
+            if has_bit(self.get_symbol_mask(s), BIT_UNCAPPED_RALLY)
+        ]
+        learned_note = (
+            f"\n🧠 <b>Learned Uncapped Rally:</b> <code>{', '.join(uncapped_syms)}</code>"
+            if uncapped_syms else
+            "\n🧠 <b>Bitmask Memory:</b> <code>Kalman + Regime Guard + Auto-Uncapped Active</code>"
+        )
+
         notify(
-            f"🌅 <b>V3 FUEL-ADAPTIVE ENGINE • ONLINE (5M FUT-VOL VWAP + 15M MCX)</b>\n"
+            f"🌅 <b>V4 AUTONOMOUS BITMASK TRADING AGENT • ONLINE</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⏰ <b>Index Slots:</b> <code>09:15-10:30 &amp; 14:00-15:00 IST</code> (VWAP Cross ARM → Rej → Break)\n"
-            f"🛢️ <b>MCX Mini Fut:</b> 15M VWAP Cross ARM → Rej → Breakout Entry"
+            f"⏰ <b>Index Slots:</b> <code>09:15-10:30 &amp; 14:00-15:00 IST</code> (5M VWAP + Kalman)\n"
+            f"🛢️ <b>MCX Mini Fut:</b> 15M VWAP + 1H Sentiment + Kalman{learned_note}"
         )
         self.dashboard_msg_id = None
         self.start_heartbeat_thread()
@@ -2954,7 +3144,7 @@ class IntradayV3Engine:
             elif self.session_sched["is_muhurat"] and hhmm < self.session_sched.get("nse_start", "18:00") and hhmm < self.session_sched.get("mcx_start", "09:00"):
                 self.bot_status_text = f"STANDBY (MUHURAT {self.session_sched.get('nse_start', '18:00')})"
             else:
-                self.bot_status_text = "BOT LIVE"
+                self.bot_status_text = "AGENT LIVE"
 
             for idx, cfg in INDICES.items():
                 is_mcx = cfg["type"] == "MCX_FUT"
