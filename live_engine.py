@@ -50,9 +50,9 @@ PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
 _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
 
-# Session & Prime Time Slots (IST) - Fixed 09:15-10:00 & 14:00-15:00
+# Session & Prime Time Slots (IST) - Fixed 09:15-10:30 & 14:00-15:00
 SESSION_MAX_RUNTIME_SEC = 20700
-INDEX_WINDOWS = (("09:15", "10:00"), ("14:00", "15:00"))
+INDEX_WINDOWS = (("09:15", "10:30"), ("14:00", "15:00"))
 INDEX_EXIT_TIME = "15:15"
 
 MCX_WINDOWS = (("09:00", "22:15"),)
@@ -2342,7 +2342,7 @@ class IntradayV3Engine:
             else:
                 lines.append("<i>No closed trades yet today.</i>")
 
-            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m VWAP • 09:15-10:00 &amp; 14:00-15:00)</b>"])
+            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m VWAP • 09:15-10:30 &amp; 14:00-15:00)</b>"])
             for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
                 s = self.last_summaries.get(idx)
                 if s:
@@ -2907,7 +2907,7 @@ class IntradayV3Engine:
             f"🌅 <b>V3 FUEL-ADAPTIVE ENGINE • ONLINE (5M FUT-VOL VWAP + 15M MCX)</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⏰ <b>Index Slots:</b> <code>09:15-10:00 &amp; 14:00-15:00 IST</code> (VWAP Cross ARM → Rej → Break)\n"
+            f"⏰ <b>Index Slots:</b> <code>09:15-10:30 &amp; 14:00-15:00 IST</code> (VWAP Cross ARM → Rej → Break)\n"
             f"🛢️ <b>MCX Mini Fut:</b> 15M VWAP Cross ARM → Rej → Breakout Entry"
         )
         self.dashboard_msg_id = None
