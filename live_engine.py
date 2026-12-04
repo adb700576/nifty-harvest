@@ -79,7 +79,7 @@ PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
 _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
 
-# Session & Prime Time Slots (IST) - Fixed 09:15-10:30 & 14:00-15:00 + Midday ARM/PEND Retain + Brain Override
+# Session & Prime Time Slots (IST) - Fixed 09:15-10:30 & 14:00-15:00 + Midday ARM/PEND Retain + Stale Guard
 SESSION_MAX_RUNTIME_SEC = 20700
 INDEX_WINDOWS = (("09:15", "10:30"), ("14:00", "15:00"))
 INDEX_EXIT_TIME = "15:15"
@@ -1206,7 +1206,7 @@ def is_vwap_whipsaw_chop(df_tf: pd.DataFrame, is_mcx_15m: bool = False) -> tuple
 
 class FiveMinVwapReversalStrategy:
     """
-    5-Minute Index Options Strategy (Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry + Live Autonomous Brain)
+    5-Minute Index Options Strategy (Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry + Stale Breakout Guard)
     """
 
     def __init__(self):
@@ -1261,6 +1261,7 @@ class FiveMinVwapReversalStrategy:
         mask: int = DEFAULT_INDEX_MASK,
         regime_info: dict = None,
         brain_dir: dict = None,
+        allow_entry_now: bool = True,
     ) -> dict:
         if df_5m.empty or len(df_5m) < 2:
             return {"action": "NONE", "status": "SCAN 5M SPOT"}
@@ -1274,7 +1275,7 @@ class FiveMinVwapReversalStrategy:
             self.pending_entry[idx] = None
             return {"action": "NONE", "status": "REGIME_DEAD_CHOP"}
 
-        # Step 3: Entry triggers when live price breaks Rejection Candle's High+Buffer (CE) or Low-Buffer (PE)
+        # Step 3: Entry check & Stale Breakout Guard during Midday Hold (10:30-14:00)
         pend = self.pending_entry.get(idx)
         if pend is not None and not has_open_position:
             k_vel_now = float(df_5m.iloc[-1].get("kalman_vel", 0.0))
@@ -1282,6 +1283,14 @@ class FiveMinVwapReversalStrategy:
                 if live_spot <= pend["spot_sl"]:
                     self.pending_entry[idx] = None
                     pend = None
+                elif not allow_entry_now:
+                    # Midday hold: track if price already broke out above spot_entry (e.g. 25600 -> 25700)
+                    if live_spot >= pend["spot_entry"]:
+                        pend["crossed_during_hold"] = True
+                    elif pend.get("crossed_during_hold") and live_spot < pend["spot_entry"]:
+                        # Failed breakout during hold -> expire stale level so we don't buy a falling knife at 14:00
+                        self.pending_entry[idx] = None
+                        pend = None
                 elif live_spot >= pend["spot_entry"]:
                     if has_bit(mask, BIT_KALMAN_SMOOTH) and k_vel_now < -abs(pend["spot_risk"]) * 0.25:
                         return {"action": "NONE", "status": f"KALMAN_WAIT CE@{pend['spot_entry']}"}
@@ -1298,6 +1307,13 @@ class FiveMinVwapReversalStrategy:
                 if live_spot >= pend["spot_sl"]:
                     self.pending_entry[idx] = None
                     pend = None
+                elif not allow_entry_now:
+                    if live_spot <= pend["spot_entry"]:
+                        pend["crossed_during_hold"] = True
+                    elif pend.get("crossed_during_hold") and live_spot > pend["spot_entry"]:
+                        # Failed breakdown during hold -> expire stale level
+                        self.pending_entry[idx] = None
+                        pend = None
                 elif live_spot <= pend["spot_entry"]:
                     if has_bit(mask, BIT_KALMAN_SMOOTH) and k_vel_now > abs(pend["spot_risk"]) * 0.25:
                         return {"action": "NONE", "status": f"KALMAN_WAIT PE@{pend['spot_entry']}"}
@@ -1391,6 +1407,7 @@ class FiveMinVwapReversalStrategy:
                         self.pending_entry[idx] = {
                             "side": "CE", "arm_time": arm["arm_time"], "candle_time": bar_hhmm,
                             "spot_entry": sp_entry, "spot_sl": sp_sl, "spot_target": sp_tgt, "spot_risk": sp_risk,
+                            "crossed_during_hold": False,
                         }
                 elif arm["side"] == "PE" and self._is_pe_rejection_candle(closed_bar, bar_buf):
                     sp_entry = round_to_tick(low_px - bar_buf, tick_size)
@@ -1401,6 +1418,7 @@ class FiveMinVwapReversalStrategy:
                         self.pending_entry[idx] = {
                             "side": "PE", "arm_time": arm["arm_time"], "candle_time": bar_hhmm,
                             "spot_entry": sp_entry, "spot_sl": sp_sl, "spot_target": sp_tgt, "spot_risk": sp_risk,
+                            "crossed_during_hold": False,
                         }
 
         pend_now = self.pending_entry.get(idx)
@@ -2743,7 +2761,7 @@ class IntradayV3Engine:
         in_window = self.is_within_trade_window(idx, now_ist)
         hhmm_now = now_ist.strftime("%H:%M")
         # Between 10:30 and 14:00 for Index Options, keep scanning & retaining valid ARMs & Pending setups
-        # instead of wiping them, while blocking actual order dispatch until 14:00 (unless Brain overrides).
+        # while blocking actual order dispatch until 14:00 (and guarding against stale breakouts).
         is_midday_retain = (not is_mcx) and self.session_sched.get("nse_open", True) and ("10:30" < hhmm_now < "14:00")
 
         if not in_window and not is_midday_retain:
@@ -2800,6 +2818,7 @@ class IntradayV3Engine:
                 mask=sym_mask,
                 regime_info=reg_info,
                 brain_dir=b_dir,
+                allow_entry_now=in_window,
             )
 
         if sig["action"] == "EXIT_OPP_ARM" and has_open_pos:
@@ -2810,21 +2829,13 @@ class IntradayV3Engine:
                 exit_px = float(q_fresh.get("last_price") or p_curr.get("last_ltp") or p_curr["entry_price"])
                 self.close_position_now(pos_key, exit_px, f"OPP_ARM_{sig['opp_side']}_EXIT", now_ist)
 
-        elif sig["action"] == "ENTER":
-            if in_window:
-                bar_ts = str(df_tf.iloc[-2]["timestamp"]) if len(df_tf) >= 2 else ""
-                if self.can_trigger_strategy(idx, strat_key, bar_ts):
-                    self.dispatch_vwap_entry(
-                        idx=idx, cfg=cfg, strat_key=strat_key, sig=sig,
-                        spot_price=spot_now, chain=chain, now_ist=now_ist,
-                    )
-            elif not is_mcx:
-                # Midday hold (10:30-14:00): retain pending breakout trigger until 14:00 slot opens
-                self.vwap_maru_5m.pending_entry[idx] = {
-                    "side": sig["side"], "arm_time": sig["arm_time"], "candle_time": sig["entry_candle_time"],
-                    "spot_entry": sig["spot_entry"], "spot_sl": sig["spot_sl"],
-                    "spot_target": sig["spot_target"], "spot_risk": sig["spot_risk"],
-                }
+        elif sig["action"] == "ENTER" and in_window:
+            bar_ts = str(df_tf.iloc[-2]["timestamp"]) if len(df_tf) >= 2 else ""
+            if self.can_trigger_strategy(idx, strat_key, bar_ts):
+                self.dispatch_vwap_entry(
+                    idx=idx, cfg=cfg, strat_key=strat_key, sig=sig,
+                    spot_price=spot_now, chain=chain, now_ist=now_ist,
+                )
 
         with self.pos_lock:
             sym_active = [p["strategy_key"] for p in self.active_positions.values() if p["symbol"] == idx]
@@ -3134,7 +3145,7 @@ class IntradayV3Engine:
         learned_note = (
             f"\n🧠 <b>Learned Uncapped Rally:</b> <code>{', '.join(uncapped_syms)}</code>"
             if uncapped_syms else
-            "\n🧠 <b>Live Brain:</b> <code>Midday ARM/PEND Retain + Instant Slot-Override + Pullback Guard</code>"
+            "\n🧠 <b>Live Brain:</b> <code>Midday ARM/PEND Retain + Stale-Breakout Guard + Pullback Guard</code>"
         )
 
         notify(
