@@ -8,17 +8,10 @@
     "extend_target_uncapped": false,
     "extend_reason": "",
     "oi_pressure": "NEUTRAL",
-    "kalman_accel": 0.8695,
-    "live_iv": 13.96,
-    "live_delta": 0.518,
-    "weights": {
-      "vwap": 1.0,
-      "kalman": 1.0,
-      "oi_flow": 1.0,
-      "vol_surge": 1.1,
-      "ema_trend": 1.08
-    },
-    "updated_at": "15:15:57"
+    "kalman_accel": 0.0,
+    "live_iv": 0.0,
+    "live_delta": 0.5,
+    "updated_at": ""
   },
   "BANKNIFTY": {
     "override_slot": false,
@@ -29,17 +22,10 @@
     "extend_target_uncapped": false,
     "extend_reason": "",
     "oi_pressure": "NEUTRAL",
-    "kalman_accel": -1.0185,
-    "live_iv": 16.11,
-    "live_delta": 0.567,
-    "weights": {
-      "vwap": 1.08,
-      "kalman": 0.92,
-      "oi_flow": 1.0,
-      "vol_surge": 1.07,
-      "ema_trend": 1.0
-    },
-    "updated_at": "15:15:57"
+    "kalman_accel": 0.0,
+    "live_iv": 0.0,
+    "live_delta": 0.5,
+    "updated_at": ""
   },
   "FINNIFTY": {
     "override_slot": false,
@@ -50,17 +36,10 @@
     "extend_target_uncapped": false,
     "extend_reason": "",
     "oi_pressure": "NEUTRAL",
-    "kalman_accel": -0.459,
-    "live_iv": 16.96,
-    "live_delta": 0.567,
-    "weights": {
-      "vwap": 1.08,
-      "kalman": 1.0,
-      "oi_flow": 1.0,
-      "vol_surge": 1.17,
-      "ema_trend": 0.92
-    },
-    "updated_at": "15:15:57"
+    "kalman_accel": 0.0,
+    "live_iv": 0.0,
+    "live_delta": 0.5,
+    "updated_at": ""
   },
   "MIDCPNIFTY": {
     "override_slot": false,
@@ -71,17 +50,10 @@
     "extend_target_uncapped": false,
     "extend_reason": "",
     "oi_pressure": "NEUTRAL",
-    "kalman_accel": -0.0243,
-    "live_iv": 17.85,
-    "live_delta": 0.526,
-    "weights": {
-      "vwap": 1.0,
-      "kalman": 0.75,
-      "oi_flow": 1.0,
-      "vol_surge": 1.0,
-      "ema_trend": 0.83
-    },
-    "updated_at": "15:15:57"
+    "kalman_accel": 0.0,
+    "live_iv": 0.0,
+    "live_delta": 0.5,
+    "updated_at": ""
   },
   "SENSEX": {
     "override_slot": false,
@@ -92,17 +64,10 @@
     "extend_target_uncapped": false,
     "extend_reason": "",
     "oi_pressure": "NEUTRAL",
-    "kalman_accel": -0.7765,
-    "live_iv": 16.19,
-    "live_delta": 0.532,
-    "weights": {
-      "vwap": 1.0,
-      "kalman": 1.08,
-      "oi_flow": 1.0,
-      "vol_surge": 0.83,
-      "ema_trend": 0.83
-    },
-    "updated_at": "15:15:57"
+    "kalman_accel": 0.0,
+    "live_iv": 0.0,
+    "live_delta": 0.5,
+    "updated_at": ""
   },
   "CRUDEOIL": {
     "override_slot": false,
@@ -113,17 +78,17 @@
     "extend_target_uncapped": false,
     "extend_reason": "",
     "oi_pressure": "NEUTRAL",
-    "kalman_accel": 1.2748,
+    "kalman_accel": 6.5921,
     "live_iv": 0.0,
     "live_delta": 0.5,
     "weights": {
-      "vwap": 1.33,
-      "kalman": 1.33,
+      "vwap": 0.92,
+      "kalman": 0.83,
       "oi_flow": 1.0,
-      "vol_surge": 0.5,
-      "ema_trend": 1.33
+      "vol_surge": 0.67,
+      "ema_trend": 0.83
     },
-    "updated_at": "16:27:55"
+    "updated_at": "22:14:10"
   },
   "NATURALGAS": {
     "override_slot": false,
@@ -134,17 +99,17 @@
     "extend_target_uncapped": false,
     "extend_reason": "",
     "oi_pressure": "NEUTRAL",
-    "kalman_accel": 0.0884,
+    "kalman_accel": 0.1024,
     "live_iv": 0.0,
     "live_delta": 0.5,
     "weights": {
-      "vwap": 0.92,
-      "kalman": 0.83,
+      "vwap": 0.67,
+      "kalman": 0.75,
       "oi_flow": 1.0,
-      "vol_surge": 1.5,
+      "vol_surge": 0.83,
       "ema_trend": 0.75
     },
-    "updated_at": "16:27:55"
+    "updated_at": "22:14:10"
   },
   "GOLD": {
     "override_slot": false,
@@ -155,17 +120,17 @@
     "extend_target_uncapped": false,
     "extend_reason": "",
     "oi_pressure": "NEUTRAL",
-    "kalman_accel": 5.6598,
+    "kalman_accel": -9.842,
     "live_iv": 0.0,
     "live_delta": 0.5,
     "weights": {
       "vwap": 0.92,
-      "kalman": 0.67,
+      "kalman": 0.92,
       "oi_flow": 1.0,
-      "vol_surge": 1.0,
+      "vol_surge": 0.7,
       "ema_trend": 0.92
     },
-    "updated_at": "16:27:55"
+    "updated_at": "22:14:10"
   },
   "SILVER": {
     "override_slot": false,
@@ -176,7 +141,7 @@
     "extend_target_uncapped": false,
     "extend_reason": "",
     "oi_pressure": "NEUTRAL",
-    "kalman_accel": 4.0103,
+    "kalman_accel": -0.8918,
     "live_iv": 0.0,
     "live_delta": 0.5,
     "weights": {
@@ -186,7 +151,7 @@
       "vol_surge": 1.0,
       "ema_trend": 0.92
     },
-    "updated_at": "16:27:55"
+    "updated_at": "22:14:10"
   },
   "COPPER": {
     "override_slot": false,
@@ -197,16 +162,16 @@
     "extend_target_uncapped": false,
     "extend_reason": "",
     "oi_pressure": "NEUTRAL",
-    "kalman_accel": -0.1142,
+    "kalman_accel": -0.1803,
     "live_iv": 0.0,
     "live_delta": 0.5,
     "weights": {
-      "vwap": 0.92,
-      "kalman": 1.0,
+      "vwap": 1.0,
+      "kalman": 0.92,
       "oi_flow": 1.0,
-      "vol_surge": 0.5,
+      "vol_surge": 0.75,
       "ema_trend": 0.92
     },
-    "updated_at": "16:27:55"
+    "updated_at": "22:14:10"
   }
 }
