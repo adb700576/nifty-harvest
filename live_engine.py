@@ -79,7 +79,7 @@ PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
 _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
 
-# Session & Prime Time Slots (IST) - Fixed 09:15-10:30 & 14:00-15:00 + Dynamic Brain Override
+# Session & Prime Time Slots (IST) - Fixed 09:15-10:30 & 14:00-15:00 + Midday ARM/PEND Retain + Brain Override
 SESSION_MAX_RUNTIME_SEC = 20700
 INDEX_WINDOWS = (("09:15", "10:30"), ("14:00", "15:00"))
 INDEX_EXIT_TIME = "15:15"
@@ -95,7 +95,7 @@ DASHBOARD_PULSE_SEC = 10.0
 
 # Strategy 1 (Index Options - 5m Spot): Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry
 ENTRY_BUFFER_PCT = 0.0003            # 0.03% buffer for Spot Entry & SL
-MARU_MAX_ARM_BARS = 24               # 24 x 5m bars (120 mins max lifetime for fresh VWAP cross ARM)
+MARU_MAX_ARM_BARS = 36               # 36 x 5m bars (180 mins max lifetime so midday ARMs survive cleanly to 14:00)
 MARU_RRR_TARGET = 2.00               # Initial 1:2 Target on Spot (expands up to 1:3.5R or Uncapped Rally)
 TURBO_RRR_TARGET = 3.50              # Standard Wave-2 Target Cap when BIT_UNCAPPED_RALLY is OFF
 OPTION_PROFIT_LOCK_PCT = 0.65        # Hard safety lock when BIT_UNCAPPED_RALLY is OFF
@@ -2741,7 +2741,12 @@ class IntradayV3Engine:
         is_whipsaw, whipsaw_lbl = is_vwap_whipsaw_chop(df_tf, is_mcx_15m=is_mcx)
 
         in_window = self.is_within_trade_window(idx, now_ist)
-        if not in_window:
+        hhmm_now = now_ist.strftime("%H:%M")
+        # Between 10:30 and 14:00 for Index Options, keep scanning & retaining valid ARMs & Pending setups
+        # instead of wiping them, while blocking actual order dispatch until 14:00 (unless Brain overrides).
+        is_midday_retain = (not is_mcx) and self.session_sched.get("nse_open", True) and ("10:30" < hhmm_now < "14:00")
+
+        if not in_window and not is_midday_retain:
             if is_mcx:
                 self.vwap_mcx_15m.armed_setup[idx] = None
                 self.vwap_mcx_15m.pending_entry[idx] = None
@@ -2806,12 +2811,20 @@ class IntradayV3Engine:
                 self.close_position_now(pos_key, exit_px, f"OPP_ARM_{sig['opp_side']}_EXIT", now_ist)
 
         elif sig["action"] == "ENTER":
-            bar_ts = str(df_tf.iloc[-2]["timestamp"]) if len(df_tf) >= 2 else ""
-            if self.can_trigger_strategy(idx, strat_key, bar_ts):
-                self.dispatch_vwap_entry(
-                    idx=idx, cfg=cfg, strat_key=strat_key, sig=sig,
-                    spot_price=spot_now, chain=chain, now_ist=now_ist,
-                )
+            if in_window:
+                bar_ts = str(df_tf.iloc[-2]["timestamp"]) if len(df_tf) >= 2 else ""
+                if self.can_trigger_strategy(idx, strat_key, bar_ts):
+                    self.dispatch_vwap_entry(
+                        idx=idx, cfg=cfg, strat_key=strat_key, sig=sig,
+                        spot_price=spot_now, chain=chain, now_ist=now_ist,
+                    )
+            elif not is_mcx:
+                # Midday hold (10:30-14:00): retain pending breakout trigger until 14:00 slot opens
+                self.vwap_maru_5m.pending_entry[idx] = {
+                    "side": sig["side"], "arm_time": sig["arm_time"], "candle_time": sig["entry_candle_time"],
+                    "spot_entry": sig["spot_entry"], "spot_sl": sig["spot_sl"],
+                    "spot_target": sig["spot_target"], "spot_risk": sig["spot_risk"],
+                }
 
         with self.pos_lock:
             sym_active = [p["strategy_key"] for p in self.active_positions.values() if p["symbol"] == idx]
@@ -2821,7 +2834,8 @@ class IntradayV3Engine:
         elif has_bit(sym_mask, BIT_CHOP_FILTER) and is_whipsaw and not b_dir.get("override_slot"):
             short_status = whipsaw_lbl
         else:
-            short_status = sig.get("status", f"SCAN {tf_mins}M VWAP")
+            base_st = sig.get("status", f"SCAN {tf_mins}M VWAP")
+            short_status = f"HOLD({base_st})" if (is_midday_retain and not in_window) else base_st
 
         return {
             "idx": idx, "is_mcx": is_mcx,
@@ -3120,14 +3134,14 @@ class IntradayV3Engine:
         learned_note = (
             f"\n🧠 <b>Learned Uncapped Rally:</b> <code>{', '.join(uncapped_syms)}</code>"
             if uncapped_syms else
-            "\n🧠 <b>Live Brain:</b> <code>Instant Slot-Override + Pullback Guard + OI/Greeks Active</code>"
+            "\n🧠 <b>Live Brain:</b> <code>Midday ARM/PEND Retain + Instant Slot-Override + Pullback Guard</code>"
         )
 
         notify(
             f"🌅 <b>V5 FULLY AUTONOMOUS TRADING AGENT • ONLINE</b>\n"
             f"────────────────────────────\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⏰ <b>Index Slots:</b> <code>09:15-10:30 &amp; 14:00-15:00 IST</code> (+Instant Rally Override)\n"
+            f"⏰ <b>Index Slots:</b> <code>09:15-10:30 &amp; 14:00-15:00 IST</code> (10:30-14:00 ARM/PEND Retained)\n"
             f"🛢️ <b>MCX Mini Fut:</b> 15M VWAP + 1H Sentiment + Kalman{learned_note}"
         )
         self.dashboard_msg_id = None
