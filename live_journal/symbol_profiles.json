@@ -1,0 +1,62 @@
+{
+  "NIFTY": {
+    "mask": 191,
+    "reason": "DEFAULT_V4_BASELINE",
+    "updated_at": "2026-12-04 12:11",
+    "confidence_trades": 0
+  },
+  "BANKNIFTY": {
+    "mask": 191,
+    "reason": "DEFAULT_V4_BASELINE",
+    "updated_at": "2026-12-04 12:11",
+    "confidence_trades": 0
+  },
+  "FINNIFTY": {
+    "mask": 191,
+    "reason": "DEFAULT_V4_BASELINE",
+    "updated_at": "2026-12-04 12:11",
+    "confidence_trades": 0
+  },
+  "MIDCPNIFTY": {
+    "mask": 191,
+    "reason": "DEFAULT_V4_BASELINE",
+    "updated_at": "2026-12-04 12:11",
+    "confidence_trades": 0
+  },
+  "SENSEX": {
+    "mask": 191,
+    "reason": "DEFAULT_V4_BASELINE",
+    "updated_at": "2026-12-04 12:11",
+    "confidence_trades": 0
+  },
+  "CRUDEOIL": {
+    "mask": 183,
+    "reason": "DEFAULT_V4_BASELINE",
+    "updated_at": "2026-12-04 12:11",
+    "confidence_trades": 0
+  },
+  "NATURALGAS": {
+    "mask": 183,
+    "reason": "DEFAULT_V4_BASELINE",
+    "updated_at": "2026-12-04 12:11",
+    "confidence_trades": 0
+  },
+  "GOLD": {
+    "mask": 183,
+    "reason": "DEFAULT_V4_BASELINE",
+    "updated_at": "2026-12-04 12:11",
+    "confidence_trades": 0
+  },
+  "SILVER": {
+    "mask": 183,
+    "reason": "DEFAULT_V4_BASELINE",
+    "updated_at": "2026-12-04 12:11",
+    "confidence_trades": 0
+  },
+  "COPPER": {
+    "mask": 183,
+    "reason": "DEFAULT_V4_BASELINE",
+    "updated_at": "2026-12-04 12:11",
+    "confidence_trades": 0
+  }
+}
