@@ -2,7 +2,7 @@ name: Daily Harvest Vault
 
 on:
   schedule:
-    - cron: '25 3 * * 1-5'   # Session 1: 08:55 AM IST (Exits cleanly at 02:40 PM IST)
+    - cron: '15 3 * * 1-5'   # Session 1: 08:45 AM IST (10 min buffer for GitHub peak queue -> ready before 09:00 AM)
     - cron: '16 9 * * 1-5'   # Session 2: 02:46 PM IST (Exits cleanly at 08:31 PM IST)
     - cron: '08 15 * * 1-5'  # Session 3: 08:38 PM IST (Runs till 11:35 PM IST + Nightly Forensics)
   workflow_dispatch:
@@ -19,14 +19,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: Check Market Hours Gate (Block 23:36 - 08:30 IST Sleep Window)
+      - name: Check Market Hours Gate (Block 23:36 - 08:25 IST Sleep Window)
         id: time_gate
         run: |
           python -c "
           from datetime import datetime, timezone, timedelta
           ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
           hhmm = ist.strftime('%H:%M')
-          is_sleep = (hhmm >= '23:36' or hhmm < '08:30')
+          is_sleep = (hhmm >= '23:36' or hhmm < '08:25')
           print(f'Current IST: {hhmm} | Sleep Guard Active: {is_sleep}')
           with open('$GITHUB_OUTPUT', 'a') as f:
               f.write(f'allow_run={str(not is_sleep).lower()}\n')
@@ -41,6 +41,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+          cache: 'pip'
 
       - name: Install Dependencies
         if: steps.time_gate.outputs.allow_run == 'true'
@@ -66,7 +67,7 @@ jobs:
             echo "UPSTOX_ACCESS_TOKEN=$TOKEN_VAL" >> $GITHUB_ENV
           fi
 
-      - name: Send 08:55 AM Institutional Quant Homework Briefing
+      - name: Send Morning Institutional Quant Homework Briefing
         if: steps.time_gate.outputs.allow_run == 'true'
         continue-on-error: true
         env:
@@ -88,7 +89,7 @@ jobs:
           import live_engine, ai_trading_agent
           live_engine.restore_journal_from_google_sheet()
           ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
-          if '08:35' <= ist.strftime('%H:%M') <= '09:15':
+          if '08:25' <= ist.strftime('%H:%M') <= '09:30':
               agent = ai_trading_agent.TickByTickAITradingAgent()
               agent.generate_institutional_homework_briefing(send_morning_msg=True)
           "
@@ -164,17 +165,20 @@ jobs:
           name: live-trades-journal
           path: live_journal/
 
-      - name: Commit & Push Journal, Vault, AI Code Upgrades & Self-Tuned Params
+      - name: Commit & Push Journal, Driver Gear & Self-Tuned Params (Exclude >100MB Vault DB)
         if: always() && steps.time_gate.outputs.allow_run == 'true'
         run: |
           git config --global user.name "AI_TRADING_AGENT"
           git config --global user.email "bot@nifty-harvest.local"
           rm -f live_journal/engine.lock live_journal/dashboard_state_classic.json
-          git rm -f --cached live_journal/engine.lock live_journal/dashboard_state_classic.json 2>/dev/null || true
-          git add live_journal/* *.py || true
+          git rm -f --cached live_journal/engine.lock live_journal/dashboard_state_classic.json live_journal/nifty_vault.db 2>/dev/null || true
+          grep -qxF "live_journal/nifty_vault.db" .gitignore 2>/dev/null || echo "live_journal/nifty_vault.db" >> .gitignore
+          grep -qxF "*.db" .gitignore 2>/dev/null || echo "*.db" >> .gitignore
+          git add .gitignore live_journal/ *.py || true
+          git reset -- live_journal/nifty_vault.db 2>/dev/null || true
           if ! git diff --quiet || ! git diff --staged --quiet; then
-            git commit -m "AI_TRADING_AGENT: update journal, vault, driver gear & self-upgraded code [skip ci]" || true
+            git commit -m "AI_TRADING_AGENT: update journal, driver gear & self-upgraded code [skip ci]" || true
             git pull --rebase origin main || git pull --rebase origin master || true
             git push || true
-            echo "Journal, Vault, Macro Context, Driver Gear & AI Code Upgrades committed."
+            echo "Journal, Macro Context, Driver Gear & AI Code Upgrades committed."
           fi
