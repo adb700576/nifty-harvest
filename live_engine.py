@@ -13,6 +13,7 @@ import pandas as pd
 import numpy as np
 from collections import deque
 from datetime import datetime, timedelta, timezone
+from microstructure_engine import LiveMicrostructureEngine, DEFAULT_MICRO_MASK
 
 try:
     import upstox_client
@@ -1284,11 +1285,9 @@ class FiveMinVwapReversalStrategy:
                     self.pending_entry[idx] = None
                     pend = None
                 elif not allow_entry_now:
-                    # Midday hold: track if price already broke out above spot_entry (e.g. 25600 -> 25700)
                     if live_spot >= pend["spot_entry"]:
                         pend["crossed_during_hold"] = True
                     elif pend.get("crossed_during_hold") and live_spot < pend["spot_entry"]:
-                        # Failed breakout during hold -> expire stale level so we don't buy a falling knife at 14:00
                         self.pending_entry[idx] = None
                         pend = None
                 elif live_spot >= pend["spot_entry"]:
@@ -1311,7 +1310,6 @@ class FiveMinVwapReversalStrategy:
                     if live_spot <= pend["spot_entry"]:
                         pend["crossed_during_hold"] = True
                     elif pend.get("crossed_during_hold") and live_spot > pend["spot_entry"]:
-                        # Failed breakdown during hold -> expire stale level
                         self.pending_entry[idx] = None
                         pend = None
                 elif live_spot <= pend["spot_entry"]:
@@ -1674,9 +1672,10 @@ class IntradayV3Engine:
         self.open_pcr = {idx: None for idx in INDICES}
         self.pcr_history = {idx: deque(maxlen=6) for idx in INDICES}
 
-        # Load per-symbol Bitmask memory & Real-Time Parallel Autonomous Brain
+        # Load per-symbol Bitmask memory, Real-Time Parallel Autonomous Brain & 16-Bit Microstructure Engine
         self.symbol_profiles = load_symbol_profiles(INDICES)
         self.brain = LiveAutonomousBrain(list(INDICES.keys()))
+        self.micro = LiveMicrostructureEngine(access_token=UPSTOX_ACCESS_TOKEN, min_score=45)
         self.latest_regimes = {idx: {"regime": "NORMAL", "efficiency": 0.5, "atr_ratio": 1.0, "reason": "INIT"} for idx in INDICES}
 
         self.last_exit_ts = {}
@@ -2283,6 +2282,7 @@ class IntradayV3Engine:
                         exits_to_run.append((pos_key, ltp, "OPT_+65%_TARGET"))
 
                 if spot_match:
+                    self.micro.on_tick(sym, ltp)
                     if self._compute_fuel_and_dynamic_trail(pos, pos.get("last_ltp", pos["entry_price"]), ltp):
                         needs_save = True
                     is_ce_dir = pos["side"] == "CE"
@@ -2307,6 +2307,54 @@ class IntradayV3Engine:
                 if q_fresh.get("last_price"):
                     exit_ltp = float(q_fresh["last_price"])
             self.close_position_now(pos_key, exit_ltp, reason, datetime.now(IST))
+
+    def _feed_microstructure_snapshot(self, idx: str, is_mcx: bool, spot_now: float, df_1m: pd.DataFrame,
+                                      fut_vol_df: pd.DataFrame, chain: list, pcr: float, step: int):
+        """Feeds live Tick/1m, 4-Quadrant OI, OI Support/Resistance Walls, and Individual Strike Greeks into self.micro."""
+        try:
+            vol_now = float(df_1m["volume"].iloc[-1]) if not df_1m.empty else 0.0
+            oi_now = float(df_1m["oi"].iloc[-1]) if not df_1m.empty else 0.0
+            price_chg = float(df_1m["close"].iloc[-1] - df_1m["close"].iloc[-2]) if len(df_1m) >= 2 else 0.0
+            oi_chg = float(df_1m["oi"].iloc[-1] - df_1m["oi"].iloc[-2]) if len(df_1m) >= 2 else 0.0
+
+            if not is_mcx and fut_vol_df is not None and not fut_vol_df.empty:
+                oi_now = float(fut_vol_df["oi"].iloc[-1])
+                if len(fut_vol_df) >= 2:
+                    oi_chg = float(fut_vol_df["oi"].iloc[-1] - fut_vol_df["oi"].iloc[-2])
+
+            self.micro.on_tick(idx, spot_now, volume=vol_now, oi=oi_now)
+
+            put_sup, call_res = 0.0, 0.0
+            opt_keys_to_fetch = []
+            if chain:
+                max_pe_oi, max_ce_oi = -1.0, -1.0
+                atm_strike = int(round(spot_now / max(step, 1)) * max(step, 1))
+                for row in chain:
+                    st = float(row.get("strike_price", 0.0))
+                    pe_md = row.get("put_options", {}).get("market_data", {})
+                    ce_md = row.get("call_options", {}).get("market_data", {})
+                    pe_oi = float(pe_md.get("oi", 0.0) or 0.0)
+                    ce_oi = float(ce_md.get("oi", 0.0) or 0.0)
+                    if pe_oi > max_pe_oi and st <= spot_now * 1.01:
+                        max_pe_oi = pe_oi
+                        put_sup = st
+                    if ce_oi > max_ce_oi and st >= spot_now * 0.99:
+                        max_ce_oi = ce_oi
+                        call_res = st
+                    if abs(st - atm_strike) <= max(step, 1):
+                        for side_k in ("call_options", "put_options"):
+                            ik = row.get(side_k, {}).get("instrument_key")
+                            if ik:
+                                opt_keys_to_fetch.append(ik)
+
+            hist = self.pcr_history.get(idx)
+            pcr_diff = (pcr - hist[0]) if (hist and len(hist) >= 2) else 0.0
+            self.micro.update_oi_snapshot(idx, put_sup, call_res, pcr, pcr_diff, price_chg, oi_chg)
+
+            if opt_keys_to_fetch:
+                self.micro.fetch_individual_option_greeks(opt_keys_to_fetch)
+        except Exception:
+            pass
 
     def init_contracts(self):
         for idx, cfg in INDICES.items():
@@ -2565,16 +2613,22 @@ class IntradayV3Engine:
                         opt_keys = [p["instrument_key"] for p in self.active_positions.values()]
                         trk_keys = [t["instrument_key"] for t in self.post_exit_trackers.values() if t.get("instrument_key")]
                     spot_keys = [cfg["spot_key"] for cfg in INDICES.values() if cfg.get("spot_key")]
-                    all_live_keys = list(dict.fromkeys(opt_keys + trk_keys + spot_keys))
+                    vix_key = "NSE_INDEX|India VIX"
+                    all_live_keys = list(dict.fromkeys(opt_keys + trk_keys + spot_keys + [vix_key]))
 
                     quotes = fetch_ltp_quote(all_live_keys)
                     needs_save = False
                     if quotes:
+                        vix_q = quotes.get(vix_key, {})
+                        if vix_q.get("last_price"):
+                            self.micro.update_vix(float(vix_q["last_price"]), float(vix_q.get("net_change", 0.0)))
+
                         for idx, cfg in INDICES.items():
                             sk = cfg.get("spot_key")
                             if sk and quotes.get(sk, {}).get("last_price"):
                                 ltp_val = float(quotes[sk]["last_price"])
                                 self.latest_spot_ltp[idx] = ltp_val
+                                self.micro.on_tick(idx, ltp_val)
                                 if idx in self.last_summaries:
                                     self.last_summaries[idx]["spot"] = round(ltp_val, 2) if ltp_val < 1000 else int(round(ltp_val))
 
@@ -2721,6 +2775,18 @@ class IntradayV3Engine:
             chain = fetch_option_chain(cfg["spot_key"], active_expiry)
             pcr = self.analyze_pcr(idx, chain)
 
+        # Feed live microstructure snapshot (Tick/1m, 4-Quadrant OI, OI Walls, Individual Option Greeks)
+        self._feed_microstructure_snapshot(
+            idx=idx,
+            is_mcx=is_mcx,
+            spot_now=spot_now,
+            df_1m=df_1m,
+            fut_vol_df=fut_vol_df,
+            chain=chain,
+            pcr=pcr,
+            step=cfg.get("step", 50),
+        )
+
         warmup_df = self.mcx_warmup_15m.get(idx) if is_mcx else None
         df_tf = build_resampled_tf_df(df_1m, tf_mins=tf_mins, warmup_df=warmup_df, with_1h_sentiment=is_mcx)
         self.latest_tf_dfs[idx] = df_tf
@@ -2760,8 +2826,6 @@ class IntradayV3Engine:
 
         in_window = self.is_within_trade_window(idx, now_ist)
         hhmm_now = now_ist.strftime("%H:%M")
-        # Between 10:30 and 14:00 for Index Options, keep scanning & retaining valid ARMs & Pending setups
-        # while blocking actual order dispatch until 14:00 (and guarding against stale breakouts).
         is_midday_retain = (not is_mcx) and self.session_sched.get("nse_open", True) and ("10:30" < hhmm_now < "14:00")
 
         if not in_window and not is_midday_retain:
@@ -2832,9 +2896,10 @@ class IntradayV3Engine:
         elif sig["action"] == "ENTER" and in_window:
             bar_ts = str(df_tf.iloc[-2]["timestamp"]) if len(df_tf) >= 2 else ""
             if self.can_trigger_strategy(idx, strat_key, bar_ts):
+                atr_tf_now = float(df_tf.iloc[-1].get("atr14", atr14_1m)) if not df_tf.empty else atr14_1m
                 self.dispatch_vwap_entry(
                     idx=idx, cfg=cfg, strat_key=strat_key, sig=sig,
-                    spot_price=spot_now, chain=chain, now_ist=now_ist,
+                    spot_price=spot_now, chain=chain, now_ist=now_ist, atr_tf=atr_tf_now,
                 )
 
         with self.pos_lock:
@@ -2856,7 +2921,7 @@ class IntradayV3Engine:
             "short_status": short_status,
         }
 
-    def dispatch_vwap_entry(self, idx, cfg, strat_key, sig, spot_price, chain, now_ist):
+    def dispatch_vwap_entry(self, idx, cfg, strat_key, sig, spot_price, chain, now_ist, atr_tf: float = 10.0):
         pos_key = f"{idx}__{strat_key}"
         with self.pos_lock:
             if pos_key in self.active_positions:
@@ -2876,6 +2941,13 @@ class IntradayV3Engine:
             lot_size = int(cfg["lot_size"])
             pnl_mult = int(cfg.get("pnl_multiplier", lot_size))
             tick_sz = cfg.get("tick_size", 0.05)
+
+            # 16-Bit Microstructure + 100-Point Confluence Gate (Anti-Paralysis)
+            verdict = self.micro.evaluate_signal(idx, tx_side, spot_price, atr_tf, bitmask=DEFAULT_MICRO_MASK)
+            if not verdict["allow"]:
+                log.info(f"[{idx}] 🛡️ MCX BLOCKED (Score {verdict['score']}/100): {verdict['blocks']}")
+                return
+            log.info(f"[{idx}] ✅ MCX APPROVED (Score {verdict['score']}/100 | SLx={verdict['sl_multiplier']}): {verdict['boosts']}")
 
             ltp = float(fetch_ltp_quote([inst_key]).get(inst_key, {}).get("last_price", spot_price))
             qty = min(lot_size, cfg["freeze_qty"])
@@ -2909,7 +2981,7 @@ class IntradayV3Engine:
                 est_max_gain = round(((abs(spot_target - fill)) * pnl_mult) - total_est_ch, 2)
                 mode_tag = "🔥 UNCAPPED RALLY" if uncapped_now else "1:2R→3.5R"
                 notify(
-                    f"\n🎯 <b>NEW 15M MCX ENTRY #{t_no} • {idx}</b> [{mode_tag}]\n"
+                    f"\n🎯 <b>NEW 15M MCX ENTRY #{t_no} • {idx}</b> [{mode_tag} | Score {verdict['score']}/100]\n"
                     f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Rej <code>{sig['entry_candle_time']}</code>)\n"
                     f"📊 <b>Contract:</b> <code>{sym} {tx_side}</code> @ <b>₹{fill:.2f}</b> | Fut SL: <code>{spot_sl:.2f}</code> | Fut Tgt: <code>{spot_target:.2f}</code>\n"
                     f"🛡️ <b>Est Risk:</b> <b>₹-{est_max_loss:,.2f}</b> | 🎯 <b>Est Target:</b> <b>₹+{est_max_gain:,.2f}</b>\n"
@@ -2934,6 +3006,13 @@ class IntradayV3Engine:
             inst_key = chosen.get("instrument_key")
             if not inst_key:
                 return
+
+            # 16-Bit Microstructure + 100-Point Confluence Gate (Anti-Paralysis)
+            verdict = self.micro.evaluate_signal(idx, side, spot_price, atr_tf, option_key=inst_key, bitmask=DEFAULT_MICRO_MASK)
+            if not verdict["allow"]:
+                log.info(f"[{idx}] 🛡️ INDEX BLOCKED (Score {verdict['score']}/100): {verdict['blocks']}")
+                return
+            log.info(f"[{idx}] ✅ INDEX APPROVED (Score {verdict['score']}/100 | SLx={verdict['sl_multiplier']}): {verdict['boosts']}")
 
             mkt = chosen.get("market_data", {})
             greeks = chosen.get("option_greeks", {})
@@ -2985,7 +3064,7 @@ class IntradayV3Engine:
                 est_max_gain = round((est_opt_r * MARU_RRR_TARGET * qty) - total_est_ch, 2)
                 mode_tag = "🔥 UNCAPPED RALLY" if uncapped_now else f"Opt +65% Lock: ₹{fill * 1.65:.2f}"
                 notify(
-                    f"\n🎯 <b>NEW 5M INDEX ENTRY #{t_no} • {idx}</b> [{mode_tag}]\n"
+                    f"\n🎯 <b>NEW 5M INDEX ENTRY #{t_no} • {idx}</b> [{mode_tag} | Score {verdict['score']}/100]\n"
                     f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Rej <code>{sig['entry_candle_time']}</code>)\n"
                     f"📊 <b>ATM Option:</b> <code>{target_strike} {side}</code> @ <b>₹{fill:.2f}</b> (Delta <code>{delta:.2f}</code>)\n"
                     f"📍 <b>Spot Trigger:</b> <code>{spot_entry:.2f}</code> | <b>Spot SL:</b> <code>{spot_sl:.2f}</code> | <b>Spot Tgt:</b> <code>{spot_target:.2f}</code>\n"
@@ -3145,7 +3224,7 @@ class IntradayV3Engine:
         learned_note = (
             f"\n🧠 <b>Learned Uncapped Rally:</b> <code>{', '.join(uncapped_syms)}</code>"
             if uncapped_syms else
-            "\n🧠 <b>Live Brain:</b> <code>Midday ARM/PEND Retain + Stale-Breakout Guard + Pullback Guard</code>"
+            "\n🧠 <b>Live Brain:</b> <code>16-Bit Microstructure + SMC + Midday Retain</code>"
         )
 
         notify(
