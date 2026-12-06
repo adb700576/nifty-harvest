@@ -1565,49 +1565,223 @@ class FifteenMinMcxVwapSentimentStrategy:
 # ==============================================================================
 # 5. ORDER EXECUTION (STRICT 1 LOT + TRUE AVERAGE FILL PRICE VERIFICATION)
 # ==============================================================================
-def fetch_true_order_fill_price(order_id: str, fallback_ltp: float) -> float:
+
+# ==============================================================================
+# 5. ORDER EXECUTION (FAIL-CLOSED FILL RECONCILIATION)
+# ==============================================================================
+UNRESOLVED_ORDERS_FILE = "live_journal/unresolved_orders.json"
+ORDER_POLL_INTERVAL_SEC = 0.75
+ORDER_POLL_ATTEMPTS = 12
+
+
+def _load_unresolved_orders() -> dict:
+    try:
+        with open(UNRESOLVED_ORDERS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        log.exception("[ORDER SAFETY] Cannot read unresolved order ledger")
+        # Fail closed: malformed ledger must block new live orders.
+        return {"LEDGER_READ_ERROR": {"status": "UNKNOWN"}}
+
+
+def _save_unresolved_order(order_id: str, payload: dict) -> None:
+    os.makedirs(os.path.dirname(UNRESOLVED_ORDERS_FILE), exist_ok=True)
+    data = _load_unresolved_orders()
+    data[str(order_id)] = {
+        **payload,
+        "order_id": str(order_id),
+        "updated_at": datetime.now(IST).isoformat(),
+    }
+    tmp_path = UNRESOLVED_ORDERS_FILE + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp_path, UNRESOLVED_ORDERS_FILE)
+
+
+def _fetch_order_details(order_id: str) -> dict:
+    response = requests.get(
+        "https://api.upstox.com/v2/order/details",
+        headers=upstox_headers(),
+        params={"order_id": order_id},
+        timeout=8,
+    )
+    response.raise_for_status()
+    body = response.json()
+    if body.get("status") != "success" or not isinstance(body.get("data"), dict):
+        raise RuntimeError(f"Invalid order-details response: {body}")
+    return body["data"]
+
+
+def fetch_true_order_fill_price(order_id: str, fallback_ltp: float = 0.0,
+                                expected_qty: int = 0) -> dict:
+    """Return broker-confirmed fill details. Never substitute LTP for a fill."""
     if not order_id or str(order_id).startswith("PAPER_"):
-        return fallback_ltp
-    url = "https://api.upstox.com/v2/order/details"
-    for _ in range(3):
-        time.sleep(0.4)
+        return {
+            "status": "complete",
+            "fill_price": float(fallback_ltp),
+            "filled_quantity": int(expected_qty),
+            "pending_quantity": 0,
+            "order_id": order_id,
+        }
+
+    last_data = {}
+    last_error = None
+    for _ in range(ORDER_POLL_ATTEMPTS):
+        time.sleep(ORDER_POLL_INTERVAL_SEC)
         try:
-            res = requests.get(url, headers=upstox_headers(), params={"order_id": order_id}, timeout=8).json()
-            data = res.get("data", {})
-            avg_px = float(data.get("average_price", 0.0) or 0.0)
-            status = str(data.get("status", "")).lower()
-            if avg_px > 0 and status in ("complete", "partially filled", "traded"):
-                return avg_px
-        except Exception:
-            pass
-    return fallback_ltp
+            last_data = _fetch_order_details(str(order_id))
+            filled = _safe_int(last_data.get("filled_quantity"), 0)
+            pending = _safe_int(last_data.get("pending_quantity"), 0)
+            avg_px = _safe_float(last_data.get("average_price"), 0.0)
+            broker_status = str(last_data.get("status", "")).strip().lower()
+
+            if expected_qty > 0 and filled >= expected_qty and avg_px > 0:
+                return {
+                    "status": "complete",
+                    "fill_price": avg_px,
+                    "filled_quantity": filled,
+                    "pending_quantity": pending,
+                    "order_id": order_id,
+                    "broker_status": broker_status,
+                }
+
+            if broker_status in ("rejected", "cancelled", "canceled"):
+                return {
+                    "status": "rejected" if broker_status == "rejected" else "cancelled",
+                    "fill_price": avg_px,
+                    "filled_quantity": filled,
+                    "pending_quantity": pending,
+                    "order_id": order_id,
+                    "broker_status": broker_status,
+                }
+        except Exception as exc:
+            last_error = str(exc)
+            log.warning("[ORDER] Status poll failed for %s: %s", order_id, exc)
+
+    return {
+        "status": "unresolved",
+        "fill_price": _safe_float(last_data.get("average_price"), 0.0),
+        "filled_quantity": _safe_int(last_data.get("filled_quantity"), 0),
+        "pending_quantity": _safe_int(last_data.get("pending_quantity"), 0),
+        "order_id": order_id,
+        "broker_status": str(last_data.get("status", "unknown")),
+        "error": last_error,
+    }
 
 
-def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: float, tick_size: float = 0.05) -> dict:
-    is_mcx = instrument_key.startswith("MCX_FO")
-    buffer = (1.003 if side == "BUY" else 0.997) if is_mcx else (1.015 if side == "BUY" else 0.985)
-    limit_price = round_to_tick(ltp * buffer, tick_size)
+def place_marketable_limit_order(instrument_key: str, qty: int, side: str,
+                                 ltp: float, tick_size: float = 0.05) -> dict:
+    """Place one order and report success only after a full broker-confirmed fill."""
+    if int(qty) <= 0 or side not in ("BUY", "SELL") or float(ltp) <= 0:
+        return {"status": "error", "message": "Invalid order quantity, side, or price"}
 
     if PAPER_MODE:
-        log.info(f"[PAPER ORDER] {side} {qty} x {instrument_key} @ ₹{ltp:.2f} (Limit ₹{limit_price})")
-        return {"status": "success", "fill_price": ltp, "order_id": f"PAPER_{int(time.time())}"}
+        log.info("[PAPER ORDER] %s %s x %s @ ₹%.2f", side, qty, instrument_key, ltp)
+        return {
+            "status": "success",
+            "fill_price": float(ltp),
+            "filled_quantity": int(qty),
+            "order_id": f"PAPER_{int(time.time() * 1000)}",
+        }
+
+    unresolved = _load_unresolved_orders()
+    if unresolved:
+        return {
+            "status": "blocked",
+            "message": (
+                "Unresolved broker order(s) exist. Reconcile Upstox positions/orders "
+                "and clear live_journal/unresolved_orders.json only after verification."
+            ),
+            "unresolved_order_ids": list(unresolved.keys()),
+        }
+
+    is_mcx = instrument_key.startswith("MCX_FO")
+    buffer = (1.003 if side == "BUY" else 0.997) if is_mcx else (1.015 if side == "BUY" else 0.985)
+    limit_price = round_to_tick(float(ltp) * buffer, tick_size)
+
+    payload = {
+        "quantity": int(qty), "product": "I", "validity": "DAY", "price": limit_price,
+        "tag": "V3_KING_1LOT_PURE", "instrument_token": instrument_key,
+        "order_type": "LIMIT", "transaction_type": side,
+        "disclosed_quantity": 0, "trigger_price": 0, "is_amo": False,
+    }
 
     try:
-        payload = {
-            "quantity": qty, "product": "I", "validity": "DAY", "price": limit_price,
-            "tag": "V3_KING_1LOT_PURE", "instrument_token": instrument_key,
-            "order_type": "LIMIT", "transaction_type": side,
-            "disclosed_quantity": 0, "trigger_price": 0, "is_amo": False,
+        response = requests.post(
+            "https://api.upstox.com/v2/order/place",
+            headers=upstox_headers(),
+            json=payload,
+            timeout=10,
+        )
+        response.raise_for_status()
+        body = response.json()
+        if body.get("status") != "success":
+            return {"status": "error", "message": str(body)}
+
+        order_id = str(body.get("data", {}).get("order_id", "")).strip()
+        if not order_id:
+            return {"status": "unresolved", "message": "Broker response missing order_id"}
+
+        result = fetch_true_order_fill_price(order_id, 0.0, int(qty))
+        if result["status"] == "complete":
+            log.info(
+                "[LIVE ORDER FILLED] %s %s x %s | order=%s | fill=₹%.2f",
+                side, qty, instrument_key, order_id, result["fill_price"],
+            )
+            return {"status": "success", **result}
+
+        # Do not blindly retry. Cancel remaining quantity, then require manual/broker
+        # reconciliation if any part filled or final status cannot be confirmed.
+        cancel_error = None
+        try:
+            cancel_response = requests.post(
+                "https://api.upstox.com/v2/order/cancel",
+                headers=upstox_headers(),
+                params={"order_id": order_id},
+                timeout=8,
+            )
+            cancel_response.raise_for_status()
+        except Exception as exc:
+            cancel_error = str(exc)
+
+        _save_unresolved_order(order_id, {
+            "instrument_key": instrument_key,
+            "requested_quantity": int(qty),
+            "side": side,
+            "average_price": result.get("fill_price", 0.0),
+            "filled_quantity": result.get("filled_quantity", 0),
+            "pending_quantity": result.get("pending_quantity", 0),
+            "broker_status": result.get("broker_status", "unknown"),
+            "cancel_error": cancel_error,
+            "reason": "Order not confirmed fully filled; manual broker reconciliation required",
+        })
+        log.error(
+            "[ORDER SAFETY HALT] order=%s status=%s filled=%s requested=%s cancel_error=%s",
+            order_id, result.get("status"), result.get("filled_quantity"), qty, cancel_error,
+        )
+        return {
+            "status": "unresolved",
+            "message": "Order not fully confirmed. New live orders blocked pending reconciliation.",
+            **result,
         }
-        res = requests.post("https://api.upstox.com/v2/order/place", headers=upstox_headers(), json=payload, timeout=10).json()
-        if res.get("status") == "success":
-            oid = res["data"]["order_id"]
-            true_fill = fetch_true_order_fill_price(oid, ltp)
-            log.info(f"[LIVE ORDER] {side} {qty} x {instrument_key} | OrderID={oid} | TrueFill=₹{true_fill:.2f} (Ref LTP ₹{ltp:.2f})")
-            return {"status": "success", "fill_price": true_fill, "order_id": oid}
-        return {"status": "error", "message": str(res)}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+
+    except requests.RequestException as exc:
+        # A POST timeout is ambiguous: broker may have accepted the order.
+        log.exception("[ORDER SAFETY] Placement request failed; outcome may be unknown")
+        _save_unresolved_order(f"UNKNOWN_{int(time.time())}", {
+            "instrument_key": instrument_key,
+            "requested_quantity": int(qty),
+            "side": side,
+            "reason": "Order placement HTTP error; broker outcome unknown",
+            "error": str(exc),
+        })
+        return {"status": "unresolved", "message": str(exc)}
+    except Exception as exc:
+        log.exception("[ORDER SAFETY] Unexpected order placement error")
+        return {"status": "error", "message": str(exc)}
 
 
 # ==============================================================================
@@ -2527,11 +2701,18 @@ class IntradayV3Engine:
         threading.Thread(target=_pulse_loop, daemon=True).start()
 
     def close_position_now(self, pos_key: str, ltp: float, exit_reason: str, now_ist: datetime):
+        # Keep the position in persistent state until Upstox confirms a full exit fill.
         with self.pos_lock:
-            pos = self.active_positions.pop(pos_key, None)
-        if not pos:
-            return
+            pos = self.active_positions.get(pos_key)
+            if not pos or pos.get("status") == "EXIT_PENDING":
+                return
+            pos["status"] = "EXIT_PENDING"
+            pos["exit_reason_pending"] = str(exit_reason)
+            pos["exit_requested_at"] = now_ist.isoformat()
+            pos_snapshot = dict(pos)
+        self.save_active_positions_state()
 
+        pos = pos_snapshot
         self._compute_fuel_and_dynamic_trail(pos, ltp, pos.get("last_spot"))
         idx = pos["symbol"]
         self.last_exit_ts[pos_key] = time.time()
@@ -2551,15 +2732,57 @@ class IntradayV3Engine:
         if df_curr is not None and not df_curr.empty:
             self.last_exit_candle_ts[pos_key] = str(df_curr["timestamp"].iloc[-1])
 
+        is_short = pos["tx_side"] == "SELL"
+        close_side = "BUY" if is_short else "SELL"
+        order_res = place_marketable_limit_order(
+            pos["instrument_key"], pos["qty"], close_side, ltp,
+            pos.get("tick_size", 0.05),
+        )
+        if order_res.get("status") != "success":
+            # Do not fabricate an exit price or journal a completed trade.
+            # Keep EXIT_PENDING persisted; manual broker reconciliation is required.
+            with self.pos_lock:
+                current = self.active_positions.get(pos_key)
+                if current:
+                    current["status"] = "EXIT_PENDING"
+                    current["exit_order_status"] = order_res.get("status", "unknown")
+                    current["exit_order_message"] = str(order_res.get("message", ""))[:500]
+            self.save_active_positions_state()
+            log.error(
+                "[EXIT NOT CONFIRMED] %s remains EXIT_PENDING; reason=%s response=%s",
+                pos_key, exit_reason, order_res,
+            )
+            notify(
+                f"\n⚠️ <b>EXIT NOT CONFIRMED • {pos['symbol']}</b>\n"
+                f"Position <code>{pos_key}</code> retained as <b>EXIT_PENDING</b>. "
+                "Broker reconciliation required; no completed trade recorded."
+            )
+            return
+
+        fill_exit = float(order_res["fill_price"])
+        filled_qty = int(order_res.get("filled_quantity", 0))
+        if filled_qty != int(pos["qty"]):
+            with self.pos_lock:
+                current = self.active_positions.get(pos_key)
+                if current:
+                    current["status"] = "EXIT_PENDING"
+            self.save_active_positions_state()
+            log.critical(
+                "[EXIT QUANTITY MISMATCH] %s requested=%s filled=%s; manual reconciliation required",
+                pos_key, pos["qty"], filled_qty,
+            )
+            return
+
+        with self.pos_lock:
+            current = self.active_positions.get(pos_key)
+            if not current or current.get("status") != "EXIT_PENDING":
+                log.critical("[EXIT STATE ERROR] %s changed during broker execution", pos_key)
+                return
+            self.active_positions.pop(pos_key, None)
         self.unsubscribe_tick_instrument_if_unused(pos["instrument_key"])
         if pos.get("spot_key"):
             self.unsubscribe_tick_instrument_if_unused(pos["spot_key"])
         self.save_active_positions_state()
-
-        is_short = pos["tx_side"] == "SELL"
-        close_side = "BUY" if is_short else "SELL"
-        order_res = place_marketable_limit_order(pos["instrument_key"], pos["qty"], close_side, ltp, pos.get("tick_size", 0.05))
-        fill_exit = float(order_res.get("fill_price", ltp)) if order_res.get("status") == "success" else ltp
 
         eff_units = float(pos.get("pnl_units", pos["qty"]))
         pts = round((pos["entry_price"] - fill_exit) if is_short else (fill_exit - pos["entry_price"]), 2)
@@ -2919,12 +3142,23 @@ class IntradayV3Engine:
         needs_save = False
 
         for pos_key, pos in pos_items:
+            if pos.get("status") == "EXIT_PENDING":
+                continue
             ltp = float(quotes.get(pos["instrument_key"], {}).get("last_price", pos.get("last_ltp", pos["entry_price"])))
-            pos["last_ltp"] = ltp
             sp_key = pos.get("spot_key", "")
             curr_spot = float(quotes.get(sp_key, {}).get("last_price", self.latest_spot_ltp.get(pos["symbol"], pos.get("last_spot", 0.0))))
 
-            if self._compute_fuel_and_dynamic_trail(pos, ltp, curr_spot):
+            # Work on a detached copy; commit updates only if the live position still exists.
+            working_pos = dict(pos)
+            working_pos["last_ltp"] = ltp
+            trail_changed = self._compute_fuel_and_dynamic_trail(working_pos, ltp, curr_spot)
+            with self.pos_lock:
+                live_pos = self.active_positions.get(pos_key)
+                if not live_pos or live_pos.get("status") == "EXIT_PENDING":
+                    continue
+                live_pos.update(working_pos)
+                pos = dict(live_pos)
+            if trail_changed:
                 needs_save = True
 
             is_ce_dir = pos["side"] == "CE"
