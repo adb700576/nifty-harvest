@@ -29,8 +29,23 @@ def exchange_code_for_token(auth_code: str) -> str:
         "redirect_uri": REDIRECT_URI,
         "grant_type": "authorization_code",
     }
-    resp = requests.post(url, headers=headers, data=data, timeout=15).json()
-    return str(resp.get("access_token", "")).strip()
+    response = requests.post(url, headers=headers, data=data, timeout=15)
+    response.raise_for_status()
+
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Upstox token endpoint returned invalid JSON") from exc
+
+    if not isinstance(body, dict):
+        raise RuntimeError("Upstox token endpoint returned an unexpected response")
+
+    access_token = str(body.get("access_token", "")).strip()
+    if not access_token:
+        error_text = body.get("errors") or body.get("message") or "access_token missing"
+        raise RuntimeError(f"Upstox token exchange failed: {error_text}")
+
+    return access_token
 
 
 def generate_token():
@@ -84,11 +99,33 @@ def generate_token():
         log.error("Failed to exchange auth code for access token.")
         sys.exit(1)
 
-    with open(TOKEN_FILE, "w", encoding="utf-8") as f:
-        f.write(access_token)
+    # Atomic write: never leave a partially written token file.
+    temp_file = TOKEN_FILE + ".tmp"
+    try:
+        with open(temp_file, "w", encoding="utf-8") as f:
+            f.write(access_token)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(temp_file, 0o600)
+        except OSError:
+            # Windows or restricted filesystems may not support POSIX permissions.
+            pass
+        os.replace(temp_file, TOKEN_FILE)
+    finally:
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
 
-    log.info("Upstox Access Token generated and saved silently to ACCESS_TOKEN.txt.")
+    # Never print or log the token value.
+    log.info("Upstox Access Token generated and saved to ACCESS_TOKEN.txt.")
 
 
 if __name__ == "__main__":
-    generate_token()
+    try:
+        generate_token()
+    except requests.RequestException as exc:
+        log.error("Upstox token HTTP request failed: %s", exc)
+        sys.exit(1)
+    except Exception as exc:
+        log.error("Token generation failed: %s", exc)
+        sys.exit(1)
