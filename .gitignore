@@ -1,2 +1,28 @@
-live_journal/nifty_vault.db
+# Broker credentials and generated access tokens
+ACCESS_TOKEN.txt
+ACCESS_TOKEN.txt.tmp
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local secrets / runtime artifacts
+secrets/
+credentials.json
+service-account*.json
+
+# Local databases
 *.db
+*.sqlite
+*.sqlite3
+
+# Engine lock files and temporary files
+live_journal/engine.lock
+*.tmp
