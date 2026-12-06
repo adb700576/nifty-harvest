@@ -26,3 +26,4 @@ service-account*.json
 # Engine lock files and temporary files
 live_journal/engine.lock
 *.tmp
+live_journal/nifty_vault.db
