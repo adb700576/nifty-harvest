@@ -174,11 +174,25 @@ jobs:
           git rm -f --cached live_journal/engine.lock live_journal/dashboard_state_classic.json live_journal/nifty_vault.db 2>/dev/null || true
           grep -qxF "live_journal/nifty_vault.db" .gitignore 2>/dev/null || echo "live_journal/nifty_vault.db" >> .gitignore
           grep -qxF "*.db" .gitignore 2>/dev/null || echo "*.db" >> .gitignore
-          git add .gitignore live_journal/ *.py || true
-          git reset -- live_journal/nifty_vault.db 2>/dev/null || true
-          if ! git diff --quiet || ! git diff --staged --quiet; then
-            git commit -m "AI_TRADING_AGENT: update journal, driver gear & self-upgraded code [skip ci]" || true
-            git pull --rebase origin main || git pull --rebase origin master || true
-            git push || true
-            echo "Journal, Macro Context, Driver Gear & AI Code Upgrades committed."
+          set -euo pipefail
+
+          # Never stage credentials or generated access tokens.
+          git add .gitignore live_journal/ *.py
+          git reset -- live_journal/nifty_vault.db
+
+          if ! git diff --cached --quiet; then
+            git commit -m "AI_TRADING_AGENT: update journal, driver gear & self-tuned params [skip ci]"
+
+            BRANCH="${GITHUB_REF_NAME}"
+            if [ -z "$BRANCH" ]; then
+              echo "::error::GITHUB_REF_NAME is empty; refusing to push state."
+              exit 1
+            fi
+
+            # Fail the job if state cannot be persisted.
+            git pull --rebase origin "$BRANCH"
+            git push origin "HEAD:$BRANCH"
+            echo "Journal and strategy state successfully pushed to $BRANCH."
+          else
+            echo "No tracked journal or strategy-state changes to commit."
           fi
