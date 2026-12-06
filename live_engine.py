@@ -33,11 +33,11 @@ except ImportError:
     HAS_MICRO_ENGINE = False
 
 # ==============================================================================
-# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (INDEX + MCX LIVE READY)
+# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (STRICT 1-LOT MODE)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
-ENGINE_VERSION = "V5.6_V3KING_LIVE_READY"
+ENGINE_VERSION = "V5.7_V3KING_1LOT_PURE"
 GIT_COMMIT_SHA = os.getenv("GITHUB_SHA", "LOCAL")[:7]
 CODE_BUILD_TAG = f"{ENGINE_VERSION} ({GIT_COMMIT_SHA})"
 
@@ -47,7 +47,7 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
     handlers=[logging.StreamHandler(sys.stdout)],
 )
-log = logging.getLogger("V3_KING_LIVE_ENGINE")
+log = logging.getLogger("V3_KING_1LOT_ENGINE")
 
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -57,11 +57,8 @@ GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
 GSHEET_ID = os.getenv("GSHEET_ID", "17NC91VerU4oDJK2b78shPE3KML0P-VVR8sj7v4iu0AU").strip()
 PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
 
-# Lot Scaling & Risk Guard Controls
-MAX_LOTS = int(os.getenv("MAX_LOTS", "1"))
-APEX_2X_SCORE_THRESHOLD = 70
-# Set MAX_RISK_PER_TRADE_INR > 0 (e.g. 500 or 1000) to skip 1-lot setups exceeding max risk; 0 = Free-Hand
-MAX_RISK_PER_TRADE_INR = float(os.getenv("MAX_RISK_PER_TRADE_INR", "0"))
+# Strict 1-Lot Execution & No Monetary Risk Cap (Free-Hand)
+STRICT_LOTS = 1
 ENABLE_CIRCUIT_BREAKERS = os.getenv("ENABLE_CIRCUIT_BREAKERS", "false").strip().lower() == "true"
 MAX_SL_PER_SYMBOL_PER_DAY = 1
 DAILY_PORTFOLIO_LOSS_CAP = -3500.0
@@ -805,7 +802,7 @@ def record_trade_journal(row: dict):
 
 
 # ==============================================================================
-# 3. UPSTOX API HELPERS (MCX MASTER + FUTURES + OPTIONS)
+# 3. UPSTOX API HELPERS (MCX MINI MASTER + FUTURES + OPTIONS)
 # ==============================================================================
 def load_upstox_mcx_master() -> list:
     global _MCX_BOD_CACHE
@@ -1566,7 +1563,7 @@ class FifteenMinMcxVwapSentimentStrategy:
 
 
 # ==============================================================================
-# 5. ORDER EXECUTION (WITH TRUE AVERAGE FILL PRICE VERIFICATION)
+# 5. ORDER EXECUTION (STRICT 1 LOT + TRUE AVERAGE FILL PRICE VERIFICATION)
 # ==============================================================================
 def fetch_true_order_fill_price(order_id: str, fallback_ltp: float) -> float:
     if not order_id or str(order_id).startswith("PAPER_"):
@@ -1598,7 +1595,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
     try:
         payload = {
             "quantity": qty, "product": "I", "validity": "DAY", "price": limit_price,
-            "tag": "V3_KING_LIVE_READY", "instrument_token": instrument_key,
+            "tag": "V3_KING_1LOT_PURE", "instrument_token": instrument_key,
             "order_type": "LIMIT", "transaction_type": side,
             "disclosed_quantity": 0, "trigger_price": 0, "is_amo": False,
         }
@@ -1614,7 +1611,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED V3 KING ENGINE (SPOT VWAP + BITMASK + NON-BLOCKING APEX)
+# 6. UNIFIED V3 KING 1-LOT ENGINE (INDEX 5M SPOT VWAP + MCX MINI 15M VWAP)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -2438,7 +2435,7 @@ class IntradayV3Engine:
                     fuel_pct = int(pos.get("fuel_score", 50))
                     ap_sc = pos.get("apex_score", "-")
                     lines.extend([
-                        f"• <b>#{pos['trade_no']} {pos['symbol']}</b> <code>{pos['strike']} {pos['display_side']}</code> (<code>{pos['qty']} Qty</code> | Apex:<code>{ap_sc}</code>){trail_tag}",
+                        f"• <b>#{pos['trade_no']} {pos['symbol']}</b> <code>{pos['strike']} {pos['display_side']}</code> (<code>1 Lot = {pos['qty']} Qty</code> | Apex:<code>{ap_sc}</code>){trail_tag}",
                         f"  In: <b>₹{pos['entry_price']:.2f}</b> ({pos['entry_time'][:5]}) → LTP: <b>₹{ltp:.2f}</b> | Peak: <b>₹{peak_px:.2f}</b> (<code>1:{max_r:.1f}R</code>) | Net: {p_icon} <b>₹{pnl:+,.2f}</b>",
                         f"  Ref: <code>{sp_now:.2f}</code> | SL: <code>{sp_sl:.2f}</code> | 1R: <code>{sp_1r:.2f}</code> | Tgt: <code>{sp_tgt:.2f}</code> | Fuel: <code>{fuel_pct}%</code>",
                     ])
@@ -2459,7 +2456,7 @@ class IntradayV3Engine:
             else:
                 lines.append("<i>No closed trades yet today.</i>")
 
-            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m SPOT VWAP • 09:15-15:00)</b>"])
+            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m SPOT VWAP • 1 LOT • 09:15-15:00)</b>"])
             for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
                 s = self.last_summaries.get(idx)
                 if s:
@@ -2467,7 +2464,7 @@ class IntradayV3Engine:
                         f"• <b>{s['idx']}:</b> <code>{s['spot']}</code> (VWAP <code>{s['vwap']}</code>) | PCR <b>{s['pcr']:.2f}</b> | <code>{s['short_status']}</code>"
                     )
 
-            lines.extend(["", f"🛢️ <b>MCX MINI LIVE (15m VWAP + 1H SENTIMENT • 09:00-23:00)</b>"])
+            lines.extend(["", f"🛢️ <b>MCX MINI LIVE (15m VWAP + 1H SENTIMENT • 1 MINI LOT • 09:00-23:00)</b>"])
             for idx in ("CRUDEOIL", "NATURALGAS", "GOLD", "SILVER", "COPPER"):
                 s = self.last_summaries.get(idx)
                 if s:
@@ -2787,23 +2784,17 @@ class IntradayV3Engine:
             except Exception:
                 apex_score = 50
 
-        lot_mult = 2 if (MAX_LOTS >= 2 and apex_score >= APEX_2X_SCORE_THRESHOLD) else 1
-
         if cfg["type"] == "MCX_FUT":
             tx_side = "BUY" if side == "CE" else "SELL"
             inst_key = cfg["spot_key"]
-            lot_size = int(cfg["lot_size"])
-            pnl_mult = int(cfg.get("pnl_multiplier", lot_size))
+            mini_lot_size = int(cfg["lot_size"])
+            pnl_mult = int(cfg.get("pnl_multiplier", mini_lot_size))
             tick_sz = cfg.get("tick_size", 0.05)
 
             ltp = float(fetch_ltp_quote([inst_key]).get(inst_key, {}).get("last_price", spot_price))
-            qty = min(lot_size, cfg["freeze_qty"])
+            qty = min(STRICT_LOTS * mini_lot_size, cfg["freeze_qty"])
             total_est_ch = fetch_exact_trade_charges(inst_key, ltp, ltp, pnl_mult, "MCX_FUT").get("total", 45.0)
             est_max_loss = round((spot_risk * pnl_mult) + total_est_ch, 2)
-
-            if MAX_RISK_PER_TRADE_INR > 0 and est_max_loss > MAX_RISK_PER_TRADE_INR:
-                log.info(f"[{idx}] Skipped MCX setup: Est Risk ₹{est_max_loss:.0f} > Max ₹{MAX_RISK_PER_TRADE_INR:.0f}")
-                return
 
             order_res = place_marketable_limit_order(inst_key, qty, tx_side, ltp, tick_sz)
             if order_res.get("status") == "success":
@@ -2817,7 +2808,7 @@ class IntradayV3Engine:
                         "trade_no": t_no, "symbol": idx, "strategy_key": strat_key,
                         "type": "MCX_FUT", "instrument_key": inst_key, "spot_key": inst_key,
                         "strike": sym, "side": side, "tx_side": tx_side, "display_side": tx_side,
-                        "lots": 1, "lot_size": lot_size, "qty": qty, "pnl_units": pnl_mult,
+                        "lots": STRICT_LOTS, "lot_size": mini_lot_size, "qty": qty, "pnl_units": pnl_mult,
                         "tick_size": tick_sz, "entry_price": fill, "r_unit": spot_risk,
                         "peak_price": fill, "max_r": 0.0, "sp_max_r": 0.0, "fuel_score": 65,
                         "apex_score": apex_score, "code_version": CODE_BUILD_TAG,
@@ -2831,9 +2822,9 @@ class IntradayV3Engine:
                 self.save_active_positions_state()
                 est_max_gain = round(((abs(spot_target - fill)) * pnl_mult) - total_est_ch, 2)
                 notify(
-                    f"\n🎯 <b>NEW 15M MCX ENTRY #{t_no} • {idx}</b>\n"
+                    f"\n🎯 <b>NEW 15M MCX MINI ENTRY #{t_no} • {idx}</b>\n"
                     f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Rej <code>{sig['entry_candle_time']}</code>)\n"
-                    f"📊 <b>Contract:</b> <code>{sym} {tx_side}</code> @ <b>₹{fill:.2f}</b> | Fut SL: <code>{spot_sl:.2f}</code> | Fut Tgt: <code>{spot_target:.2f}</code>\n"
+                    f"📊 <b>Contract:</b> <code>{sym} {tx_side}</code> (<code>1 Mini Lot = {qty}</code>) @ <b>₹{fill:.2f}</b> | Fut SL: <code>{spot_sl:.2f}</code> | Fut Tgt: <code>{spot_target:.2f}</code>\n"
                     f"🛡️ <b>Est Risk:</b> <b>₹-{est_max_loss:,.2f}</b> | 🎯 <b>Est Target:</b> <b>₹+{est_max_gain:,.2f}</b> | 🏷️ <code>{CODE_BUILD_TAG}</code>\n"
                 )
                 self.render_live_dashboard(now_ist.strftime("%H:%M"))
@@ -2874,18 +2865,9 @@ class IntradayV3Engine:
                 return
 
             base_lot = int(cfg["lot_size"])
-            qty = min(base_lot * lot_mult, cfg["freeze_qty"])
+            qty = min(STRICT_LOTS * base_lot, cfg["freeze_qty"])
             total_est_ch = fetch_exact_trade_charges(inst_key, ltp, ltp, qty, "INDEX_OPT").get("total", 65.0)
             est_max_loss = round((est_opt_r * qty) + total_est_ch, 2)
-
-            if MAX_RISK_PER_TRADE_INR > 0 and est_max_loss > MAX_RISK_PER_TRADE_INR:
-                if lot_mult > 1 and round((est_opt_r * base_lot) + total_est_ch, 2) <= MAX_RISK_PER_TRADE_INR:
-                    lot_mult = 1
-                    qty = base_lot
-                    est_max_loss = round((est_opt_r * qty) + total_est_ch, 2)
-                else:
-                    log.info(f"[{idx}] Skipped Index setup: Est 1-Lot Risk ₹{est_max_loss:.0f} > Max ₹{MAX_RISK_PER_TRADE_INR:.0f}")
-                    return
 
             order_res = place_marketable_limit_order(inst_key, qty, "BUY", ltp, tick_sz)
             if order_res.get("status") == "success":
@@ -2898,7 +2880,7 @@ class IntradayV3Engine:
                         "trade_no": t_no, "symbol": idx, "strategy_key": strat_key,
                         "type": "INDEX_OPT", "instrument_key": inst_key, "spot_key": cfg["spot_key"],
                         "strike": target_strike, "side": side, "tx_side": "BUY",
-                        "display_side": side, "lots": lot_mult, "lot_size": base_lot,
+                        "display_side": side, "lots": STRICT_LOTS, "lot_size": base_lot,
                         "qty": qty, "pnl_units": qty, "tick_size": tick_sz,
                         "entry_price": fill, "r_unit": est_opt_r,
                         "peak_price": fill, "max_r": 0.0, "sp_max_r": 0.0, "fuel_score": 65,
@@ -2916,7 +2898,7 @@ class IntradayV3Engine:
                 notify(
                     f"\n🎯 <b>NEW 5M INDEX ENTRY #{t_no} • {idx}</b>\n"
                     f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Rej <code>{sig['entry_candle_time']}</code>)\n"
-                    f"📊 <b>ATM Option:</b> <code>{target_strike} {side}</code> @ <b>₹{fill:.2f}</b> (<code>{lot_mult}x Lots</code> | Apex: <code>{apex_score}</code> | +65% Lock: ₹{fill * 1.65:.2f})\n"
+                    f"📊 <b>ATM Option:</b> <code>{target_strike} {side}</code> @ <b>₹{fill:.2f}</b> (<code>1 Lot = {qty} Qty</code> | Apex: <code>{apex_score}</code> | +65% Lock: ₹{fill * 1.65:.2f})\n"
                     f"📍 <b>Spot Trigger:</b> <code>{spot_entry:.2f}</code> | <b>Spot SL:</b> <code>{spot_sl:.2f}</code> | <b>Spot Tgt:</b> <code>{spot_target:.2f}</code>\n"
                     f"🛡️ <b>Est Risk:</b> <b>₹-{est_max_loss:,.2f}</b> | 🎯 <b>Est Target (1:2R):</b> <b>₹+{est_max_gain:,.2f}</b> | 🏷️ <code>{CODE_BUILD_TAG}</code>\n"
                 )
@@ -3059,14 +3041,13 @@ class IntradayV3Engine:
         holiday_checked_0922 = False
 
         cb_txt = "ON" if ENABLE_CIRCUIT_BREAKERS else "OFF (FREE-HAND)"
-        risk_txt = f"₹{MAX_RISK_PER_TRADE_INR:.0f}" if MAX_RISK_PER_TRADE_INR > 0 else "FREE-HAND"
         notify(
-            f"🌅 <b>{ENGINE_VERSION} • ONLINE (INDEX + MCX LIVE READY)</b>\n"
+            f"🌅 <b>{ENGINE_VERSION} • ONLINE (STRICT 1-LOT • FREE-HAND)</b>\n"
             f"────────────────────────────\n"
-            f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Max Lots:</b> <code>{MAX_LOTS}x</code> | <b>Risk Cap:</b> <code>{risk_txt}</code> | <b>CB:</b> <code>{cb_txt}</code>\n"
+            f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Sizing:</b> <code>1 Lot (Index &amp; MCX Mini)</code> | <b>CB:</b> <code>{cb_txt}</code>\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⏰ <b>Index Slot:</b> <code>09:15-15:00 IST</code> (+65% Lock | 4-Rule Fuel Trail)\n"
-            f"🛢️ <b>MCX Mini Fut:</b> <code>09:00-23:00 IST</code> (15M VWAP Cross ARM → Rej → Breakout)"
+            f"⏰ <b>Index Slot (5m):</b> <code>09:15-15:00 IST</code> (1 Lot | +65% Lock | 4-Rule Fuel Trail)\n"
+            f"🛢️ <b>MCX Mini (15m):</b> <code>09:00-23:00 IST</code> (1 Mini Lot | VWAP Cross ARM → Rej → Breakout)"
         )
         self.dashboard_msg_id = None
         self.start_heartbeat_thread()
