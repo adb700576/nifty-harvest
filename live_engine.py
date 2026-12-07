@@ -72,9 +72,9 @@ DAILY_PORTFOLIO_LOSS_CAP = -3500.0
 _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
 
-# Session & Prime Time Slots (IST) - Index Prime (09:15-10:00 & 14:00-15:00) & MCX (09:00-23:00)
+# Session & Prime Time Slots (IST) - Index Prime (09:15-10:30 & 14:00-15:00) & MCX (09:00-23:00)
 SESSION_MAX_RUNTIME_SEC = 20700
-INDEX_WINDOWS = (("09:15", "10:00"), ("14:00", "15:00"))
+INDEX_WINDOWS = (("09:15", "10:30"), ("14:00", "15:00"))
 INDEX_EXIT_TIME = "15:15"
 
 MCX_WINDOWS = (("09:00", "23:00"),)
@@ -2639,7 +2639,7 @@ class IntradayV3Engine:
             else:
                 lines.append("<i>No closed trades yet today.</i>")
 
-            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m SPOT VWAP • 1 LOT • 09:15-10:00 &amp; 14:00-15:00)</b>"])
+            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m SPOT VWAP • 1 LOT • 09:15-10:30 &amp; 14:00-15:00)</b>"])
             for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
                 s = self.last_summaries.get(idx)
                 if s:
@@ -2933,7 +2933,7 @@ class IntradayV3Engine:
                 self.vwap_maru_5m.pending_entry[idx] = None
             with self.pos_lock:
                 open_cnt = sum(1 for p in self.active_positions.values() if p["symbol"] == idx)
-            slot_txt = "09:00-23:00" if is_mcx else "09:15-10:00|14:00-15:00"
+            slot_txt = "09:00-23:00" if is_mcx else "09:15-10:30|14:00-15:00"
             st_lbl = f"ACTIVE({open_cnt}) | SLOT {slot_txt}" if open_cnt > 0 else f"SLOT {slot_txt}"
             return {
                 "idx": idx, "is_mcx": is_mcx,
@@ -3309,7 +3309,7 @@ class IntradayV3Engine:
             f"────────────────────────────\n"
             f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Sizing:</b> <code>1 Lot (Index &amp; MCX Mini)</code> | <b>CB:</b> <code>{cb_txt}</code>\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⏰ <b>Index Slots (5m):</b> <code>09:15-10:00 &amp; 14:00-15:00 IST</code> (1 Lot | +65% Lock | 4-Rule Fuel Trail)\n"
+            f"⏰ <b>Index Slots (5m):</b> <code>09:15-10:30 &amp; 14:00-15:00 IST</code> (1 Lot | +65% Lock | 4-Rule Fuel Trail)\n"
             f"🛢️ <b>MCX Mini (15m):</b> <code>09:00-23:00 IST</code> (1 Mini Lot | VWAP Cross ARM → Rej → Breakout)"
         )
         self.dashboard_msg_id = None
