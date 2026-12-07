@@ -1,14 +1,12 @@
 # ==============================================================================
-# LIVE INDICATOR TRADING & SHADOW VIRTUAL P&L ENGINE (READ-ONLY INTELLIGENCE)
-# Combines: BIMAS Bitmask + APEX 16 + Cumulative OI/PCR/IV + ADR/ATR + Anti-Trap
+# LIVE INDICATOR TRADING & SHADOW VIRTUAL P&L ENGINE (SUPPORT/RESISTANCE + CUM FLOW)
+# Logic: Day Cumulative Flow + OI Support/Resistance Location + 5m Candle Confirm
 # ==============================================================================
 import os
 import csv
-import json
 import time
 import threading
 import logging
-from collections import deque
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -24,35 +22,36 @@ IST = timezone(timedelta(hours=5, minutes=30))
 log = logging.getLogger("LIVE_INDICATOR_TRADING")
 
 SHADOW_JOURNAL_FILE = "live_journal/shadow_intel_trades.csv"
-SHADOW_TICK_LOG_FILE = "live_journal/shadow_cum_flow.csv"
 
 SHADOW_FIELDS = [
     "shadow_no", "date", "entry_time", "exit_time", "symbol", "strike", "side",
     "qty", "entry_ltp", "exit_ltp", "peak_ltp", "spot_entry", "spot_exit",
-    "support_oi", "resistance_oi", "atr_left", "intel_score", "bitmask_hex",
+    "support_oi", "resistance_oi", "atr_left", "cum_flow", "bitmask_hex",
     "exit_reason", "gross_pnl", "charges", "net_pnl", "cum_shadow_pnl"
 ]
 
 
 class LiveIndicatorTradingEngine:
     """
-    Independent Read-Only Market Microstructure, Cumulative Flow & Shadow P&L Tracker.
-    Evaluates:
-      1. Cumulative Price + OI Quadrant (Long Buildup / Short Covering / Unwinding)
-      2. Rolling Delta-PCR & OI Support / Resistance Walls
-      3. Intraday ADR / ATR Remaining Range (e.g., 24800 -> 25000 headroom)
-      4. Discounted IV / Greeks Strike Selector
-      5. Anti-Trap Guard (Low-Volume Spike, Option Divergence, Resistance Absorption)
-      6. Virtual Shadow Position Manager with Net P&L Calculation
+    Read-Only Institutional Microstructure & Shadow P&L Engine:
+      1. Accumulates Day-Long Cumulative Flow (Price Tick * Vol + Delta-PCR + OI Wall Shifts)
+         from 09:15 IST onwards (resets daily).
+      2. Enters CE ONLY when Spot is at/near OI Support Wall AND Cumulative Flow turns Bullish
+         with a 5m Bullish Candle Close.
+      3. Enters PE ONLY when Spot is at/near OI Resistance Wall AND Cumulative Flow turns Bearish
+         with a 5m Bearish Candle Close.
+      4. Blocks Mid-Range trades & Operator Hollow-Spike Traps.
     """
 
-    def __init__(self, entry_score_threshold: int = 72, exit_exhaustion_threshold: int = 42):
-        self.entry_threshold = entry_score_threshold
-        self.exit_threshold = exit_exhaustion_threshold
+    def __init__(self, zone_proximity_pct: float = 0.0035):
+        self.zone_proximity_pct = zone_proximity_pct  # 0.35% zone around OI Support / Resistance
         self.lock = threading.Lock()
 
-        # Rolling cumulative buffers per index (last ~25 mins at 8s loop = 180 samples)
-        self.flow_history = {}
+        # Full-day cumulative state per symbol (reset every morning)
+        self.active_date = {}
+        self.cum_flow = {}
+        self.cum_flow_ema_fast = {}
+        self.cum_flow_ema_slow = {}
         self.prev_spot = {}
         self.prev_pcr = {}
         self.prev_ce_wall_oi = {}
@@ -70,6 +69,7 @@ class LiveIndicatorTradingEngine:
         self.shadow_counter = 0
         self.shadow_day_pnl = 0.0
         self.last_shadow_exit_ts = {}
+        self.last_shadow_bar_ts = {}
         self._load_today_shadow_journal()
 
     def _load_today_shadow_journal(self):
@@ -113,11 +113,12 @@ class LiveIndicatorTradingEngine:
         return round(brokerage + stt + txn + stamp + sebi + gst, 2)
 
     def _extract_chain_metrics(self, spot: float, chain: list, step: int) -> dict:
-        """Finds OI Support/Resistance walls, Delta-PCR, IV skew & best discounted ATM/ITM strike."""
+        """Identifies strongest OI Support (Max PE OI), OI Resistance (Max CE OI), PCR & discounted ATM/ITM strike."""
+        base_strike = int(round(spot / step) * step)
         out = {
             "pcr": 1.0,
-            "sup_strike": round(spot / step) * step,
-            "res_strike": round(spot / step) * step,
+            "sup_strike": base_strike - step,
+            "res_strike": base_strike + step,
             "sup_pe_oi": 0.0,
             "res_ce_oi": 0.0,
             "best_ce": None,
@@ -149,14 +150,15 @@ class LiveIndicatorTradingEngine:
             tot_ce_oi += ce_oi
             tot_pe_oi += pe_oi
 
-            if strike <= spot + step and pe_oi > max_pe_oi:
-                max_pe_oi = pe_oi
-                sup_k = int(strike)
-            if strike >= spot - step and ce_oi > max_ce_oi:
-                max_ce_oi = ce_oi
-                res_k = int(strike)
+            # Focus OI walls within practical intraday range (+/- 6 strikes around spot)
+            if abs(strike - spot) <= (6 * step):
+                if strike <= spot + (0.5 * step) and pe_oi > max_pe_oi:
+                    max_pe_oi = pe_oi
+                    sup_k = int(strike)
+                if strike >= spot - (0.5 * step) and ce_oi > max_ce_oi:
+                    max_ce_oi = ce_oi
+                    res_k = int(strike)
 
-            # Near-ATM strike pool (within 2 strikes) for lowest-IV / discounted premium selection
             if abs(strike - spot) <= (2 * step):
                 ce_ltp = float(ce_mkt.get("ltp") or 0.0)
                 pe_ltp = float(pe_mkt.get("ltp") or 0.0)
@@ -169,15 +171,14 @@ class LiveIndicatorTradingEngine:
                 if pe_iv > 0:
                     ivs.append(pe_iv)
 
-                if ce_ltp >= 25.0 and ce.get("instrument_key"):
-                    # Lower IV per unit of Delta = better value / discounted option
-                    eff_cost = (ce_iv if ce_iv > 0 else 20.0) / max(ce_delta, 0.30)
+                if ce_ltp >= 30.0 and ce.get("instrument_key"):
+                    eff_cost = (ce_iv if ce_iv > 0 else 20.0) / max(ce_delta, 0.35)
                     ce_candidates.append((eff_cost, {
                         "strike": int(strike), "instrument_key": ce["instrument_key"],
                         "ltp": ce_ltp, "iv": ce_iv, "delta": ce_delta
                     }))
-                if pe_ltp >= 25.0 and pe.get("instrument_key"):
-                    eff_cost = (pe_iv if pe_iv > 0 else 20.0) / max(pe_delta, 0.30)
+                if pe_ltp >= 30.0 and pe.get("instrument_key"):
+                    eff_cost = (pe_iv if pe_iv > 0 else 20.0) / max(pe_delta, 0.35)
                     pe_candidates.append((eff_cost, {
                         "strike": int(strike), "instrument_key": pe["instrument_key"],
                         "ltp": pe_ltp, "iv": pe_iv, "delta": pe_delta
@@ -197,32 +198,27 @@ class LiveIndicatorTradingEngine:
             out["best_pe"] = pe_candidates[0][1]
         return out
 
-    def _detect_operator_trap(
-        self,
-        spot: float,
-        vwap: float,
-        vol_ratio: float,
-        pcr_delta: float,
-        ce_wall_oi_chg: float,
-        pe_wall_oi_chg: float,
-        res_strike: int,
-        sup_strike: int,
-        step: int,
-        direction: str,
-    ) -> tuple:
-        """Returns (is_trap: bool, trap_reason: str)."""
-        # 1. Hollow Low-Volume Spike Trap
-        dist_vwap_pct = abs(spot - vwap) / max(vwap, 1.0)
-        if dist_vwap_pct > 0.0030 and vol_ratio < 1.05:
-            return True, "TRAP_HOLLOW_SPIKE"
-
-        # 2. Resistance / Support Wall Absorption Trap (operator selling into breakout)
-        if direction == "BULL" and abs(res_strike - spot) <= (0.5 * step) and ce_wall_oi_chg > 0 and pcr_delta < -0.01:
-            return True, "TRAP_RES_WALL_SELL"
-        if direction == "BEAR" and abs(spot - sup_strike) <= (0.5 * step) and pe_wall_oi_chg > 0 and pcr_delta > 0.01:
-            return True, "TRAP_SUP_WALL_BUY"
-
-        return False, ""
+    def _get_latest_closed_5m_candle(self, df_1m: pd.DataFrame) -> dict:
+        """Builds the most recently completed 5m candle from 1m data for clean confirmation."""
+        if df_1m is None or len(df_1m) < 6:
+            return {}
+        tmp = df_1m.copy().set_index("timestamp")
+        df_5m = tmp.resample("5min").agg({
+            "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"
+        }).dropna().reset_index()
+        if len(df_5m) < 2:
+            return {}
+        bar = df_5m.iloc[-2]  # Strictly completed 5m bar
+        o_p, h_p, l_p, c_p = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
+        rng = max(h_p - l_p, 1e-6)
+        lower_wick = min(o_p, c_p) - l_p
+        upper_wick = h_p - max(o_p, c_p)
+        return {
+            "bar_ts": str(bar["timestamp"]),
+            "open": o_p, "high": h_p, "low": l_p, "close": c_p,
+            "is_bull_bar": (c_p > o_p) or ((lower_wick / rng) >= 0.45 and c_p >= (l_p + 0.55 * rng)),
+            "is_bear_bar": (c_p < o_p) or ((upper_wick / rng) >= 0.45 and c_p <= (h_p - 0.55 * rng)),
+        }
 
     def evaluate_and_track(
         self,
@@ -238,20 +234,18 @@ class LiveIndicatorTradingEngine:
         apex_score: int,
         now_ist: datetime,
     ) -> dict:
-        """
-        Main hook called from live_engine.py on each index cycle.
-        Computes cumulative flow, updates shadow positions, and returns live intel summary.
-        """
         try:
             if spot <= 0:
                 return {}
 
             today_s = now_ist.strftime("%Y-%m-%d")
-            hhmm = now_ist.strftime("%H:%M")
-
-            # Track intraday ADR / Day Range
-            if self.day_open_spot.get(idx, (None, 0))[0] != today_s:
-                self.day_open_spot[idx] = (today_s, spot)
+            # Daily reset at market open
+            if self.active_date.get(idx) != today_s:
+                self.active_date[idx] = today_s
+                self.cum_flow[idx] = 0.0
+                self.cum_flow_ema_fast[idx] = 0.0
+                self.cum_flow_ema_slow[idx] = 0.0
+                self.day_open_spot[idx] = spot
                 self.day_high_spot[idx] = spot
                 self.day_low_spot[idx] = spot
             else:
@@ -259,11 +253,9 @@ class LiveIndicatorTradingEngine:
                 self.day_low_spot[idx] = min(self.day_low_spot.get(idx, spot), spot)
 
             day_range_used = round(self.day_high_spot[idx] - self.day_low_spot[idx], 1)
-            # Estimate full-day expected range from 1m ATR (approx 16x 1m ATR for NSE indices)
             est_daily_adr = max(round(atr_1m * 16.0, 1), round(spot * 0.0065, 1))
             adr_left = max(0.0, round(est_daily_adr - day_range_used, 1))
 
-            # Option chain walls, Delta-PCR & discounted strike selection
             cm = self._extract_chain_metrics(spot, chain, step)
             pcr_now = cm["pcr"]
             prev_p = self.prev_pcr.get(idx, pcr_now)
@@ -275,103 +267,104 @@ class LiveIndicatorTradingEngine:
             self.prev_ce_wall_oi[idx] = cm["res_ce_oi"]
             self.prev_pe_wall_oi[idx] = cm["sup_pe_oi"]
 
-            # Cumulative Tick Smoothing (suppresses single-tick noise)
+            # 1. ACCUMULATE DAY-LONG CUMULATIVE FLOW (09:15 -> NOW)
             last_sp = self.prev_spot.get(idx, spot)
             tick_dir = 1 if spot > last_sp else (-1 if spot < last_sp else 0)
             self.prev_spot[idx] = spot
 
-            hist = self.flow_history.setdefault(idx, deque(maxlen=150))
-            # Signed tick pressure combines price tick direction + PCR shift + OI wall shift
-            tick_pressure = (tick_dir * vol_ratio) + (pcr_delta * 25.0) + (1.0 if ce_wall_chg < 0 else 0.0) - (1.0 if pe_wall_chg < 0 else 0.0)
-            hist.append(tick_pressure)
-            cum_flow = round(float(np.sum(hist)), 2)
-            ema_flow = round(float(pd.Series(list(hist)).ewm(span=12, adjust=False).mean().iloc[-1]), 2)
+            tick_delta = (
+                (tick_dir * max(vol_ratio, 0.5))
+                + (pcr_delta * 30.0)
+                + (1.5 if ce_wall_chg < 0 else (-0.5 if ce_wall_chg > 0 else 0.0))
+                + (1.5 if pe_wall_chg > 0 else (-1.5 if pe_wall_chg < 0 else 0.0))
+            )
+            new_cum = round(self.cum_flow.get(idx, 0.0) + tick_delta, 2)
+            self.cum_flow[idx] = new_cum
 
-            # Quadrant classification (Price vs VWAP + Cumulative Flow)
-            above_vwap = spot > vwap
-            if above_vwap and cum_flow > 0 and ce_wall_chg <= 0:
-                quadrant = "SHORT_COVERING"
-            elif above_vwap and cum_flow > 0:
-                quadrant = "LONG_BUILDUP"
-            elif not above_vwap and cum_flow < 0 and pe_wall_chg <= 0:
-                quadrant = "LONG_UNWINDING"
-            elif not above_vwap and cum_flow < 0:
-                quadrant = "SHORT_BUILDUP"
+            # Smooth fast (alpha=0.18) vs slow (alpha=0.04) cumulative trend so single-tick noise is ignored
+            fast_prev = self.cum_flow_ema_fast.get(idx, new_cum)
+            slow_prev = self.cum_flow_ema_slow.get(idx, new_cum)
+            fast_ema = round((0.18 * new_cum) + (0.82 * fast_prev), 2)
+            slow_ema = round((0.04 * new_cum) + (0.96 * slow_prev), 2)
+            self.cum_flow_ema_fast[idx] = fast_ema
+            self.cum_flow_ema_slow[idx] = slow_ema
+
+            cum_slope_bull = (fast_ema > slow_ema + 0.8) and (pcr_delta >= -0.002)
+            cum_slope_bear = (fast_ema < slow_ema - 0.8) and (pcr_delta <= 0.002)
+
+            # 2. CHECK LOCATION PROXIMITY TO OI SUPPORT OR OI RESISTANCE
+            sup_strike = cm["sup_strike"]
+            res_strike = cm["res_strike"]
+            dist_to_sup_pct = abs(spot - sup_strike) / max(spot, 1.0)
+            dist_to_res_pct = abs(res_strike - spot) / max(spot, 1.0)
+
+            near_support = (dist_to_sup_pct <= self.zone_proximity_pct) or (spot <= sup_strike + (0.5 * step) and spot >= sup_strike - step)
+            near_resistance = (dist_to_res_pct <= self.zone_proximity_pct) or (spot >= res_strike - (0.5 * step) and spot <= res_strike + step)
+
+            # Operator Trap Guard
+            is_hollow_spike = (abs(spot - vwap) / max(vwap, 1.0) > 0.0035) and (vol_ratio < 1.0)
+
+            # Quadrant Label
+            if spot > vwap and cum_slope_bull:
+                quadrant = "ACCUM_BULL"
+            elif spot < vwap and cum_slope_bull:
+                quadrant = "SUP_ACCUM_DIV"  # Price low/gap-down, but cumulative flow turning bullish!
+            elif spot < vwap and cum_slope_bear:
+                quadrant = "DIST_BEAR"
+            elif spot > vwap and cum_slope_bear:
+                quadrant = "RES_DIST_DIV"   # Price high at resistance, but cumulative selling started!
             else:
-                quadrant = "NEUTRAL_CHOP"
+                quadrant = "MID_RANGE_WAIT"
 
-            # Gap-Down / Gap-Up Recovery Detection
-            open_sp = self.day_open_spot[idx][1]
-            recovery_tag = ""
-            if spot < open_sp and above_vwap and ema_flow > 0.5 and pcr_delta >= 0:
-                recovery_tag = "GAP_DOWN_RECOVERY"
-            elif spot > open_sp and not above_vwap and ema_flow < -0.5 and pcr_delta <= 0:
-                recovery_tag = "GAP_UP_REVERSAL"
-
-            # Composite Bull / Bear Intelligence Score (0 = Extreme Bear, 50 = Neutral, 100 = Extreme Bull)
-            score = 50
-            score += 12 if above_vwap else -12
-            score += 10 if ema_flow > 0.4 else (-10 if ema_flow < -0.4 else 0)
-            score += 8 if pcr_delta > 0.002 else (-8 if pcr_delta < -0.002 else 0)
-            score += 7 if ce_wall_chg < 0 else (-5 if ce_wall_chg > 0 and abs(cm["res_strike"] - spot) <= step else 0)
-            score += 7 if pe_wall_chg > 0 else (-7 if pe_wall_chg < 0 else 0)
-            score += int(round((apex_score - 50) * 0.25))
-            score = max(0, min(100, score))
-
-            raw_dir = "BULL" if score >= self.entry_threshold else ("BEAR" if score <= (100 - self.entry_threshold) else "NEUTRAL")
-            is_trap, trap_reason = (False, "")
-            if raw_dir in ("BULL", "BEAR"):
-                is_trap, trap_reason = self._detect_operator_trap(
-                    spot, vwap, vol_ratio, pcr_delta, ce_wall_chg, pe_wall_chg,
-                    cm["res_strike"], cm["sup_strike"], step, raw_dir
-                )
+            bar_5m = self._get_latest_closed_5m_candle(df_1m)
 
             bitmask_hex = "0x00"
             if HAS_BITMASK:
                 try:
-                    bm = SignalBitmask()
                     bm_val = (
-                        (1 if above_vwap else 0)
-                        | ((1 if ema_flow > 0 else 0) << 1)
-                        | ((1 if pcr_delta > 0 else 0) << 2)
-                        | ((1 if adr_left > (est_daily_adr * 0.25) else 0) << 3)
-                        | ((1 if is_trap else 0) << 4)
+                        (1 if near_support else 0)
+                        | ((1 if near_resistance else 0) << 1)
+                        | ((1 if cum_slope_bull else 0) << 2)
+                        | ((1 if cum_slope_bear else 0) << 3)
+                        | ((1 if is_hollow_spike else 0) << 4)
                     )
                     bitmask_hex = hex(bm_val)
                 except Exception:
                     pass
 
-            # Manage existing Shadow Position or open a new Virtual Shadow Trade
+            # Manage Shadow Position strictly on Support-Bull -> CE and Resistance-Bear -> PE
             self._manage_shadow_position(
-                idx=idx, spot=spot, chain=chain, score=score, is_trap=is_trap,
-                trap_reason=trap_reason, cm=cm, lot_size=lot_size,
-                adr_left=adr_left, bitmask_hex=bitmask_hex, now_ist=now_ist
+                idx=idx, spot=spot, chain=chain, cm=cm, lot_size=lot_size,
+                near_support=near_support, near_resistance=near_resistance,
+                cum_slope_bull=cum_slope_bull, cum_slope_bear=cum_slope_bear,
+                is_hollow_spike=is_hollow_spike, bar_5m=bar_5m,
+                adr_left=adr_left, cum_flow_val=new_cum, bitmask_hex=bitmask_hex,
+                now_ist=now_ist,
             )
 
-            if is_trap:
-                verdict_lbl = f"⚠️ {trap_reason}"
-            elif recovery_tag:
-                verdict_lbl = f"🔄 {recovery_tag} ({score})"
-            elif raw_dir == "BULL":
-                verdict_lbl = f"🟢 BULL ({score})"
-            elif raw_dir == "BEAR":
-                verdict_lbl = f"🔴 BEAR ({score})"
+            if is_hollow_spike:
+                verdict_lbl = "⚠️ TRAP_SPIKE"
+            elif near_support and cum_slope_bull:
+                verdict_lbl = f"🟢 BUY_ZONE @Sup {sup_strike}"
+            elif near_resistance and cum_slope_bear:
+                verdict_lbl = f"🔴 SELL_ZONE @Res {res_strike}"
+            elif near_support:
+                verdict_lbl = f"🟡 AT_SUP {sup_strike} (Wait Flow)"
+            elif near_resistance:
+                verdict_lbl = f"🟡 AT_RES {res_strike} (Wait Flow)"
             else:
-                verdict_lbl = f"⚪ NEUT ({score})"
+                flow_dir = "↑" if cum_slope_bull else ("↓" if cum_slope_bear else "→")
+                verdict_lbl = f"⚪ MID (CumFlow {new_cum:+.0f}{flow_dir})"
 
             intel_summary = {
                 "idx": idx,
                 "verdict": verdict_lbl,
-                "score": score,
                 "quadrant": quadrant,
-                "sup": cm["sup_strike"],
-                "res": cm["res_strike"],
+                "sup": sup_strike,
+                "res": res_strike,
                 "adr_left": int(round(adr_left)),
                 "pcr": round(pcr_now, 2),
-                "pcr_arrow": "↑" if pcr_delta > 0 else ("↓" if pcr_delta < 0 else "→"),
-                "iv": cm["avg_iv"],
-                "cum_flow": cum_flow,
-                "is_trap": is_trap,
+                "cum_flow": new_cum,
             }
             self.latest_intel[idx] = intel_summary
             return intel_summary
@@ -392,12 +385,16 @@ class LiveIndicatorTradingEngine:
         idx: str,
         spot: float,
         chain: list,
-        score: int,
-        is_trap: bool,
-        trap_reason: str,
         cm: dict,
         lot_size: int,
+        near_support: bool,
+        near_resistance: bool,
+        cum_slope_bull: bool,
+        cum_slope_bear: bool,
+        is_hollow_spike: bool,
+        bar_5m: dict,
         adr_left: float,
+        cum_flow_val: float,
         bitmask_hex: str,
         now_ist: datetime,
     ):
@@ -405,11 +402,10 @@ class LiveIndicatorTradingEngine:
         with self.lock:
             spos = self.shadow_positions.get(idx)
 
-        # 1. Monitor active virtual position
+        # 1. MONITOR EXISTING SHADOW POSITION (Target at Opposite Wall / +45% Opt / -22% SL / Exhaustion)
         if spos is not None:
             curr_ltp = self._find_option_ltp_in_chain(chain, spos["instrument_key"])
             if curr_ltp <= 0:
-                # Fallback delta approximation if chain tick temporarily missing
                 sp_diff = (spot - spos["last_spot"]) if spos["side"] == "CE" else (spos["last_spot"] - spot)
                 curr_ltp = max(1.0, round(spos["last_ltp"] + sp_diff * spos["delta"], 2))
             spos["last_ltp"] = curr_ltp
@@ -417,18 +413,21 @@ class LiveIndicatorTradingEngine:
             spos["peak_ltp"] = max(spos["peak_ltp"], curr_ltp)
 
             gain_pct = (curr_ltp - spos["entry_ltp"]) / max(spos["entry_ltp"], 1.0)
+            peak_gain_pct = (spos["peak_ltp"] - spos["entry_ltp"]) / max(spos["entry_ltp"], 1.0)
             exit_reason = None
 
             if hhmm >= "15:15":
                 exit_reason = "SHADOW_EOD_1515"
-            elif gain_pct <= -0.25:
-                exit_reason = "SHADOW_SL_-25%"
-            elif gain_pct >= 0.50:
-                exit_reason = "SHADOW_TGT_+50%"
-            elif spos["side"] == "CE" and (score <= self.exit_threshold or spot >= cm["res_strike"]):
-                exit_reason = "EXHAUSTION_AT_RES" if spot >= cm["res_strike"] else "BULL_FLOW_REVERSED"
-            elif spos["side"] == "PE" and (score >= (100 - self.exit_threshold) or spot <= cm["sup_strike"]):
-                exit_reason = "EXHAUSTION_AT_SUP" if spot <= cm["sup_strike"] else "BEAR_FLOW_REVERSED"
+            elif gain_pct <= -0.22:
+                exit_reason = "SHADOW_SL_-22%"
+            elif peak_gain_pct >= 0.25 and gain_pct <= 0.03:
+                exit_reason = "SHADOW_C2C_LOCK"
+            elif gain_pct >= 0.45:
+                exit_reason = "SHADOW_TGT_+45%"
+            elif spos["side"] == "CE" and near_resistance and cum_slope_bear:
+                exit_reason = "REACHED_RES_SELLING_START"
+            elif spos["side"] == "PE" and near_support and cum_slope_bull:
+                exit_reason = "REACHED_SUP_BUYING_START"
 
             if exit_reason:
                 with self.lock:
@@ -457,7 +456,7 @@ class LiveIndicatorTradingEngine:
                     "support_oi": cm["sup_strike"],
                     "resistance_oi": cm["res_strike"],
                     "atr_left": adr_left,
-                    "intel_score": score,
+                    "cum_flow": cum_flow_val,
                     "bitmask_hex": bitmask_hex,
                     "exit_reason": exit_reason,
                     "gross_pnl": gross,
@@ -469,21 +468,29 @@ class LiveIndicatorTradingEngine:
                 self._record_shadow_trade(row)
             return
 
-        # 2. Check new Virtual Shadow Entry (only during 09:20 - 14:55, non-trap, sufficient ADR headroom)
-        if not ("09:20" <= hhmm <= "14:55") or is_trap or adr_left < 35.0:
+        # 2. NEW SHADOW ENTRY: STRICTLY AT SUPPORT (BULL) OR RESISTANCE (BEAR) + 5M CANDLE CONFIRMATION
+        if not ("09:20" <= hhmm <= "14:55") or is_hollow_spike or not bar_5m:
             return
-        if (time.time() - self.last_shadow_exit_ts.get(idx, 0.0)) < 180:
+        # 15-minute cooldown between shadow trades on the same index to eliminate churn
+        if (time.time() - self.last_shadow_exit_ts.get(idx, 0.0)) < 900:
             return
+        # Only evaluate once per completed 5m candle
+        bar_ts = bar_5m.get("bar_ts", "")
+        if not bar_ts or self.last_shadow_bar_ts.get(idx) == bar_ts:
+            return
+        self.last_shadow_bar_ts[idx] = bar_ts
 
         chosen_opt, side = None, None
-        if score >= self.entry_threshold and cm.get("best_ce") and spot < cm["res_strike"]:
+        # BUY CE ONLY near Support + Bullish Cumulative Flow + 5m Bullish Candle Close
+        if near_support and cum_slope_bull and bar_5m.get("is_bull_bar") and cm.get("best_ce"):
             chosen_opt = cm["best_ce"]
             side = "CE"
-        elif score <= (100 - self.entry_threshold) and cm.get("best_pe") and spot > cm["sup_strike"]:
+        # BUY PE ONLY near Resistance + Bearish Cumulative Flow + 5m Bearish Candle Close
+        elif near_resistance and cum_slope_bear and bar_5m.get("is_bear_bar") and cm.get("best_pe"):
             chosen_opt = cm["best_pe"]
             side = "PE"
 
-        if chosen_opt and chosen_opt["ltp"] >= 25.0:
+        if chosen_opt and chosen_opt["ltp"] >= 30.0:
             with self.lock:
                 self.shadow_positions[idx] = {
                     "symbol": idx,
@@ -501,7 +508,6 @@ class LiveIndicatorTradingEngine:
                 }
 
     def get_telegram_dashboard_lines(self) -> list:
-        """Formats Shadow Intel & Virtual P&L block for the Telegram pinned dashboard."""
         if not self.latest_intel:
             return []
         with self.lock:
@@ -518,7 +524,7 @@ class LiveIndicatorTradingEngine:
 
         lines = [
             "",
-            f"🧠 <b>SHADOW INTEL LAB (BIMAS + APEX • READ-ONLY)</b>",
+            f"🧠 <b>SHADOW INTEL LAB (SUP/RES + CUM FLOW • READ-ONLY)</b>",
             f"• Shadow Net P&amp;L: {icon} <b>₹{tot_shadow:+,.2f}</b> ({tot_t}T | {wr}% Win | Open: {len(open_snap)})",
         ]
         for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
