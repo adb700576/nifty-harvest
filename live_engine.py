@@ -72,9 +72,9 @@ DAILY_PORTFOLIO_LOSS_CAP = -3500.0
 _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
 
-# Session & Full-Day Prime Time Slots (IST) - Index 09:15-15:00 & MCX 09:00-23:00
+# Session & Prime Time Slots (IST) - Index Prime (09:15-10:00 & 14:00-15:00) & MCX (09:00-23:00)
 SESSION_MAX_RUNTIME_SEC = 20700
-INDEX_WINDOWS = (("09:15", "15:00"),)
+INDEX_WINDOWS = (("09:15", "10:00"), ("14:00", "15:00"))
 INDEX_EXIT_TIME = "15:15"
 
 MCX_WINDOWS = (("09:00", "23:00"),)
@@ -307,8 +307,12 @@ def _normalize_time_str(val) -> str:
                 return dt.strftime("%H:%M:%S")
         except Exception:
             pass
-    if len(s) == 5 and ":" in s:
-        return f"{s}:00"
+    if ":" in s:
+        parts = s.split(":")
+        hh = parts[0].strip().zfill(2)
+        mm = (parts[1].strip() if len(parts) > 1 else "00").zfill(2)
+        ss = (parts[2].strip() if len(parts) > 2 else "00").zfill(2)
+        return f"{hh}:{mm}:{ss}"[:8]
     return s[:8]
 
 
@@ -482,7 +486,7 @@ def update_journal_peak_in_csv(date_str: str, symbol: str, entry_time: str, cont
             if (
                 _normalize_date_str(r.get("date")) == date_str
                 and str(r.get("symbol", "")).strip().upper() == symbol
-                and _normalize_time_str(r.get("entry_time"))[:5] == entry_time[:5]
+                and _normalize_time_str(r.get("entry_time"))[:5] == _normalize_time_str(entry_time)[:5]
                 and str(r.get("contract", "")).strip() == str(contract).strip()
             ):
                 r["peak_price"] = round(new_peak, 2)
@@ -535,12 +539,14 @@ def restore_journal_from_google_sheet():
         for r in _read_journal_rows_safely(JOURNAL_FILE):
             d_str = _normalize_date_str(r.get("date"))
             sym = str(r.get("symbol", "")).strip().upper()
-            e_time = _normalize_time_str(r.get("entry_time"))[:5]
+            e_time = _normalize_time_str(r.get("entry_time"))
             contract = str(r.get("contract", "")).strip()
-            key = (d_str, sym, e_time, contract)
+            key = (d_str, sym, e_time[:5], contract)
+            if key in seen_keys:
+                continue
             seen_keys.add(key)
             r["date"] = d_str
-            r["entry_time"] = _normalize_time_str(r.get("entry_time"))
+            r["entry_time"] = e_time
             r["exit_time"] = _normalize_time_str(r.get("exit_time"))
             if not r.get("code_version"):
                 r["code_version"] = "LEGACY"
@@ -1335,7 +1341,7 @@ class FiveMinVwapReversalStrategy:
                 bar_buf = calc_pct_buffer(close_px, tick_size)
                 bar_after_entry = True
                 if open_pos_entry_time:
-                    bar_after_entry = bar_hhmm > open_pos_entry_time[:5]
+                    bar_after_entry = bar_hhmm > _normalize_time_str(open_pos_entry_time)[:5]
                 decisive_opp_close = (
                     (open_pos_side == "CE" and close_px <= vwap_px - (1.5 * bar_buf))
                     or (open_pos_side == "PE" and close_px >= vwap_px + (1.5 * bar_buf))
@@ -1541,7 +1547,7 @@ class FifteenMinMcxVwapSentimentStrategy:
                 bar_buf = calc_pct_buffer(close_px, tick_size)
                 bar_after_entry = True
                 if open_pos_entry_time:
-                    bar_after_entry = bar_hhmm > open_pos_entry_time[:5]
+                    bar_after_entry = bar_hhmm > _normalize_time_str(open_pos_entry_time)[:5]
                 decisive_opp_close = (
                     (open_pos_side == "CE" and close_px <= vwap_px - (1.5 * bar_buf) and sent_now == -1)
                     or (open_pos_side == "PE" and close_px >= vwap_px + (1.5 * bar_buf) and sent_now == 1)
@@ -2118,7 +2124,7 @@ class IntradayV3Engine:
 
     def _check_historical_1m_breach_while_offline(self, pos: dict, today_str: str) -> tuple:
         sp_key = pos.get("spot_key", "")
-        entry_t_str = str(pos.get("entry_time", "")).strip()
+        entry_t_str = _normalize_time_str(pos.get("entry_time", ""))
         if not sp_key or not entry_t_str:
             return None, None
         try:
@@ -2633,7 +2639,7 @@ class IntradayV3Engine:
             else:
                 lines.append("<i>No closed trades yet today.</i>")
 
-            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m SPOT VWAP • 1 LOT • 09:15-15:00)</b>"])
+            lines.extend(["", f"📡 <b>INDICES SPOT LIVE (5m SPOT VWAP • 1 LOT • 09:15-10:00 &amp; 14:00-15:00)</b>"])
             for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
                 s = self.last_summaries.get(idx)
                 if s:
@@ -2819,7 +2825,7 @@ class IntradayV3Engine:
         exit_time_str = now_ist.strftime("%H:%M:%S")
         journal_entry = {
             "trade_no": pos["trade_no"], "date": now_ist.strftime("%Y-%m-%d"),
-            "entry_time": pos.get("entry_time", ""), "exit_time": exit_time_str,
+            "entry_time": _normalize_time_str(pos.get("entry_time", "")), "exit_time": exit_time_str,
             "symbol": idx, "contract": str(pos["strike"]), "side": pos["display_side"],
             "qty": pos["qty"], "pnl_units": int(eff_units),
             "entry_price": pos["entry_price"], "exit_price": fill_exit,
@@ -2927,7 +2933,7 @@ class IntradayV3Engine:
                 self.vwap_maru_5m.pending_entry[idx] = None
             with self.pos_lock:
                 open_cnt = sum(1 for p in self.active_positions.values() if p["symbol"] == idx)
-            slot_txt = "09:00-23:00" if is_mcx else "09:15-15:00"
+            slot_txt = "09:00-23:00" if is_mcx else "09:15-10:00|14:00-15:00"
             st_lbl = f"ACTIVE({open_cnt}) | SLOT {slot_txt}" if open_cnt > 0 else f"SLOT {slot_txt}"
             return {
                 "idx": idx, "is_mcx": is_mcx,
@@ -3299,11 +3305,11 @@ class IntradayV3Engine:
 
         cb_txt = "ON" if ENABLE_CIRCUIT_BREAKERS else "OFF (FREE-HAND)"
         notify(
-            f"🌅 <b>{ENGINE_VERSION} • ONLINE (STRICT 1-LOT • FREE-HAND)</b>\n"
+            f"🌅 <b>{ENGINE_VERSION} • ONLINE (STRICT 1-LOT • PRIME WINDOWS)</b>\n"
             f"────────────────────────────\n"
             f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Sizing:</b> <code>1 Lot (Index &amp; MCX Mini)</code> | <b>CB:</b> <code>{cb_txt}</code>\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⏰ <b>Index Slot (5m):</b> <code>09:15-15:00 IST</code> (1 Lot | +65% Lock | 4-Rule Fuel Trail)\n"
+            f"⏰ <b>Index Slots (5m):</b> <code>09:15-10:00 &amp; 14:00-15:00 IST</code> (1 Lot | +65% Lock | 4-Rule Fuel Trail)\n"
             f"🛢️ <b>MCX Mini (15m):</b> <code>09:00-23:00 IST</code> (1 Mini Lot | VWAP Cross ARM → Rej → Breakout)"
         )
         self.dashboard_msg_id = None
