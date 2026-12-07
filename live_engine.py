@@ -32,6 +32,12 @@ try:
 except ImportError:
     HAS_MICRO_ENGINE = False
 
+try:
+    from liveindicator_trading import LiveIndicatorTradingEngine
+    HAS_LIVE_INTEL = True
+except ImportError:
+    HAS_LIVE_INTEL = False
+
 # ==============================================================================
 # 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (STRICT 1-LOT MODE)
 # ==============================================================================
@@ -1563,10 +1569,6 @@ class FifteenMinMcxVwapSentimentStrategy:
 
 
 # ==============================================================================
-# 5. ORDER EXECUTION (STRICT 1 LOT + TRUE AVERAGE FILL PRICE VERIFICATION)
-# ==============================================================================
-
-# ==============================================================================
 # 5. ORDER EXECUTION (FAIL-CLOSED FILL RECONCILIATION)
 # ==============================================================================
 UNRESOLVED_ORDERS_FILE = "live_journal/unresolved_orders.json"
@@ -1799,6 +1801,7 @@ class IntradayV3Engine:
         self.pcr_history = {idx: deque(maxlen=6) for idx in INDICES}
 
         self.micro = LiveMicrostructureEngine(access_token=UPSTOX_ACCESS_TOKEN, min_score=0) if HAS_MICRO_ENGINE else None
+        self.live_intel = LiveIndicatorTradingEngine() if HAS_LIVE_INTEL else None
         self.daily_sl_counts = {idx: 0 for idx in INDICES}
 
         self.last_exit_ts = {}
@@ -2649,6 +2652,9 @@ class IntradayV3Engine:
             lines.extend(["", f"📊 <b>PERFORMANCE SUMMARY (NET ₹)</b>"])
             lines.extend(self.get_performance_summary_lines(now_ist, live_mtm))
 
+            if self.live_intel is not None:
+                lines.extend(self.live_intel.get_telegram_dashboard_lines())
+
             new_msg_id = upsert_telegram_dashboard("\n".join(lines), self.dashboard_msg_id)
             if new_msg_id and new_msg_id != self.dashboard_msg_id:
                 self.dashboard_msg_id = new_msg_id
@@ -2868,11 +2874,14 @@ class IntradayV3Engine:
         atr14_1m = max(float(curr_1m["atr14"]), cfg.get("tick_size", 0.05) * 2)
         vol_ratio_1m = float(curr_1m["vol_ratio"])
 
+        apex_live_score = 50
         if self.micro is not None:
             try:
                 self.micro.on_tick(idx, spot_now, volume=float(curr_1m["volume"]), oi=float(curr_1m["oi"]), ts_sec=now_ist.timestamp())
+                v_probe = self.micro.evaluate_signal(idx, "CE", spot_now, atr14_1m)
+                apex_live_score = int(v_probe.get("score", 50))
             except Exception:
-                pass
+                apex_live_score = 50
 
         chain, active_expiry, is_today_exp = [], "", False
         pcr = 0.0
@@ -2880,6 +2889,20 @@ class IntradayV3Engine:
             active_expiry, is_today_exp = self.get_smart_expiry(idx, now_ist)
             chain = fetch_option_chain(cfg["spot_key"], active_expiry)
             pcr = self.analyze_pcr(idx, chain)
+            if self.live_intel is not None:
+                self.live_intel.evaluate_and_track(
+                    idx=idx,
+                    spot=spot_now,
+                    vwap=vwap_1m,
+                    atr_1m=atr14_1m,
+                    vol_ratio=vol_ratio_1m,
+                    df_1m=df_1m,
+                    chain=chain,
+                    lot_size=int(cfg.get("lot_size", 1)),
+                    step=int(cfg.get("step", 50)),
+                    apex_score=apex_live_score,
+                    now_ist=now_ist,
+                )
 
         warmup_df = self.mcx_warmup_15m.get(idx) if is_mcx else None
         df_tf = build_resampled_tf_df(df_1m, tf_mins=tf_mins, warmup_df=warmup_df, with_1h_sentiment=is_mcx)
