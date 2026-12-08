@@ -1,14 +1,14 @@
 {
-  "brain_version": "v2026.12.01.2335",
-  "target_session_date": "2026-12-02",
+  "brain_version": "v2026.12.08.2335",
+  "target_session_date": "2026-12-09",
   "is_expiry_day": false,
   "driver_gear": 1,
   "capital_per_trade": 25000.0,
   "mcx_capital_per_trade": 150000.0,
   "max_daily_loss_inr": 3750.0,
-  "index_max_risk_inr": 1062.5,
-  "mcx_max_risk_inr": 3187.5,
-  "min_fuel_score": 46.0,
+  "index_max_risk_inr": 1125.0,
+  "mcx_max_risk_inr": 3375.0,
+  "min_fuel_score": 48.0,
   "expiry_slope_fuel_score": 33.0,
   "expiry_slope_start": "13:45",
   "expiry_slope_end": "14:45",
@@ -35,8 +35,8 @@
   "bearish_pcr_max": 0.85,
   "symbol_overrides": {
     "SILVER": {
-      "min_fuel": 45.0,
-      "cooldown": false
+      "min_fuel": 48.0,
+      "cooldown": true
     },
     "GOLD": {
       "min_fuel": 48.0,
@@ -47,7 +47,7 @@
       "cooldown": false
     },
     "NIFTY": {
-      "min_fuel": 44.0,
+      "min_fuel": 43.0,
       "cooldown": false
     },
     "MIDCPNIFTY": {
@@ -75,7 +75,7 @@
       "cooldown": true
     }
   },
-  "last_lesson": "SHIELD TRIGGERED -> Gear 2->1 | Risk & Fuel tightened (Day \u20b9-20641) | MIDCPNIFTY Cooldown (Fuel 47.0+) | COPPER Cooldown (Fuel 49.0+) | FINNIFTY Cooldown (Fuel 49.0+)",
+  "last_lesson": "Drawdown Shield -> Downshift Gear 1 (PF 0.25) | SILVER Cooldown (Fuel 48.0+)",
   "sl_buffer_mult": 0.12,
   "last_tuned": "2026-11-21 16:52 IST",
   "event_mode": false,
