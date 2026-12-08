@@ -1,9 +1,11 @@
 # ==============================================================================
-# LIVE INDICATOR TRADING & SHADOW VIRTUAL P&L ENGINE (SUPPORT/RESISTANCE + CUM FLOW)
+# LIVE INDICATOR TRADING & SHADOW VIRTUAL P&L ENGINE (APEX 16 • SUP/RES + CUM FLOW)
 # Logic: Day Cumulative Flow + OI Support/Resistance Location + 5m Candle Confirm
+# Features: Dedicated 2nd Pinned Telegram Dashboard + Entry/Exit Alerts + Handover Persistence
 # ==============================================================================
 import os
 import csv
+import json
 import time
 import threading
 import logging
@@ -11,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
+import requests
 
 try:
     from bitmask_core import SignalBitmask
@@ -22,30 +25,41 @@ IST = timezone(timedelta(hours=5, minutes=30))
 log = logging.getLogger("LIVE_INDICATOR_TRADING")
 
 SHADOW_JOURNAL_FILE = "live_journal/shadow_intel_trades.csv"
+SHADOW_STATE_FILE = "live_journal/shadow_state.json"
+SHADOW_DASHBOARD_FILE = "live_journal/shadow_dashboard_state.json"
+
+SHADOW_SL_PCT = 0.22         # -22% Option SL
+SHADOW_C2C_ARM_PCT = 0.25    # +25% Option Peak arms Cost-to-Cost Lock (+3%)
+SHADOW_C2C_LOCK_PCT = 0.03
+SHADOW_TGT_PCT = 0.45        # +45% Option Target
 
 SHADOW_FIELDS = [
     "shadow_no", "date", "entry_time", "exit_time", "symbol", "strike", "side",
-    "qty", "entry_ltp", "exit_ltp", "peak_ltp", "spot_entry", "spot_exit",
-    "support_oi", "resistance_oi", "atr_left", "cum_flow", "bitmask_hex",
-    "exit_reason", "gross_pnl", "charges", "net_pnl", "cum_shadow_pnl"
+    "qty", "entry_ltp", "exit_ltp", "peak_ltp", "sl_ltp", "tgt_ltp",
+    "spot_entry", "spot_exit", "support_oi", "resistance_oi", "atr_left",
+    "cum_flow", "bitmask_hex", "exit_reason", "gross_pnl", "charges", "net_pnl", "cum_shadow_pnl"
 ]
 
 
 class LiveIndicatorTradingEngine:
     """
-    Read-Only Institutional Microstructure & Shadow P&L Engine:
+    Read-Only Institutional Microstructure & Shadow P&L Engine (APEX 16):
       1. Accumulates Day-Long Cumulative Flow (Price Tick * Vol + Delta-PCR + OI Wall Shifts)
-         from 09:15 IST onwards (resets daily).
+         from 09:15 IST onwards (resets daily, persisted across session handovers).
       2. Enters CE ONLY when Spot is at/near OI Support Wall AND Cumulative Flow turns Bullish
          with a 5m Bullish Candle Close.
       3. Enters PE ONLY when Spot is at/near OI Resistance Wall AND Cumulative Flow turns Bearish
          with a 5m Bearish Candle Close.
-      4. Blocks Mid-Range trades & Operator Hollow-Spike Traps.
+      4. Maintains its own dedicated 2nd Pinned Telegram Dashboard + Entry/Exit Alerts.
     """
 
     def __init__(self, zone_proximity_pct: float = 0.0035):
         self.zone_proximity_pct = zone_proximity_pct  # 0.35% zone around OI Support / Resistance
         self.lock = threading.Lock()
+        self.dash_lock = threading.Lock()
+
+        self.bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        self.chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
         # Full-day cumulative state per symbol (reset every morning)
         self.active_date = {}
@@ -60,7 +74,7 @@ class LiveIndicatorTradingEngine:
         self.day_high_spot = {}
         self.day_low_spot = {}
 
-        # Latest live summary per symbol for Telegram Dashboard
+        # Latest live summary per symbol for 2nd Pinned Telegram Dashboard
         self.latest_intel = {}
 
         # Shadow virtual positions & closed shadow trades
@@ -68,9 +82,160 @@ class LiveIndicatorTradingEngine:
         self.shadow_closed = []
         self.shadow_counter = 0
         self.shadow_day_pnl = 0.0
+        self.shadow_peak_pnl = 0.0
         self.last_shadow_exit_ts = {}
         self.last_shadow_bar_ts = {}
+
+        self.shadow_dash_msg_id = self._load_shadow_dashboard_id()
+        self.dash_pulse = False
+        self.last_dash_render_ts = 0.0
+
         self._load_today_shadow_journal()
+        self._load_persistent_shadow_state()
+
+    def _is_overnight_dead_hours(self, now_ist: datetime) -> bool:
+        hhmm = now_ist.strftime("%H:%M")
+        return hhmm >= "23:36" or hhmm < "08:30"
+
+    def _send_telegram_alert(self, msg: str, silent: bool = False):
+        if self._is_overnight_dead_hours(datetime.now(IST)) or not self.bot_token or not self.chat_id:
+            return
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        payload = {
+            "chat_id": self.chat_id,
+            "text": msg,
+            "parse_mode": "HTML",
+            "disable_notification": silent,
+        }
+        try:
+            requests.post(url, json=payload, timeout=8)
+        except Exception as e:
+            log.warning(f"[SHADOW TELEGRAM] Alert error: {e}")
+
+    def _load_shadow_dashboard_id(self):
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        if os.path.isfile(SHADOW_DASHBOARD_FILE):
+            try:
+                with open(SHADOW_DASHBOARD_FILE, "r", encoding="utf-8") as f:
+                    st = json.load(f)
+                if st.get("date") == today_str and st.get("message_id"):
+                    return int(st["message_id"])
+            except Exception:
+                pass
+        return None
+
+    def _save_shadow_dashboard_id(self, msg_id: int):
+        if not msg_id:
+            return
+        os.makedirs(os.path.dirname(SHADOW_DASHBOARD_FILE), exist_ok=True)
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        try:
+            with open(SHADOW_DASHBOARD_FILE, "w", encoding="utf-8") as f:
+                json.dump({"date": today_str, "message_id": int(msg_id)}, f)
+        except Exception:
+            pass
+
+    def _upsert_shadow_dashboard(self, text: str):
+        if self._is_overnight_dead_hours(datetime.now(IST)) or not self.bot_token or not self.chat_id:
+            return
+        safe_text = text[:3950]
+
+        if self.shadow_dash_msg_id:
+            edit_url = f"https://api.telegram.org/bot{self.bot_token}/editMessageText"
+            payload = {
+                "chat_id": self.chat_id,
+                "message_id": self.shadow_dash_msg_id,
+                "text": safe_text,
+                "parse_mode": "HTML",
+            }
+            try:
+                resp = requests.post(edit_url, json=payload, timeout=8).json()
+                desc = str(resp.get("description", "")).lower()
+                if resp.get("ok") or "message is not modified" in desc:
+                    return
+            except Exception:
+                return
+
+        send_url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        payload = {
+            "chat_id": self.chat_id,
+            "text": safe_text,
+            "parse_mode": "HTML",
+            "disable_notification": True,
+        }
+        try:
+            resp = requests.post(send_url, json=payload, timeout=8).json()
+            if resp.get("ok"):
+                new_id = int(resp["result"]["message_id"])
+                self.shadow_dash_msg_id = new_id
+                self._save_shadow_dashboard_id(new_id)
+                requests.post(
+                    f"https://api.telegram.org/bot{self.bot_token}/pinChatMessage",
+                    json={"chat_id": self.chat_id, "message_id": new_id, "disable_notification": True},
+                    timeout=6,
+                )
+        except Exception as e:
+            log.warning(f"[SHADOW DASHBOARD] Pin/Send error: {e}")
+
+    def _save_persistent_shadow_state(self):
+        os.makedirs(os.path.dirname(SHADOW_STATE_FILE), exist_ok=True)
+        today_s = datetime.now(IST).strftime("%Y-%m-%d")
+        with self.lock:
+            payload = {
+                "date": today_s,
+                "shadow_counter": self.shadow_counter,
+                "shadow_day_pnl": self.shadow_day_pnl,
+                "shadow_peak_pnl": self.shadow_peak_pnl,
+                "shadow_positions": dict(self.shadow_positions),
+                "shadow_closed": list(self.shadow_closed),
+                "active_date": dict(self.active_date),
+                "cum_flow": dict(self.cum_flow),
+                "cum_flow_ema_fast": dict(self.cum_flow_ema_fast),
+                "cum_flow_ema_slow": dict(self.cum_flow_ema_slow),
+                "day_open_spot": dict(self.day_open_spot),
+                "day_high_spot": dict(self.day_high_spot),
+                "day_low_spot": dict(self.day_low_spot),
+                "last_shadow_exit_ts": dict(self.last_shadow_exit_ts),
+                "last_shadow_bar_ts": dict(self.last_shadow_bar_ts),
+            }
+        try:
+            tmp = SHADOW_STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp, SHADOW_STATE_FILE)
+        except Exception as e:
+            log.warning(f"[SHADOW STATE] Save warning: {e}")
+
+    def _load_persistent_shadow_state(self):
+        today_s = datetime.now(IST).strftime("%Y-%m-%d")
+        if not os.path.isfile(SHADOW_STATE_FILE):
+            return
+        try:
+            with open(SHADOW_STATE_FILE, "r", encoding="utf-8") as f:
+                st = json.load(f) or {}
+            if st.get("date") != today_s:
+                return
+            with self.lock:
+                self.shadow_counter = max(self.shadow_counter, int(st.get("shadow_counter", 0)))
+                if st.get("shadow_closed"):
+                    self.shadow_closed = st["shadow_closed"]
+                    self.shadow_day_pnl = round(sum(float(x.get("net_pnl") or 0.0) for x in self.shadow_closed), 2)
+                self.shadow_peak_pnl = max(float(st.get("shadow_peak_pnl", 0.0)), self.shadow_day_pnl)
+                self.shadow_positions = st.get("shadow_positions") or {}
+                self.active_date.update(st.get("active_date") or {})
+                self.cum_flow.update(st.get("cum_flow") or {})
+                self.cum_flow_ema_fast.update(st.get("cum_flow_ema_fast") or {})
+                self.cum_flow_ema_slow.update(st.get("cum_flow_ema_slow") or {})
+                self.day_open_spot.update(st.get("day_open_spot") or {})
+                self.day_high_spot.update(st.get("day_high_spot") or {})
+                self.day_low_spot.update(st.get("day_low_spot") or {})
+                self.last_shadow_exit_ts.update(st.get("last_shadow_exit_ts") or {})
+                self.last_shadow_bar_ts.update(st.get("last_shadow_bar_ts") or {})
+            log.info(
+                f"[SHADOW RESTORED] {len(self.shadow_closed)} closed | {len(self.shadow_positions)} open | Net: ₹{self.shadow_day_pnl:+.2f}"
+            )
+        except Exception as e:
+            log.warning(f"[SHADOW STATE] Load warning: {e}")
 
     def _load_today_shadow_journal(self):
         today_s = datetime.now(IST).strftime("%Y-%m-%d")
@@ -84,6 +249,7 @@ class LiveIndicatorTradingEngine:
                         self.shadow_closed.append(r)
                         pnl = float(r.get("net_pnl") or 0.0)
                         self.shadow_day_pnl = round(self.shadow_day_pnl + pnl, 2)
+                        self.shadow_peak_pnl = max(self.shadow_peak_pnl, self.shadow_day_pnl)
                         self.shadow_counter = max(self.shadow_counter, int(float(r.get("shadow_no") or 0)))
         except Exception as e:
             log.warning(f"[SHADOW INTEL] Journal load warning: {e}")
@@ -150,7 +316,6 @@ class LiveIndicatorTradingEngine:
             tot_ce_oi += ce_oi
             tot_pe_oi += pe_oi
 
-            # Focus OI walls within practical intraday range (+/- 6 strikes around spot)
             if abs(strike - spot) <= (6 * step):
                 if strike <= spot + (0.5 * step) and pe_oi > max_pe_oi:
                     max_pe_oi = pe_oi
@@ -199,7 +364,6 @@ class LiveIndicatorTradingEngine:
         return out
 
     def _get_latest_closed_5m_candle(self, df_1m: pd.DataFrame) -> dict:
-        """Builds the most recently completed 5m candle from 1m data for clean confirmation."""
         if df_1m is None or len(df_1m) < 6:
             return {}
         tmp = df_1m.copy().set_index("timestamp")
@@ -208,7 +372,7 @@ class LiveIndicatorTradingEngine:
         }).dropna().reset_index()
         if len(df_5m) < 2:
             return {}
-        bar = df_5m.iloc[-2]  # Strictly completed 5m bar
+        bar = df_5m.iloc[-2]
         o_p, h_p, l_p, c_p = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
         rng = max(h_p - l_p, 1e-6)
         lower_wick = min(o_p, c_p) - l_p
@@ -239,7 +403,6 @@ class LiveIndicatorTradingEngine:
                 return {}
 
             today_s = now_ist.strftime("%Y-%m-%d")
-            # Daily reset at market open
             if self.active_date.get(idx) != today_s:
                 self.active_date[idx] = today_s
                 self.cum_flow[idx] = 0.0
@@ -281,7 +444,6 @@ class LiveIndicatorTradingEngine:
             new_cum = round(self.cum_flow.get(idx, 0.0) + tick_delta, 2)
             self.cum_flow[idx] = new_cum
 
-            # Smooth fast (alpha=0.18) vs slow (alpha=0.04) cumulative trend so single-tick noise is ignored
             fast_prev = self.cum_flow_ema_fast.get(idx, new_cum)
             slow_prev = self.cum_flow_ema_slow.get(idx, new_cum)
             fast_ema = round((0.18 * new_cum) + (0.82 * fast_prev), 2)
@@ -301,18 +463,16 @@ class LiveIndicatorTradingEngine:
             near_support = (dist_to_sup_pct <= self.zone_proximity_pct) or (spot <= sup_strike + (0.5 * step) and spot >= sup_strike - step)
             near_resistance = (dist_to_res_pct <= self.zone_proximity_pct) or (spot >= res_strike - (0.5 * step) and spot <= res_strike + step)
 
-            # Operator Trap Guard
             is_hollow_spike = (abs(spot - vwap) / max(vwap, 1.0) > 0.0035) and (vol_ratio < 1.0)
 
-            # Quadrant Label
             if spot > vwap and cum_slope_bull:
                 quadrant = "ACCUM_BULL"
             elif spot < vwap and cum_slope_bull:
-                quadrant = "SUP_ACCUM_DIV"  # Price low/gap-down, but cumulative flow turning bullish!
+                quadrant = "SUP_ACCUM_DIV"
             elif spot < vwap and cum_slope_bear:
                 quadrant = "DIST_BEAR"
             elif spot > vwap and cum_slope_bear:
-                quadrant = "RES_DIST_DIV"   # Price high at resistance, but cumulative selling started!
+                quadrant = "RES_DIST_DIV"
             else:
                 quadrant = "MID_RANGE_WAIT"
 
@@ -332,14 +492,13 @@ class LiveIndicatorTradingEngine:
                 except Exception:
                     pass
 
-            # Manage Shadow Position strictly on Support-Bull -> CE and Resistance-Bear -> PE
             self._manage_shadow_position(
                 idx=idx, spot=spot, chain=chain, cm=cm, lot_size=lot_size,
                 near_support=near_support, near_resistance=near_resistance,
                 cum_slope_bull=cum_slope_bull, cum_slope_bear=cum_slope_bear,
                 is_hollow_spike=is_hollow_spike, bar_5m=bar_5m,
                 adr_left=adr_left, cum_flow_val=new_cum, bitmask_hex=bitmask_hex,
-                now_ist=now_ist,
+                apex_score=apex_score, now_ist=now_ist,
             )
 
             if is_hollow_spike:
@@ -349,15 +508,16 @@ class LiveIndicatorTradingEngine:
             elif near_resistance and cum_slope_bear:
                 verdict_lbl = f"🔴 SELL_ZONE @Res {res_strike}"
             elif near_support:
-                verdict_lbl = f"🟡 AT_SUP {sup_strike} (Wait Flow)"
+                verdict_lbl = f"🟡 AT_SUP {sup_strike}"
             elif near_resistance:
-                verdict_lbl = f"🟡 AT_RES {res_strike} (Wait Flow)"
+                verdict_lbl = f"🟡 AT_RES {res_strike}"
             else:
                 flow_dir = "↑" if cum_slope_bull else ("↓" if cum_slope_bear else "→")
-                verdict_lbl = f"⚪ MID (CumFlow {new_cum:+.0f}{flow_dir})"
+                verdict_lbl = f"⚪ MID (Flow {new_cum:+.0f}{flow_dir})"
 
             intel_summary = {
                 "idx": idx,
+                "spot": int(round(spot)),
                 "verdict": verdict_lbl,
                 "quadrant": quadrant,
                 "sup": sup_strike,
@@ -365,8 +525,15 @@ class LiveIndicatorTradingEngine:
                 "adr_left": int(round(adr_left)),
                 "pcr": round(pcr_now, 2),
                 "cum_flow": new_cum,
+                "bitmask": bitmask_hex,
             }
             self.latest_intel[idx] = intel_summary
+
+            # Refresh the 2nd Pinned Telegram Dashboard every 15 seconds
+            if (time.time() - self.last_dash_render_ts) >= 15.0:
+                self.last_dash_render_ts = time.time()
+                self.render_shadow_dashboard(now_ist.strftime("%H:%M"))
+
             return intel_summary
         except Exception as e:
             log.warning(f"[SHADOW INTEL] Non-blocking error ({idx}): {e}")
@@ -396,13 +563,14 @@ class LiveIndicatorTradingEngine:
         adr_left: float,
         cum_flow_val: float,
         bitmask_hex: str,
+        apex_score: int,
         now_ist: datetime,
     ):
         hhmm = now_ist.strftime("%H:%M")
         with self.lock:
             spos = self.shadow_positions.get(idx)
 
-        # 1. MONITOR EXISTING SHADOW POSITION (Target at Opposite Wall / +45% Opt / -22% SL / Exhaustion)
+        # 1. MONITOR EXISTING SHADOW POSITION
         if spos is not None:
             curr_ltp = self._find_option_ltp_in_chain(chain, spos["instrument_key"])
             if curr_ltp <= 0:
@@ -412,17 +580,23 @@ class LiveIndicatorTradingEngine:
             spos["last_spot"] = spot
             spos["peak_ltp"] = max(spos["peak_ltp"], curr_ltp)
 
-            gain_pct = (curr_ltp - spos["entry_ltp"]) / max(spos["entry_ltp"], 1.0)
-            peak_gain_pct = (spos["peak_ltp"] - spos["entry_ltp"]) / max(spos["entry_ltp"], 1.0)
-            exit_reason = None
+            entry_px = float(spos["entry_ltp"])
+            gain_pct = (curr_ltp - entry_px) / max(entry_px, 1.0)
+            peak_gain_pct = (spos["peak_ltp"] - entry_px) / max(entry_px, 1.0)
 
+            # Update dynamic SL line when C2C (+25% peak -> +3% lock) arms
+            if peak_gain_pct >= SHADOW_C2C_ARM_PCT and not spos.get("c2c_armed"):
+                spos["c2c_armed"] = True
+                spos["sl_ltp"] = round(entry_px * (1.0 + SHADOW_C2C_LOCK_PCT), 2)
+
+            exit_reason = None
             if hhmm >= "15:15":
                 exit_reason = "SHADOW_EOD_1515"
-            elif gain_pct <= -0.22:
+            elif gain_pct <= -SHADOW_SL_PCT:
                 exit_reason = "SHADOW_SL_-22%"
-            elif peak_gain_pct >= 0.25 and gain_pct <= 0.03:
+            elif peak_gain_pct >= SHADOW_C2C_ARM_PCT and gain_pct <= SHADOW_C2C_LOCK_PCT:
                 exit_reason = "SHADOW_C2C_LOCK"
-            elif gain_pct >= 0.45:
+            elif gain_pct >= SHADOW_TGT_PCT:
                 exit_reason = "SHADOW_TGT_+45%"
             elif spos["side"] == "CE" and near_resistance and cum_slope_bear:
                 exit_reason = "REACHED_RES_SELLING_START"
@@ -433,14 +607,17 @@ class LiveIndicatorTradingEngine:
                 with self.lock:
                     self.shadow_positions.pop(idx, None)
                 self.last_shadow_exit_ts[idx] = time.time()
-                qty = spos["qty"]
-                gross = round((curr_ltp - spos["entry_ltp"]) * qty, 2)
-                ch = self._estimate_opt_charges(spos["entry_ltp"], curr_ltp, qty)
+                qty = int(spos["qty"])
+                gross = round((curr_ltp - entry_px) * qty, 2)
+                ch = self._estimate_opt_charges(entry_px, curr_ltp, qty)
                 net = round(gross - ch, 2)
                 self.shadow_day_pnl = round(self.shadow_day_pnl + net, 2)
+                self.shadow_peak_pnl = max(self.shadow_peak_pnl, self.shadow_day_pnl)
                 self.shadow_counter += 1
+                t_no = int(spos.get("shadow_no") or self.shadow_counter)
+
                 row = {
-                    "shadow_no": self.shadow_counter,
+                    "shadow_no": t_no,
                     "date": now_ist.strftime("%Y-%m-%d"),
                     "entry_time": spos["entry_time"],
                     "exit_time": now_ist.strftime("%H:%M:%S"),
@@ -448,9 +625,11 @@ class LiveIndicatorTradingEngine:
                     "strike": f"{spos['strike']} {spos['side']}",
                     "side": spos["side"],
                     "qty": qty,
-                    "entry_ltp": spos["entry_ltp"],
+                    "entry_ltp": entry_px,
                     "exit_ltp": curr_ltp,
                     "peak_ltp": spos["peak_ltp"],
+                    "sl_ltp": spos["sl_ltp"],
+                    "tgt_ltp": spos["tgt_ltp"],
                     "spot_entry": spos["spot_entry"],
                     "spot_exit": spot,
                     "support_oi": cm["sup_strike"],
@@ -466,71 +645,166 @@ class LiveIndicatorTradingEngine:
                 }
                 self.shadow_closed.append(row)
                 self._record_shadow_trade(row)
+                self._save_persistent_shadow_state()
+
+                icon = "✅" if net >= 0 else "❌"
+                self._send_telegram_alert(
+                    f"\n{icon} <b>[APEX 16 SHADOW EXIT #{t_no}] {idx} {spos['strike']} {spos['side']}</b>\n"
+                    f"📊 <b>In:</b> ₹{entry_px:.2f} ({spos['entry_time'][:5]}) → <b>Exit:</b> ₹{curr_ltp:.2f} ({hhmm}) | <b>Peak:</b> ₹{spos['peak_ltp']:.2f}\n"
+                    f"💰 <b>Net Shadow P&amp;L:</b> <b>₹{net:+,.2f}</b> | <i>{exit_reason}</i> | <b>Day Shadow:</b> <b>₹{self.shadow_day_pnl:+,.2f}</b>"
+                )
+                self.render_shadow_dashboard(hhmm)
             return
 
         # 2. NEW SHADOW ENTRY: STRICTLY AT SUPPORT (BULL) OR RESISTANCE (BEAR) + 5M CANDLE CONFIRMATION
         if not ("09:20" <= hhmm <= "14:55") or is_hollow_spike or not bar_5m:
             return
-        # 15-minute cooldown between shadow trades on the same index to eliminate churn
         if (time.time() - self.last_shadow_exit_ts.get(idx, 0.0)) < 900:
             return
-        # Only evaluate once per completed 5m candle
         bar_ts = bar_5m.get("bar_ts", "")
         if not bar_ts or self.last_shadow_bar_ts.get(idx) == bar_ts:
             return
         self.last_shadow_bar_ts[idx] = bar_ts
 
-        chosen_opt, side = None, None
-        # BUY CE ONLY near Support + Bullish Cumulative Flow + 5m Bullish Candle Close
+        chosen_opt, side, zone_tag = None, None, ""
         if near_support and cum_slope_bull and bar_5m.get("is_bull_bar") and cm.get("best_ce"):
             chosen_opt = cm["best_ce"]
             side = "CE"
-        # BUY PE ONLY near Resistance + Bearish Cumulative Flow + 5m Bearish Candle Close
+            zone_tag = f"Sup {cm['sup_strike']}"
         elif near_resistance and cum_slope_bear and bar_5m.get("is_bear_bar") and cm.get("best_pe"):
             chosen_opt = cm["best_pe"]
             side = "PE"
+            zone_tag = f"Res {cm['res_strike']}"
 
         if chosen_opt and chosen_opt["ltp"] >= 30.0:
+            entry_ltp = round(float(chosen_opt["ltp"]), 2)
+            sl_ltp = round(entry_ltp * (1.0 - SHADOW_SL_PCT), 2)
+            tgt_ltp = round(entry_ltp * (1.0 + SHADOW_TGT_PCT), 2)
+            est_ch = self._estimate_opt_charges(entry_ltp, entry_ltp, lot_size)
+            est_risk = round(((entry_ltp - sl_ltp) * lot_size) + est_ch, 2)
+            est_reward = round(((tgt_ltp - entry_ltp) * lot_size) - est_ch, 2)
+
             with self.lock:
+                next_no = self.shadow_counter + len(self.shadow_positions) + 1
                 self.shadow_positions[idx] = {
+                    "shadow_no": next_no,
                     "symbol": idx,
                     "side": side,
                     "strike": chosen_opt["strike"],
                     "instrument_key": chosen_opt["instrument_key"],
-                    "qty": lot_size,
-                    "entry_ltp": chosen_opt["ltp"],
-                    "last_ltp": chosen_opt["ltp"],
-                    "peak_ltp": chosen_opt["ltp"],
+                    "qty": int(lot_size),
+                    "entry_ltp": entry_ltp,
+                    "last_ltp": entry_ltp,
+                    "peak_ltp": entry_ltp,
+                    "sl_ltp": sl_ltp,
+                    "tgt_ltp": tgt_ltp,
+                    "c2c_armed": False,
                     "delta": chosen_opt["delta"],
                     "spot_entry": spot,
                     "last_spot": spot,
+                    "zone_tag": zone_tag,
+                    "cum_flow_entry": cum_flow_val,
+                    "apex_score": apex_score,
                     "entry_time": now_ist.strftime("%H:%M:%S"),
                 }
+            self._save_persistent_shadow_state()
+
+            self._send_telegram_alert(
+                f"\n🧠 <b>[APEX 16 SHADOW ENTRY #{next_no}] {idx} {chosen_opt['strike']} {side}</b>\n"
+                f"📌 <b>Trigger:</b> <code>{zone_tag}</code> | <b>CumFlow:</b> <code>{cum_flow_val:+.0f}</code> | <b>Apex:</b> <code>{apex_score}</code> | <b>Mask:</b> <code>{bitmask_hex}</code>\n"
+                f"📊 <b>Option Entry:</b> <b>₹{entry_ltp:.2f}</b> (<code>1 Lot = {lot_size}</code>) | <b>Spot:</b> <code>{spot:.2f}</code>\n"
+                f"🛑 <b>Opt SL (-22%):</b> <code>₹{sl_ltp:.2f}</code> (<code>₹-{est_risk:,.0f}</code>) | 🎯 <b>Opt Tgt (+45%):</b> <code>₹{tgt_ltp:.2f}</code> (<code>₹+{est_reward:,.0f}</code>)\n"
+                f"🛡️ <b>C2C Lock:</b> Arms at <code>₹{entry_ltp * (1 + SHADOW_C2C_ARM_PCT):.2f}</code> (+25%)"
+            )
+            self.render_shadow_dashboard(hhmm)
+
+    def render_shadow_dashboard(self, hhmm: str):
+        """Dedicated 2nd Pinned Telegram Dashboard for APEX 16 / Shadow Intel Lab."""
+        if not self.latest_intel:
+            return
+        with self.dash_lock:
+            self.dash_pulse = not self.dash_pulse
+            dot = "🟣" if self.dash_pulse else "⚪"
+
+            with self.lock:
+                open_snap = sorted(self.shadow_positions.values(), key=lambda x: int(x.get("shadow_no", 0)))
+                closed_snap = list(self.shadow_closed)
+
+            live_mtm = 0.0
+            for p in open_snap:
+                live_mtm += ((float(p["last_ltp"]) - float(p["entry_ltp"])) * int(p["qty"])) - 65.0
+            live_mtm = round(live_mtm, 2)
+            tot_shadow = round(self.shadow_day_pnl + live_mtm, 2)
+            self.shadow_peak_pnl = max(self.shadow_peak_pnl, tot_shadow)
+
+            wins = sum(1 for x in closed_snap if float(x.get("net_pnl") or 0.0) > 0)
+            losses = len(closed_snap) - wins
+            wr = int(round((wins / len(closed_snap)) * 100.0)) if closed_snap else 0
+            pnl_icon = "🟢" if tot_shadow >= 0 else "🔴"
+
+            lines = [
+                f"{dot} <b>APEX 16 • SHADOW INTEL LAB (2ND PIN)</b>  |  <code>{hhmm} IST</code>",
+                f"────────────────────────────",
+                f"💼 <b>Shadow Net P&amp;L:</b> {pnl_icon} <b>₹{tot_shadow:+,.2f}</b> (Peak: <code>₹{self.shadow_peak_pnl:+,.2f}</code>)",
+                f"• Realized: <b>₹{self.shadow_day_pnl:+,.2f}</b> | Live MTM: <b>₹{live_mtm:+,.2f}</b>",
+                f"• Trades: <b>{len(closed_snap)}</b> ({wins}W / {losses}L) | Win Rate: <b>{wr}%</b>",
+            ]
+
+            if open_snap:
+                lines.extend(["", f"🔥 <b>OPEN SHADOW POSITIONS ({len(open_snap)})</b>"])
+                for p in open_snap:
+                    ep = float(p["entry_ltp"])
+                    lp = float(p["last_ltp"])
+                    pk = float(p["peak_ltp"])
+                    slp = float(p["sl_ltp"])
+                    tgp = float(p["tgt_ltp"])
+                    qty = int(p["qty"])
+                    mtm = round(((lp - ep) * qty) - 65.0, 2)
+                    p_ic = "🟢" if mtm >= 0 else "🔴"
+                    c2c_tag = " | 🛡️<code>C2C-ARMED</code>" if p.get("c2c_armed") else ""
+                    lines.extend([
+                        f"• <b>#{p.get('shadow_no', '?')} {p['symbol']}</b> <code>{p['strike']} {p['side']}</code> (<code>{qty} Qty</code> | {p.get('zone_tag', '')}){c2c_tag}",
+                        f"  In: <b>₹{ep:.2f}</b> ({p['entry_time'][:5]}) → LTP: <b>₹{lp:.2f}</b> | Peak: <b>₹{pk:.2f}</b> | MTM: {p_ic} <b>₹{mtm:+,.2f}</b>",
+                        f"  Opt SL: <code>₹{slp:.2f}</code> | Opt Tgt: <code>₹{tgp:.2f}</code> | Spot In/Now: <code>{int(round(p['spot_entry']))}/{int(round(p['last_spot']))}</code>",
+                    ])
+
+            lines.extend(["", f"📒 <b>TODAY'S CLOSED SHADOW TRADES</b>"])
+            if closed_snap:
+                for t in closed_snap[-10:]:
+                    net_v = float(t.get("net_pnl") or 0.0)
+                    ic = "✅" if net_v >= 0 else "❌"
+                    lines.extend([
+                        f"• <b>#{t.get('shadow_no')} {t.get('symbol')}</b> <code>{t.get('strike')}</code> {ic} <b>₹{net_v:+,.2f}</b> ({str(t.get('entry_time'))[:5]}→{str(t.get('exit_time'))[:5]})",
+                        f"  In: ₹{float(t.get('entry_ltp', 0)):.2f} → Exit: ₹{float(t.get('exit_ltp', 0)):.2f} | Peak: ₹{float(t.get('peak_ltp', 0)):.2f} | <i>{t.get('exit_reason')}</i>",
+                    ])
+            else:
+                lines.append("<i>No closed shadow trades yet today.</i>")
+
+            lines.extend(["", f"📡 <b>INDEX OI WALLS &amp; CUMULATIVE FLOW RADAR</b>"])
+            for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
+                it = self.latest_intel.get(idx)
+                if it:
+                    lines.append(
+                        f"• <b>{idx}:</b> <code>{it.get('spot', '-')}</code> | {it['verdict']} | Sup:<code>{it['sup']}</code> Res:<code>{it['res']}</code> | ADR:<code>{it['adr_left']}</code>"
+                    )
+
+            self._upsert_shadow_dashboard("\n".join(lines))
 
     def get_telegram_dashboard_lines(self) -> list:
+        """Compact 2-line summary in 1st Pinned Message (full details are in 2nd Pinned Message)."""
         if not self.latest_intel:
             return []
         with self.lock:
             open_snap = list(self.shadow_positions.values())
-
-        live_shadow_mtm = 0.0
-        for p in open_snap:
-            live_shadow_mtm += ((p["last_ltp"] - p["entry_ltp"]) * p["qty"]) - 65.0
+        live_shadow_mtm = sum(((float(p["last_ltp"]) - float(p["entry_ltp"])) * int(p["qty"])) - 65.0 for p in open_snap)
         tot_shadow = round(self.shadow_day_pnl + live_shadow_mtm, 2)
         wins = sum(1 for x in self.shadow_closed if float(x.get("net_pnl") or 0.0) > 0)
         tot_t = len(self.shadow_closed)
         wr = int(round((wins / tot_t) * 100.0)) if tot_t > 0 else 0
         icon = "🟢" if tot_shadow >= 0 else "🔴"
 
-        lines = [
+        return [
             "",
-            f"🧠 <b>SHADOW INTEL LAB (SUP/RES + CUM FLOW • READ-ONLY)</b>",
-            f"• Shadow Net P&amp;L: {icon} <b>₹{tot_shadow:+,.2f}</b> ({tot_t}T | {wr}% Win | Open: {len(open_snap)})",
+            f"🧠 <b>APEX 16 • SHADOW INTEL LAB (SEE 2ND PINNED MSG)</b>",
+            f"• Shadow Net P&amp;L: {icon} <b>₹{tot_shadow:+,.2f}</b> (Peak: <code>₹{self.shadow_peak_pnl:+,.2f}</code> | {tot_t}T | {wr}% Win | Open: {len(open_snap)})",
         ]
-        for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
-            it = self.latest_intel.get(idx)
-            if it:
-                lines.append(
-                    f"• <b>{idx}:</b> {it['verdict']} | <code>{it['quadrant']}</code> | Sup:<code>{it['sup']}</code> Res:<code>{it['res']}</code> | ADR Left:<code>{it['adr_left']}</code>"
-                )
-        return lines
