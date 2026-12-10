@@ -13,7 +13,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 BIT_CHOP_FILTER    = 1 << 0   # 1   (0b00000001): Block entry during VWAP whipsaw/flat chop
 BIT_1R_C2C_LOCK    = 1 << 1   # 2   (0b00000010): Lock slippage-covered C2C SL once 1.0R is hit
 BIT_WAVE2_TURBO    = 1 << 2   # 4   (0b00000100): Expand target to 1:3.5R when Fuel >= 70%
-BIT_GR4_TIGHT_SL   = 1 << 3   # 8   (0b00001000): Index Opt only: tighten SL to 0.65R after 180s if stalled
+BIT_GR4_TIGHT_SL   = 1 << 3   # 8   (0b00001000): Index Opt only: tighten SL to 0.70R after 180s if stalled
 BIT_OPP_ARM_EXIT   = 1 << 4   # 16  (0b00010000): Exit active trade on decisive opposite VWAP ARM
 BIT_KALMAN_SMOOTH  = 1 << 5   # 32  (0b00100000): Use 1D Kalman Filter to filter noise & confirm trend
 BIT_UNCAPPED_RALLY = 1 << 6   # 64  (0b01000000): Remove 1:3.5R / +65% hard cap in Trending regime (catch 300pt+ rallies)
@@ -51,6 +51,76 @@ BIT_NAMES = {
 }
 
 PROFILES_FILE = "live_journal/symbol_profiles.json"
+
+# ==============================================================================
+# 1B. OPTION CHAIN REVERSAL DNA BITMASKS (MINED FROM 09:20-15:10 IST VAULT DATA)
+# ==============================================================================
+OPT_BIT_CALL_WRITING   = 1 << 0   # 0x01: Fresh Call Writing (Bearish resistance)
+OPT_BIT_PUT_WRITING    = 1 << 1   # 0x02: Fresh Put Writing (Bullish support)
+OPT_BIT_CALL_COVERING  = 1 << 2   # 0x04: Call Short Covering (Upward squeeze)
+OPT_BIT_PUT_COVERING   = 1 << 3   # 0x08: Put Short Covering (Downward breakdown)
+OPT_BIT_PCR_RISING     = 1 << 4   # 0x10: PCR Delta >= +0.004
+OPT_BIT_PCR_FALLING    = 1 << 5   # 0x20: PCR Delta <= -0.004
+OPT_BIT_PUT_OI_SURGE   = 1 << 6   # 0x40: Put OI step surge > 50k
+OPT_BIT_CALL_OI_SURGE  = 1 << 7   # 0x80: Call OI step surge > 50k
+
+# High-conviction directional signatures discovered in forensic 1m testing
+BULLISH_WINNING_MASKS = {0x24, 0x42, 0x44, 0x51, 0x54, 0x56, 0x96}
+BEARISH_WINNING_MASKS = {0x61, 0x12, 0xe0, 0x16, 0x29, 0x90, 0x91, 0xd1}
+WEAK_UNWIND_NOISE_MASKS = {0x00, 0x04, 0x08}
+
+
+def encode_option_chain_bitmask(
+    ce_chg_oi: float,
+    pe_chg_oi: float,
+    pcr_delta: float,
+    ce_oi_step: float = 0.0,
+    pe_oi_step: float = 0.0,
+    ce_px_chg: float = 0.0,
+    pe_px_chg: float = 0.0,
+) -> dict:
+    """
+    Encodes live Option Chain OI changes, PCR velocity, and OI step surges into an
+    8-bit Hex Bitmask and returns directional confirmation ('BULL_CONFIRMED',
+    'BEAR_CONFIRMED', 'NOISE_UNWIND', or 'NEUTRAL').
+    """
+    bm = 0
+    if ce_chg_oi > 0 and ce_px_chg <= 0:
+        bm |= OPT_BIT_CALL_WRITING
+    if pe_chg_oi > 0 and pe_px_chg <= 0:
+        bm |= OPT_BIT_PUT_WRITING
+    if ce_chg_oi < 0 and ce_px_chg >= 0:
+        bm |= OPT_BIT_CALL_COVERING
+    if pe_chg_oi < 0 and pe_px_chg >= 0:
+        bm |= OPT_BIT_PUT_COVERING
+    if pcr_delta >= 0.004:
+        bm |= OPT_BIT_PCR_RISING
+    if pcr_delta <= -0.004:
+        bm |= OPT_BIT_PCR_FALLING
+    if pe_oi_step > 50000:
+        bm |= OPT_BIT_PUT_OI_SURGE
+    if ce_oi_step > 50000:
+        bm |= OPT_BIT_CALL_OI_SURGE
+
+    if bm in BULLISH_WINNING_MASKS:
+        bias = "BULL_CONFIRMED"
+        score_boost = 15
+    elif bm in BEARISH_WINNING_MASKS:
+        bias = "BEAR_CONFIRMED"
+        score_boost = 15
+    elif bm in WEAK_UNWIND_NOISE_MASKS:
+        bias = "NOISE_UNWIND"
+        score_boost = -10
+    else:
+        bias = "NEUTRAL"
+        score_boost = 0
+
+    return {
+        "mask_int": bm,
+        "mask_hex": hex(bm),
+        "bias": bias,
+        "score_boost": score_boost,
+    }
 
 
 def has_bit(mask: int, bit: int) -> bool:
@@ -191,7 +261,7 @@ def apply_uncapped_rally_ratchet(
     When BIT_UNCAPPED_RALLY is active (either permanently learned for the symbol
     or dynamically activated by TRENDING regime + high fuel):
       - Removes the 1:3.5R spot target ceiling (pushes target to 1:10R).
-      - Trails SL tightly behind peak progress (72% -> 82% profit lock) so big
+      - Trails SL tightly behind peak progress (70% -> 84% profit lock) so big
         one-sided rallies (100 -> 300+) run unhindered until momentum truly breaks.
     """
     is_ce_dir = pos["side"] == "CE"
