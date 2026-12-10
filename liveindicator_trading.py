@@ -3,7 +3,7 @@
 # Logic: Strict VWAP Trend Alignment + 3-Step Pullback & Retest (ARM -> RETEST -> BREAK)
 # Setups: Support/VWAP Bounce Retest (CE) | Support Breakdown Retest (PE) | Huge 50% Retest
 # Execution: Pure ATM Strike + Capped Pure Spot SL (<=0.16%) / 1:1R C2C / 1:2R-3R Tgt
-# Exit Guard: Confirmed Anytime OI/Flow + 5m Candle Breakdown/Breakout Reversal
+# Bitmask Radar: Log-Only Option Chain Bitmask Verification (09:20 - 15:10 IST)
 # Sorting: Prefix-Reversal Pancake Sort for Radar Momentum Ranking
 # ==============================================================================
 import os
@@ -19,7 +19,7 @@ import pandas as pd
 import requests
 
 try:
-    from bitmask_core import SignalBitmask
+    from bitmask_core import encode_option_chain_bitmask
     HAS_BITMASK = True
 except Exception:
     HAS_BITMASK = False
@@ -74,43 +74,37 @@ class LiveIndicatorTradingEngine:
          Step 2 (RETEST): Price pulls back to OI Wall, VWAP, or Huge Candle 50% Midpoint
                           and forms a confirmed rejection candle.
          Step 3 (TRIGGER): Live Spot breaks past the Retest Candle High (CE) or Low (PE).
-      3. Controls SL (capped at 0.16% spot), 1:1R C2C Lock, and 1:2R-3R Target 100% on Spot.
+      3. Logs live 8-Bit Option Chain Bitmasks (09:20-15:10 IST) for observation without
+         blocking live orders until verified.
     """
 
     def __init__(self, zone_proximity_pct: float = 0.0008, max_spot_risk_pct: float = 0.0016):
-        self.zone_proximity_pct = zone_proximity_pct  # 0.08% (~20 pts NIFTY, ~23 pts FINNIFTY, ~50 pts BANKNIFTY)
-        self.max_spot_risk_pct = max_spot_risk_pct    # 0.16% hard cap (~41 pts NIFTY, ~46 pts FINNIFTY)
+        self.zone_proximity_pct = zone_proximity_pct
+        self.max_spot_risk_pct = max_spot_risk_pct
         self.lock = threading.Lock()
         self.dash_lock = threading.Lock()
 
         self.bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         self.chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-        # Full-day cumulative state per symbol (reset every morning)
         self.active_date = {}
         self.cum_flow = {}
         self.cum_flow_ema_fast = {}
         self.cum_flow_ema_slow = {}
         self.prev_spot = {}
         self.prev_pcr = {}
+        self.prev_tot_ce_oi = {}
+        self.prev_tot_pe_oi = {}
         self.prev_ce_wall_oi = {}
         self.prev_pe_wall_oi = {}
         self.day_open_spot = {}
         self.day_high_spot = {}
         self.day_low_spot = {}
 
-        # Huge impulse candle tracker per symbol
         self.huge_candle_state = {}
-
-        # 3-Step Pullback & Retest State Machine per symbol:
-        # {idx: {"stage": "ARMED"|"RETEST_READY", "side": "CE"|"PE", "setup_tag": str,
-        #        "arm_ts": str, "zone_lvl": float, "trigger_px": float, "retest_anchor": float, "bars": int}}
         self.retest_setup = {}
-
-        # Latest live summary per symbol for 2nd Pinned Telegram Dashboard
         self.latest_intel = {}
 
-        # Shadow virtual positions, closed shadow trades & zone whipsaw tracker
         self.shadow_positions = {}
         self.shadow_closed = []
         self.shadow_counter = 0
@@ -120,7 +114,6 @@ class LiveIndicatorTradingEngine:
         self.last_shadow_bar_ts = {}
         self.zone_whipsaw_history = {}
 
-        # Always start fresh pin on new session boot so 2nd Pin never gets lost
         self.shadow_dash_msg_id = None
         self.dash_pulse = False
         self.last_dash_render_ts = 0.0
@@ -308,10 +301,12 @@ class LiveIndicatorTradingEngine:
         return round(brokerage + stt + txn + stamp + sebi + gst, 2)
 
     def _extract_chain_metrics(self, spot: float, chain: list, step: int) -> dict:
-        """Identifies strongest OI Support (Max PE OI), OI Resistance (Max CE OI), PCR & exact ATM CE/PE."""
+        """Identifies strongest OI Support (Max PE OI), OI Resistance (Max CE OI), Total OI, PCR & exact ATM CE/PE."""
         atm_strike = int(round(spot / step) * step)
         out = {
             "pcr": 1.0,
+            "tot_ce_oi": 0.0,
+            "tot_pe_oi": 0.0,
             "sup_strike": atm_strike - step,
             "res_strike": atm_strike + step,
             "sup_pe_oi": 0.0,
@@ -380,6 +375,8 @@ class LiveIndicatorTradingEngine:
                     }
 
         out["pcr"] = round(tot_pe_oi / tot_ce_oi, 3) if tot_ce_oi > 0 else 1.0
+        out["tot_ce_oi"] = tot_ce_oi
+        out["tot_pe_oi"] = tot_pe_oi
         out["sup_strike"] = sup_k
         out["res_strike"] = res_k
         out["sup_pe_oi"] = max_pe_oi
@@ -388,10 +385,6 @@ class LiveIndicatorTradingEngine:
         return out
 
     def _get_5m_candle_context(self, idx: str, df_1m: pd.DataFrame, spot: float, atr_1m: float) -> dict:
-        """
-        Returns latest closed 5m candle, 3-bar range compression check, AND detects/tracks
-        Huge Impulse Candles (>= 2.2x ATR5m with >= 55% body).
-        """
         if df_1m is None or len(df_1m) < 6:
             return {}
         tmp = df_1m.copy().set_index("timestamp")
@@ -454,7 +447,6 @@ class LiveIndicatorTradingEngine:
         }
 
     def _is_zone_whipsaw_locked(self, idx: str, spot: float) -> bool:
-        """Blocks re-entry for 45 mins if 2 consecutive SL/Reversal exits occurred within ±0.15% of current spot."""
         now_ts = time.time()
         hist = self.zone_whipsaw_history.get(idx) or []
         valid = [x for x in hist if (now_ts - float(x[0])) <= 2700]
@@ -475,10 +467,6 @@ class LiveIndicatorTradingEngine:
         bar_5m: dict,
         custom_anchor: float = None,
     ) -> dict:
-        """
-        100% Pure Spot SL (capped at 0.16% spot), 1:1R C2C Lock, and realistic 1:2R-3R Target.
-        Zero option premium or Delta calculation.
-        """
         atr_5m = max(atr_1m * 2.2, spot * 0.0012)
         max_allowed_risk = max(spot * self.max_spot_risk_pct, 0.8 * atr_5m)
 
@@ -534,13 +522,6 @@ class LiveIndicatorTradingEngine:
         bar_5m: dict,
         is_choppy_box: bool,
     ) -> dict:
-        """
-        3-Step Pullback & Retest Engine (Never enters on a single raw green/red candle):
-          Stage 1 (ARMED): Trend aligned with VWAP + CumFlow + Wall Break/Bounce or Huge Candle.
-          Stage 2 (RETEST_READY): Subsequent closed 5m candle pulls back to retest the zone/VWAP/50%-Mid
-                                  with a confirmed rejection wick/close, setting exact Trigger High/Low.
-          Stage 3 (FIRE_NOW): Live Spot breaks past the Retest Candle's Trigger High (CE) or Low (PE).
-        """
         if not bar_5m:
             return {"action": "NONE", "label": ""}
 
@@ -549,7 +530,6 @@ class LiveIndicatorTradingEngine:
         hc = bar_5m.get("huge_candle")
         st = self.retest_setup.get(idx)
 
-        # Check live tick breakout on an already-confirmed RETEST_READY setup
         if st is not None and st.get("stage") == "RETEST_READY":
             if st["side"] == "CE":
                 if spot <= st["retest_anchor"] - (0.5 * zone_pts) or spot < vwap:
@@ -568,7 +548,6 @@ class LiveIndicatorTradingEngine:
                     self.retest_setup.pop(idx, None)
                     return {"action": "FIRE_NOW", **fired}
 
-        # Evaluate state transitions only once per newly closed 5m candle
         if st is not None and st.get("last_bar_ts") == bar_ts:
             return {
                 "action": "WAIT",
@@ -578,11 +557,9 @@ class LiveIndicatorTradingEngine:
         if st is not None:
             st["last_bar_ts"] = bar_ts
             st["bars"] = int(st.get("bars", 0)) + 1
-            # Expire setup if not triggered within 5 closed 5m bars (25 mins)
             if st["bars"] > 5:
                 self.retest_setup.pop(idx, None)
                 st = None
-            # Invalidate if spot loses VWAP alignment
             elif st["side"] == "CE" and c_p < vwap:
                 self.retest_setup.pop(idx, None)
                 st = None
@@ -590,11 +567,9 @@ class LiveIndicatorTradingEngine:
                 self.retest_setup.pop(idx, None)
                 st = None
 
-        # Transition ARMED -> RETEST_READY when a closed 5m candle pulls back to zone & rejects
         if st is not None and st.get("stage") == "ARMED" and st.get("arm_ts") != bar_ts:
             z_lvl = float(st["zone_lvl"])
             if st["side"] == "CE":
-                # Pullback candle dipped near Support / VWAP / 50% Midpoint and closed above it
                 pulled_back = (l_p <= z_lvl + (0.8 * zone_pts)) and (c_p >= z_lvl - (0.3 * zone_pts))
                 rejected_up = (bar_5m["lower_wick_ratio"] >= 0.35) or (c_p > o_p and l_p < o_p)
                 if pulled_back and rejected_up and c_p > vwap and cum_slope_bull:
@@ -602,7 +577,6 @@ class LiveIndicatorTradingEngine:
                     st["trigger_px"] = round(h_p + (0.15 * zone_pts), 2)
                     st["retest_anchor"] = round(min(l_p, z_lvl), 2)
             elif st["side"] == "PE":
-                # Pullback candle bounced up near broken Support / Resistance / VWAP / 50% Midpoint and rejected down
                 pulled_back = (h_p >= z_lvl - (0.8 * zone_pts)) and (c_p <= z_lvl + (0.3 * zone_pts))
                 rejected_down = (bar_5m["upper_wick_ratio"] >= 0.35) or (c_p < o_p and h_p > o_p)
                 if pulled_back and rejected_down and c_p < vwap and cum_slope_bear:
@@ -610,9 +584,7 @@ class LiveIndicatorTradingEngine:
                     st["trigger_px"] = round(l_p - (0.15 * zone_pts), 2)
                     st["retest_anchor"] = round(max(h_p, z_lvl), 2)
 
-        # Look for fresh ARM setup only when no active RETEST_READY setup is waiting
         if st is None:
-            # 1. Huge Impulse Candle ARM (waits for subsequent 50% midpoint pullback retest)
             if hc is not None and hc.get("bar_ts") == bar_ts:
                 if hc["dir"] == "BULL" and c_p > vwap and cum_slope_bull:
                     st = {
@@ -629,9 +601,7 @@ class LiveIndicatorTradingEngine:
                     }
                     self.retest_setup[idx] = st
 
-            # 2. Trend-Aligned OI Wall / VWAP Impulse ARM (requires non-choppy 5m range)
             if st is None and not is_choppy_box:
-                # Bullish ARM (strictly Spot > VWAP): bounce off OI Support or breakout above Resistance/VWAP
                 if c_p > vwap and cum_slope_bull and bar_5m["is_bull_bar"]:
                     if abs(l_p - sup_strike) <= (1.5 * zone_pts) or (o_p <= vwap and c_p > vwap + (0.4 * zone_pts)):
                         ref_lvl = float(sup_strike) if abs(l_p - sup_strike) <= (1.5 * zone_pts) else round(vwap, 2)
@@ -642,7 +612,6 @@ class LiveIndicatorTradingEngine:
                         }
                         self.retest_setup[idx] = st
 
-                # Bearish ARM (strictly Spot < VWAP): rejection from OI Resistance OR clean Support Breakdown
                 elif c_p < vwap and cum_slope_bear and bar_5m["is_bear_bar"]:
                     if abs(h_p - res_strike) <= (1.5 * zone_pts):
                         st = {
@@ -710,17 +679,20 @@ class LiveIndicatorTradingEngine:
             pcr_delta = round(pcr_now - prev_p, 4)
             self.prev_pcr[idx] = pcr_now
 
+            tot_ce_chg = cm["tot_ce_oi"] - self.prev_tot_ce_oi.get(idx, cm["tot_ce_oi"])
+            tot_pe_chg = cm["tot_pe_oi"] - self.prev_tot_pe_oi.get(idx, cm["tot_pe_oi"])
+            self.prev_tot_ce_oi[idx] = cm["tot_ce_oi"]
+            self.prev_tot_pe_oi[idx] = cm["tot_pe_oi"]
+
             ce_wall_chg = cm["res_ce_oi"] - self.prev_ce_wall_oi.get(idx, cm["res_ce_oi"])
             pe_wall_chg = cm["sup_pe_oi"] - self.prev_pe_wall_oi.get(idx, cm["sup_pe_oi"])
             self.prev_ce_wall_oi[idx] = cm["res_ce_oi"]
             self.prev_pe_wall_oi[idx] = cm["sup_pe_oi"]
 
-            # 1. ACCUMULATE DAY-LONG CUMULATIVE FLOW (Accurate OI Wall Writing Logic)
             last_sp = self.prev_spot.get(idx, spot)
             tick_dir = 1 if spot > last_sp else (-1 if spot < last_sp else 0)
             self.prev_spot[idx] = spot
 
-            # Note: New Call writing (ce_wall_chg > 0) & Put unwinding (pe_wall_chg < 0) are bearish
             tick_delta = (
                 (tick_dir * max(vol_ratio, 0.5))
                 + (pcr_delta * 30.0)
@@ -730,15 +702,16 @@ class LiveIndicatorTradingEngine:
             new_cum = round(self.cum_flow.get(idx, 0.0) + tick_delta, 2)
             self.cum_flow[idx] = new_cum
 
+            # Fast responsive EMA so morning reversals flip within 5-7 mins
             fast_prev = self.cum_flow_ema_fast.get(idx, new_cum)
             slow_prev = self.cum_flow_ema_slow.get(idx, new_cum)
-            fast_ema = round((0.20 * new_cum) + (0.80 * fast_prev), 2)
-            slow_ema = round((0.05 * new_cum) + (0.95 * slow_prev), 2)
+            fast_ema = round((0.35 * new_cum) + (0.65 * fast_prev), 2)
+            slow_ema = round((0.12 * new_cum) + (0.88 * slow_prev), 2)
             self.cum_flow_ema_fast[idx] = fast_ema
             self.cum_flow_ema_slow[idx] = slow_ema
 
-            cum_slope_bull = (fast_ema > slow_ema + 1.0) and (pcr_delta >= -0.002)
-            cum_slope_bear = (fast_ema < slow_ema - 1.0) and (pcr_delta <= 0.002)
+            cum_slope_bull = (fast_ema > slow_ema + 0.5) and (pcr_delta >= -0.003)
+            cum_slope_bear = (fast_ema < slow_ema - 0.5) and (pcr_delta <= 0.003)
 
             sup_strike = cm["sup_strike"]
             res_strike = cm["res_strike"]
@@ -766,18 +739,22 @@ class LiveIndicatorTradingEngine:
             else:
                 quadrant = "PULLBACK_SCAN"
 
-            bitmask_hex = "0x00"
+            # Log-Only 8-Bit Option Chain Bitmask Verification (09:20 - 15:10 IST)
+            bitmask_hex = "0x0"
+            bitmask_bias = "NEUTRAL"
             if HAS_BITMASK:
                 try:
-                    bm_val = (
-                        (1 if spot > vwap else 0)
-                        | ((1 if spot < vwap else 0) << 1)
-                        | ((1 if cum_slope_bull else 0) << 2)
-                        | ((1 if cum_slope_bear else 0) << 3)
-                        | ((1 if retest_sig["action"] in ("WAIT", "FIRE_NOW") else 0) << 4)
-                        | ((1 if (is_choppy_box or is_whipsaw_locked) else 0) << 5)
+                    bm_info = encode_option_chain_bitmask(
+                        ce_chg_oi=tot_ce_chg,
+                        pe_chg_oi=tot_pe_chg,
+                        pcr_delta=pcr_delta,
+                        ce_oi_step=tot_ce_chg,
+                        pe_oi_step=tot_pe_chg,
+                        ce_px_chg=-tick_dir,
+                        pe_px_chg=tick_dir,
                     )
-                    bitmask_hex = hex(bm_val)
+                    bitmask_hex = bm_info["mask_hex"]
+                    bitmask_bias = bm_info["bias"]
                 except Exception:
                     pass
 
@@ -789,7 +766,7 @@ class LiveIndicatorTradingEngine:
                 is_hollow_spike=is_hollow_spike, is_whipsaw_locked=is_whipsaw_locked,
                 bar_5m=bar_5m, retest_sig=retest_sig,
                 adr_left=adr_left, cum_flow_val=new_cum, bitmask_hex=bitmask_hex,
-                apex_score=apex_score, now_ist=now_ist,
+                bitmask_bias=bitmask_bias, apex_score=apex_score, now_ist=now_ist,
             )
 
             if is_hollow_spike:
@@ -802,7 +779,7 @@ class LiveIndicatorTradingEngine:
                 verdict_lbl = "📦 CHOP_BOX"
             else:
                 trend_tag = ">VWAP↑" if spot > vwap else "<VWAP↓"
-                verdict_lbl = f"⚪ SCAN ({trend_tag} | Flow {new_cum:+.0f})"
+                verdict_lbl = f"⚪ SCAN ({trend_tag} | Mask:{bitmask_hex})"
 
             intel_summary = {
                 "idx": idx,
@@ -815,6 +792,7 @@ class LiveIndicatorTradingEngine:
                 "pcr": round(pcr_now, 2),
                 "cum_flow": new_cum,
                 "bitmask": bitmask_hex,
+                "bitmask_bias": bitmask_bias,
             }
             self.latest_intel[idx] = intel_summary
 
@@ -858,6 +836,7 @@ class LiveIndicatorTradingEngine:
         adr_left: float,
         cum_flow_val: float,
         bitmask_hex: str,
+        bitmask_bias: str,
         apex_score: int,
         now_ist: datetime,
     ):
@@ -865,7 +844,6 @@ class LiveIndicatorTradingEngine:
         with self.lock:
             spos = self.shadow_positions.get(idx)
 
-        # 1. MONITOR EXISTING SHADOW POSITION (100% SPOT-BASED SL, 1:1R C2C & TARGET)
         if spos is not None:
             curr_ltp = self._find_option_ltp_in_chain(chain, spos["instrument_key"])
             if curr_ltp <= 0:
@@ -926,8 +904,9 @@ class LiveIndicatorTradingEngine:
             )
 
             exit_reason = None
-            if hhmm >= "15:15":
-                exit_reason = "SHADOW_EOD_1515"
+            # Strictly exit before 15:15 closing/settlement window
+            if hhmm >= "15:10":
+                exit_reason = "SHADOW_EOD_1510"
             elif (is_ce and spot <= spot_sl) or (not is_ce and spot >= spot_sl):
                 exit_reason = "SPOT_1R_C2C_SL" if spos.get("c2c_armed") else "SPOT_SL_HIT"
             elif (is_ce and spot >= spot_tgt) or (not is_ce and spot <= spot_tgt):
@@ -977,7 +956,7 @@ class LiveIndicatorTradingEngine:
                     "resistance_oi": cm["res_strike"],
                     "atr_left": adr_left,
                     "cum_flow": cum_flow_val,
-                    "bitmask_hex": bitmask_hex,
+                    "bitmask_hex": spos.get("entry_bitmask", bitmask_hex),
                     "exit_reason": exit_reason,
                     "gross_pnl": gross,
                     "charges": ch,
@@ -992,12 +971,11 @@ class LiveIndicatorTradingEngine:
                 self._send_telegram_alert(
                     f"\n{icon} <b>[APEX 16 SHADOW EXIT #{t_no}] {idx} {spos['strike']} {spos['side']}</b>\n"
                     f"📊 <b>ATM Opt:</b> ₹{entry_px:.2f} ({spos['entry_time'][:5]}) → ₹{curr_ltp:.2f} ({hhmm}) | <b>Spot:</b> <code>{int(round(spos['spot_entry']))}→{int(round(spot))}</code>\n"
-                    f"💰 <b>Net Shadow P&amp;L:</b> <b>₹{net:+,.2f}</b> | <i>{exit_reason}</i> | <b>Day Shadow:</b> <b>₹{self.shadow_day_pnl:+,.2f}</b>"
+                    f"💰 <b>Net Shadow P&amp;L:</b> <b>₹{net:+,.2f}</b> | <i>{exit_reason}</i> | <b>Mask:</b> <code>{spos.get('entry_bitmask', bitmask_hex)}</code>\n"
                 )
                 self.render_shadow_dashboard(hhmm)
             return
 
-        # 2. NEW SHADOW ENTRY: FIRES ONLY AFTER COMPLETED 3-STEP PULLBACK & RETEST BREAKOUT
         if not ("09:20" <= hhmm <= "14:55") or is_hollow_spike or is_whipsaw_locked:
             return
         if (time.time() - self.last_shadow_exit_ts.get(idx, 0.0)) < 600:
@@ -1006,7 +984,6 @@ class LiveIndicatorTradingEngine:
             return
 
         side = retest_sig["side"]
-        # Strict VWAP Trend Alignment Guard
         if side == "CE" and not (spot > vwap and cum_slope_bull):
             return
         if side == "PE" and not (spot < vwap and cum_slope_bear):
@@ -1050,6 +1027,8 @@ class LiveIndicatorTradingEngine:
                     "peak_spot": spot,
                     "zone_tag": zone_tag,
                     "cum_flow_entry": cum_flow_val,
+                    "entry_bitmask": bitmask_hex,
+                    "entry_bitmask_bias": bitmask_bias,
                     "apex_score": apex_score,
                     "entry_time": now_ist.strftime("%H:%M:%S"),
                 }
@@ -1057,7 +1036,7 @@ class LiveIndicatorTradingEngine:
 
             self._send_telegram_alert(
                 f"\n🧠 <b>[APEX 16 SHADOW ENTRY #{next_no}] {idx} {chosen_opt['strike']} {side} (ATM)</b>\n"
-                f"📌 <b>Trigger:</b> <code>{zone_tag}</code> | <b>CumFlow:</b> <code>{cum_flow_val:+.0f}</code> | <b>Apex:</b> <code>{apex_score}</code> | <b>Mask:</b> <code>{bitmask_hex}</code>\n"
+                f"📌 <b>Trigger:</b> <code>{zone_tag}</code> | <b>CumFlow:</b> <code>{cum_flow_val:+.0f}</code> | <b>Mask:</b> <code>{bitmask_hex} ({bitmask_bias})</code>\n"
                 f"📊 <b>ATM Option:</b> <b>₹{entry_ltp:.2f}</b> (<code>1 Lot = {lot_size}</code>) | <b>Spot Entry:</b> <code>{spot:.2f}</code>\n"
                 f"🛑 <b>Spot SL:</b> <code>{lv['spot_sl']:.2f}</code> (<code>-{lv['spot_risk']:.1f} pt</code>) | 🎯 <b>Spot Tgt (1:{lv['rr_ratio']}R):</b> <code>{lv['spot_tgt']:.2f}</code> (<code>+{lv['spot_reward']:.1f} pt</code>)\n"
                 f"🛡️ <b>Spot 1:1R C2C Lock:</b> Arms at Spot <code>{lv['spot_1r_arm']:.2f}</code> → Locks <code>{lv['spot_c2c_lock']:.2f}</code>"
@@ -1065,7 +1044,6 @@ class LiveIndicatorTradingEngine:
             self.render_shadow_dashboard(hhmm)
 
     def render_shadow_dashboard(self, hhmm: str):
-        """Dedicated 2nd Pinned Telegram Dashboard for APEX 16 / Shadow Intel Lab."""
         if not self.latest_intel:
             return
         with self.dash_lock:
@@ -1107,7 +1085,7 @@ class LiveIndicatorTradingEngine:
                     p_ic = "🟢" if mtm >= 0 else "🔴"
                     c2c_tag = " | 🛡️<code>SPOT-C2C</code>" if p.get("c2c_armed") else ""
                     lines.extend([
-                        f"• <b>#{p.get('shadow_no', '?')} {p['symbol']}</b> <code>{p['strike']} {p['side']}</code> (<code>{qty} Qty</code> | {p.get('zone_tag', '')}){c2c_tag}",
+                        f"• <b>#{p.get('shadow_no', '?')} {p['symbol']}</b> <code>{p['strike']} {p['side']}</code> (<code>{qty} Qty</code> | Mask:<code>{p.get('entry_bitmask', '0x0')}</code>){c2c_tag}",
                         f"  ATM Opt: <b>₹{ep:.2f}</b> ({p['entry_time'][:5]}) → LTP: <b>₹{lp:.2f}</b> | Peak: <b>₹{pk:.2f}</b> | MTM: {p_ic} <b>₹{mtm:+,.2f}</b>",
                         f"  Spot In/Now: <code>{p['spot_entry']:.1f}/{p['last_spot']:.1f}</code> | Spot SL: <code>{p['spot_sl']:.1f}</code> | Spot Tgt: <code>{p['spot_tgt']:.1f}</code>",
                     ])
@@ -1117,14 +1095,15 @@ class LiveIndicatorTradingEngine:
                 for t in closed_snap[-10:]:
                     net_v = float(t.get("net_pnl") or 0.0)
                     ic = "✅" if net_v >= 0 else "❌"
+                    bm_s = str(t.get("bitmask_hex", "0x0"))
                     lines.extend([
-                        f"• <b>#{t.get('shadow_no')} {t.get('symbol')}</b> <code>{t.get('strike')}</code> {ic} <b>₹{net_v:+,.2f}</b> ({str(t.get('entry_time'))[:5]}→{str(t.get('exit_time'))[:5]})",
+                        f"• <b>#{t.get('shadow_no')} {t.get('symbol')}</b> <code>{t.get('strike')}</code> {ic} <b>₹{net_v:+,.2f}</b> ({str(t.get('entry_time'))[:5]}→{str(t.get('exit_time'))[:5]}) [<code>{bm_s}</code>]",
                         f"  In: ₹{float(t.get('entry_ltp', 0)):.2f} → Exit: ₹{float(t.get('exit_ltp', 0)):.2f} | Peak: ₹{float(t.get('peak_ltp', 0)):.2f} | <i>{t.get('exit_reason')}</i>",
                     ])
             else:
                 lines.append("<i>No closed shadow trades yet today.</i>")
 
-            lines.extend(["", f"📡 <b>INDEX OI WALLS &amp; PULLBACK RETEST RADAR</b>"])
+            lines.extend(["", f"📡 <b>INDEX OI WALLS &amp; BITMASK RADAR (09:20-15:10)</b>"])
             active_radars = [
                 self.latest_intel[i]
                 for i in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX")
@@ -1135,13 +1114,12 @@ class LiveIndicatorTradingEngine:
             )
             for it in ranked_radars:
                 lines.append(
-                    f"• <b>{it['idx']}:</b> <code>{it.get('spot', '-')}</code> | {it['verdict']} | Sup:<code>{it['sup']}</code> Res:<code>{it['res']}</code> | ADR:<code>{it['adr_left']}</code>"
+                    f"• <b>{it['idx']}:</b> <code>{it.get('spot', '-')}</code> | {it['verdict']} | Sup:<code>{it['sup']}</code> Res:<code>{it['res']}</code> | <code>{it.get('bitmask_bias', 'NEUT')}</code>"
                 )
 
             self._upsert_shadow_dashboard("\n".join(lines))
 
     def get_telegram_dashboard_lines(self) -> list:
-        """Compact 2-line summary if ever requested."""
         if not self.latest_intel:
             return []
         with self.lock:
