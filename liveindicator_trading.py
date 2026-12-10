@@ -1,9 +1,10 @@
 # ==============================================================================
 # LIVE INDICATOR TRADING & SHADOW VIRTUAL P&L ENGINE (APEX 16 • SUP/RES + CUM FLOW)
-# Logic: Day Cumulative Flow + OI Support/Resistance Location + 5m Candle Confirm
-# Risk Engine: Dynamic Structural Spot SL/Target + Anytime OI/Flow Reversal Exit
-# Sorting: Prefix-Reversal Pancake Sort for Strike Candidates & Radar Momentum Ranking
-# Features: Dedicated 2nd Pinned Telegram Dashboard + Entry/Exit Alerts + Handover Persistence
+# Logic: Day Cumulative Flow + Tight 0.07% OI Wall Zone + 5m Candle Confirm
+# Execution: Pure ATM Strike + 100% Spot-Based SL / 1:1R C2C Lock / 1:2R+ Wall Target
+# Chop Guard: 3-Bar Range Compression Filter + Flow Separation (+1.2) + Zone Whipsaw Lock
+# Exit Guard: Confirmed Anytime OI/Flow + 5m Candle Breakdown/Breakout Reversal
+# Sorting: Prefix-Reversal Pancake Sort for Radar Momentum Ranking
 # ==============================================================================
 import os
 import csv
@@ -30,7 +31,7 @@ log = logging.getLogger("LIVE_INDICATOR_TRADING")
 def pancake_sort(items: list, key=lambda x: x, reverse: bool = False) -> list:
     """
     Sorts a list using only prefix reversals (pancake flips).
-    Time complexity: O(n^2), well-suited for small option-candidate and index radar lists.
+    Time complexity: O(n^2), well-suited for small index radar lists.
     """
     arr = list(items)
     n = len(arr)
@@ -56,7 +57,7 @@ SHADOW_DASHBOARD_FILE = "live_journal/shadow_dashboard_state.json"
 
 SHADOW_FIELDS = [
     "shadow_no", "date", "entry_time", "exit_time", "symbol", "strike", "side",
-    "qty", "entry_ltp", "exit_ltp", "peak_ltp", "sl_ltp", "tgt_ltp",
+    "qty", "entry_ltp", "exit_ltp", "peak_ltp", "spot_sl", "spot_tgt",
     "spot_entry", "spot_exit", "support_oi", "resistance_oi", "atr_left",
     "cum_flow", "bitmask_hex", "exit_reason", "gross_pnl", "charges", "net_pnl", "cum_shadow_pnl"
 ]
@@ -67,16 +68,15 @@ class LiveIndicatorTradingEngine:
     Read-Only Institutional Microstructure & Shadow P&L Engine (APEX 16):
       1. Accumulates Day-Long Cumulative Flow (Price Tick * Vol + Delta-PCR + OI Wall Shifts)
          from 09:15 IST onwards (resets daily, persisted across session handovers).
-      2. Enters CE ONLY when Spot is at/near OI Support Wall AND Cumulative Flow turns Bullish
-         with a 5m Bullish Candle Close.
-      3. Enters PE ONLY when Spot is at/near OI Resistance Wall AND Cumulative Flow turns Bearish
-         with a 5m Bearish Candle Close.
-      4. Uses Structural Spot SL/Target (OI Walls + ATR * Delta) and exits immediately at any stage
-         via ANYTIME_OI_FLOW_REV whenever Cumulative Flow, OI Wall/PCR, and 5m Candle reverse together.
+      2. Enters Pure ATM CE when Spot is within 0.07% of OI Support Wall AND Cumulative Flow
+         is strongly Bullish (+1.2) with a 5m Bullish Candle Close outside choppy range boxes.
+      3. Enters Pure ATM PE when Spot is within 0.07% of OI Resistance Wall AND Cumulative Flow
+         is strongly Bearish (-1.2) with a 5m Bearish Candle Close outside choppy range boxes.
+      4. Controls SL, 1:1R C2C Lock, and 1:2R+ Target 100% on Spot Price (zero Delta estimation).
     """
 
-    def __init__(self, zone_proximity_pct: float = 0.0035):
-        self.zone_proximity_pct = zone_proximity_pct  # 0.35% zone around OI Support / Resistance
+    def __init__(self, zone_proximity_pct: float = 0.0007):
+        self.zone_proximity_pct = zone_proximity_pct  # 0.07% (~18 pts NIFTY, ~20 pts FINNIFTY, ~45 pts BANKNIFTY)
         self.lock = threading.Lock()
         self.dash_lock = threading.Lock()
 
@@ -99,7 +99,7 @@ class LiveIndicatorTradingEngine:
         # Latest live summary per symbol for 2nd Pinned Telegram Dashboard
         self.latest_intel = {}
 
-        # Shadow virtual positions & closed shadow trades
+        # Shadow virtual positions, closed shadow trades & zone whipsaw tracker
         self.shadow_positions = {}
         self.shadow_closed = []
         self.shadow_counter = 0
@@ -107,6 +107,7 @@ class LiveIndicatorTradingEngine:
         self.shadow_peak_pnl = 0.0
         self.last_shadow_exit_ts = {}
         self.last_shadow_bar_ts = {}
+        self.zone_whipsaw_history = {}  # {idx: [(ts, spot_entry, exit_reason), ...]}
 
         self.shadow_dash_msg_id = self._load_shadow_dashboard_id()
         self.dash_pulse = False
@@ -219,6 +220,7 @@ class LiveIndicatorTradingEngine:
                 "day_low_spot": dict(self.day_low_spot),
                 "last_shadow_exit_ts": dict(self.last_shadow_exit_ts),
                 "last_shadow_bar_ts": dict(self.last_shadow_bar_ts),
+                "zone_whipsaw_history": dict(self.zone_whipsaw_history),
             }
         try:
             tmp = SHADOW_STATE_FILE + ".tmp"
@@ -253,6 +255,7 @@ class LiveIndicatorTradingEngine:
                 self.day_low_spot.update(st.get("day_low_spot") or {})
                 self.last_shadow_exit_ts.update(st.get("last_shadow_exit_ts") or {})
                 self.last_shadow_bar_ts.update(st.get("last_shadow_bar_ts") or {})
+                self.zone_whipsaw_history.update(st.get("zone_whipsaw_history") or {})
             log.info(
                 f"[SHADOW RESTORED] {len(self.shadow_closed)} closed | {len(self.shadow_positions)} open | Net: ₹{self.shadow_day_pnl:+.2f}"
             )
@@ -301,16 +304,16 @@ class LiveIndicatorTradingEngine:
         return round(brokerage + stt + txn + stamp + sebi + gst, 2)
 
     def _extract_chain_metrics(self, spot: float, chain: list, step: int) -> dict:
-        """Identifies strongest OI Support (Max PE OI), OI Resistance (Max CE OI), PCR & ATM/1-OTM strike via Pancake Sort."""
-        base_strike = int(round(spot / step) * step)
+        """Identifies strongest OI Support (Max PE OI), OI Resistance (Max CE OI), PCR & exact ATM CE/PE."""
+        atm_strike = int(round(spot / step) * step)
         out = {
             "pcr": 1.0,
-            "sup_strike": base_strike - step,
-            "res_strike": base_strike + step,
+            "sup_strike": atm_strike - step,
+            "res_strike": atm_strike + step,
             "sup_pe_oi": 0.0,
             "res_ce_oi": 0.0,
-            "best_ce": None,
-            "best_pe": None,
+            "atm_ce": None,
+            "atm_pe": None,
             "avg_iv": 0.0,
         }
         if not chain:
@@ -320,7 +323,7 @@ class LiveIndicatorTradingEngine:
         max_pe_oi, max_ce_oi = -1.0, -1.0
         sup_k, res_k = out["sup_strike"], out["res_strike"]
         ivs = []
-        ce_candidates, pe_candidates = [], []
+        best_ce_dist, best_pe_dist = 999999.0, 999999.0
 
         for row in chain:
             strike = float(row.get("strike_price") or 0.0)
@@ -339,39 +342,39 @@ class LiveIndicatorTradingEngine:
             tot_pe_oi += pe_oi
 
             if abs(strike - spot) <= (6 * step):
-                if strike <= spot + (0.5 * step) and pe_oi > max_pe_oi:
+                if strike <= spot + (0.25 * step) and pe_oi > max_pe_oi:
                     max_pe_oi = pe_oi
                     sup_k = int(strike)
-                if strike >= spot - (0.5 * step) and ce_oi > max_ce_oi:
+                if strike >= spot - (0.25 * step) and ce_oi > max_ce_oi:
                     max_ce_oi = ce_oi
                     res_k = int(strike)
 
-            if abs(strike - spot) <= (1.5 * step):
+            # Pick exact ATM strike (nearest strike to current spot, just like live_engine)
+            dist_from_atm = abs(strike - atm_strike)
+            if dist_from_atm <= step:
                 ce_ltp = float(ce_mkt.get("ltp") or 0.0)
                 pe_ltp = float(pe_mkt.get("ltp") or 0.0)
                 ce_iv = float(ce_grk.get("iv") or 0.0)
                 pe_iv = float(pe_grk.get("iv") or 0.0)
-                ce_delta = abs(float(ce_grk.get("delta") or 0.5))
-                pe_delta = abs(float(pe_grk.get("delta") or 0.5))
                 if ce_iv > 0:
                     ivs.append(ce_iv)
                 if pe_iv > 0:
                     ivs.append(pe_iv)
 
-                if ce_ltp >= 30.0 and ce.get("instrument_key"):
-                    dist_pen = abs(strike - spot) / max(step, 1)
-                    eff_cost = ((ce_iv if ce_iv > 0 else 20.0) / max(ce_delta, 0.35)) + dist_pen
-                    ce_candidates.append((eff_cost, {
-                        "strike": int(strike), "instrument_key": ce["instrument_key"],
-                        "ltp": ce_ltp, "iv": ce_iv, "delta": ce_delta
-                    }))
-                if pe_ltp >= 30.0 and pe.get("instrument_key"):
-                    dist_pen = abs(strike - spot) / max(step, 1)
-                    eff_cost = ((pe_iv if pe_iv > 0 else 20.0) / max(pe_delta, 0.35)) + dist_pen
-                    pe_candidates.append((eff_cost, {
-                        "strike": int(strike), "instrument_key": pe["instrument_key"],
-                        "ltp": pe_ltp, "iv": pe_iv, "delta": pe_delta
-                    }))
+                if ce_ltp >= 20.0 and ce.get("instrument_key") and dist_from_atm < best_ce_dist:
+                    best_ce_dist = dist_from_atm
+                    out["atm_ce"] = {
+                        "strike": int(strike),
+                        "instrument_key": ce["instrument_key"],
+                        "ltp": ce_ltp,
+                    }
+                if pe_ltp >= 20.0 and pe.get("instrument_key") and dist_from_atm < best_pe_dist:
+                    best_pe_dist = dist_from_atm
+                    out["atm_pe"] = {
+                        "strike": int(strike),
+                        "instrument_key": pe["instrument_key"],
+                        "ltp": pe_ltp,
+                    }
 
         out["pcr"] = round(tot_pe_oi / tot_ce_oi, 3) if tot_ce_oi > 0 else 1.0
         out["sup_strike"] = sup_k
@@ -379,15 +382,10 @@ class LiveIndicatorTradingEngine:
         out["sup_pe_oi"] = max_pe_oi
         out["res_ce_oi"] = max_ce_oi
         out["avg_iv"] = round(float(np.mean(ivs)), 2) if ivs else 0.0
-        if ce_candidates:
-            ce_candidates = pancake_sort(ce_candidates, key=lambda x: x[0])
-            out["best_ce"] = ce_candidates[0][1]
-        if pe_candidates:
-            pe_candidates = pancake_sort(pe_candidates, key=lambda x: x[0])
-            out["best_pe"] = pe_candidates[0][1]
         return out
 
-    def _get_latest_closed_5m_candle(self, df_1m: pd.DataFrame) -> dict:
+    def _get_5m_candle_context(self, df_1m: pd.DataFrame, spot: float, atr_1m: float) -> dict:
+        """Returns latest closed 5m candle + 3-bar range compression check to avoid tug-of-war boxes."""
         if df_1m is None or len(df_1m) < 6:
             return {}
         tmp = df_1m.copy().set_index("timestamp")
@@ -401,30 +399,49 @@ class LiveIndicatorTradingEngine:
         rng = max(h_p - l_p, 1e-6)
         lower_wick = min(o_p, c_p) - l_p
         upper_wick = h_p - max(o_p, c_p)
+
+        is_choppy_box = False
+        if len(df_5m) >= 4:
+            recent_3 = df_5m.iloc[-4:-1]
+            box_span = float(recent_3["high"].max() - recent_3["low"].min())
+            min_trending_span = max(atr_1m * 3.5, spot * 0.0018)  # ~45 pts on NIFTY
+            if box_span < min_trending_span:
+                is_choppy_box = True
+
         return {
             "bar_ts": str(bar["timestamp"]),
             "open": o_p, "high": h_p, "low": l_p, "close": c_p,
             "is_bull_bar": (c_p > o_p) or ((lower_wick / rng) >= 0.45 and c_p >= (l_p + 0.55 * rng)),
             "is_bear_bar": (c_p < o_p) or ((upper_wick / rng) >= 0.45 and c_p <= (h_p - 0.55 * rng)),
+            "is_choppy_box": is_choppy_box,
         }
 
-    def _compute_structural_sl_target(
+    def _is_zone_whipsaw_locked(self, idx: str, spot: float) -> bool:
+        """Blocks re-entry for 45 mins if 2 consecutive SL/Reversal exits occurred within ±0.15% of current spot."""
+        now_ts = time.time()
+        hist = self.zone_whipsaw_history.get(idx) or []
+        valid = [x for x in hist if (now_ts - float(x[0])) <= 2700]
+        self.zone_whipsaw_history[idx] = valid
+        if len(valid) < 2:
+            return False
+        tol = max(spot * 0.0015, 25.0)
+        nearby_losses = [x for x in valid[-3:] if abs(float(x[1]) - spot) <= tol]
+        return len(nearby_losses) >= 2
+
+    def _compute_pure_spot_levels(
         self,
         side: str,
         spot: float,
-        entry_ltp: float,
-        delta: float,
         sup_strike: int,
         res_strike: int,
         atr_1m: float,
         bar_5m: dict,
     ) -> dict:
         """
-        Computes market-structure Spot SL & Spot Target from OI Walls + 5m Bar Swing + ATR,
-        then projects them into Option Premium space using live Option Delta.
+        100% Pure Spot SL, 1:1R C2C Lock, and 1:2R+ Target levels (just like live_engine).
+        Zero option premium or Delta calculation.
         """
         atr_5m = max(atr_1m * 2.2, spot * 0.0012)
-        eff_delta = max(min(float(delta), 0.75), 0.35)
 
         if side == "CE":
             struct_low = min(float(sup_strike), float(bar_5m.get("low", spot)))
@@ -432,38 +449,31 @@ class LiveIndicatorTradingEngine:
             spot_risk = max(spot - spot_sl, 0.8 * atr_5m)
             spot_sl = round(spot - spot_risk, 2)
 
-            raw_tgt = float(res_strike) if res_strike > spot + spot_risk else (spot + 2.2 * spot_risk)
+            raw_tgt = float(res_strike) if res_strike > spot + (2.0 * spot_risk) else (spot + 2.0 * spot_risk)
             spot_reward = max(raw_tgt - spot, 2.0 * spot_risk)
             spot_tgt = round(spot + spot_reward, 2)
+            spot_1r_arm = round(spot + spot_risk, 2)
+            spot_c2c_lock = round(spot + (0.15 * spot_risk), 2)
         else:
             struct_high = max(float(res_strike), float(bar_5m.get("high", spot)))
             spot_sl = round(struct_high + (0.35 * atr_5m), 2)
             spot_risk = max(spot_sl - spot, 0.8 * atr_5m)
             spot_sl = round(spot + spot_risk, 2)
 
-            raw_tgt = float(sup_strike) if sup_strike < spot - spot_risk else (spot - 2.2 * spot_risk)
+            raw_tgt = float(sup_strike) if sup_strike < spot - (2.0 * spot_risk) else (spot - 2.0 * spot_risk)
             spot_reward = max(spot - raw_tgt, 2.0 * spot_risk)
             spot_tgt = round(spot - spot_reward, 2)
-
-        opt_risk_pts = round(spot_risk * eff_delta, 2)
-        opt_reward_pts = round(spot_reward * eff_delta, 2)
-
-        sl_ltp = round(max(entry_ltp * 0.35, entry_ltp - opt_risk_pts), 2)
-        actual_opt_risk = max(entry_ltp - sl_ltp, 1.0)
-        tgt_ltp = round(entry_ltp + max(opt_reward_pts, 2.0 * actual_opt_risk), 2)
-        c2c_arm_ltp = round(entry_ltp + (1.0 * actual_opt_risk), 2)
-        c2c_lock_ltp = round(entry_ltp + (0.15 * actual_opt_risk), 2)
+            spot_1r_arm = round(spot - spot_risk, 2)
+            spot_c2c_lock = round(spot - (0.15 * spot_risk), 2)
 
         return {
             "spot_sl": spot_sl,
             "spot_tgt": spot_tgt,
             "spot_risk": round(spot_risk, 2),
             "spot_reward": round(spot_reward, 2),
-            "sl_ltp": sl_ltp,
-            "tgt_ltp": tgt_ltp,
-            "c2c_arm_ltp": c2c_arm_ltp,
-            "c2c_lock_ltp": c2c_lock_ltp,
-            "rr_ratio": round((tgt_ltp - entry_ltp) / actual_opt_risk, 1),
+            "spot_1r_arm": spot_1r_arm,
+            "spot_c2c_lock": spot_c2c_lock,
+            "rr_ratio": round(spot_reward / max(spot_risk, 1.0), 1),
         }
 
     def evaluate_and_track(
@@ -533,19 +543,22 @@ class LiveIndicatorTradingEngine:
             self.cum_flow_ema_fast[idx] = fast_ema
             self.cum_flow_ema_slow[idx] = slow_ema
 
-            cum_slope_bull = (fast_ema > slow_ema + 0.8) and (pcr_delta >= -0.002)
-            cum_slope_bear = (fast_ema < slow_ema - 0.8) and (pcr_delta <= 0.002)
+            # Require +1.2 EMA separation to filter out flat tug-of-war chop
+            cum_slope_bull = (fast_ema > slow_ema + 1.2) and (pcr_delta >= -0.002)
+            cum_slope_bear = (fast_ema < slow_ema - 1.2) and (pcr_delta <= 0.002)
 
-            # 2. CHECK LOCATION PROXIMITY TO OI SUPPORT OR OI RESISTANCE
+            # 2. TIGHT 0.07% LOCATION PROXIMITY TO OI SUPPORT OR OI RESISTANCE (~15-20 pts NIFTY)
             sup_strike = cm["sup_strike"]
             res_strike = cm["res_strike"]
-            dist_to_sup_pct = abs(spot - sup_strike) / max(spot, 1.0)
-            dist_to_res_pct = abs(res_strike - spot) / max(spot, 1.0)
+            zone_pts = max(spot * self.zone_proximity_pct, 0.15 * step)
 
-            near_support = (dist_to_sup_pct <= self.zone_proximity_pct) or (spot <= sup_strike + (0.5 * step) and spot >= sup_strike - step)
-            near_resistance = (dist_to_res_pct <= self.zone_proximity_pct) or (spot >= res_strike - (0.5 * step) and spot <= res_strike + step)
+            near_support = abs(spot - sup_strike) <= zone_pts
+            near_resistance = abs(res_strike - spot) <= zone_pts
 
             is_hollow_spike = (abs(spot - vwap) / max(vwap, 1.0) > 0.0035) and (vol_ratio < 1.0)
+            bar_5m = self._get_5m_candle_context(df_1m, spot, atr_1m)
+            is_choppy_box = bool(bar_5m.get("is_choppy_box", False))
+            is_whipsaw_locked = self._is_zone_whipsaw_locked(idx, spot)
 
             if spot > vwap and cum_slope_bull:
                 quadrant = "ACCUM_BULL"
@@ -558,8 +571,6 @@ class LiveIndicatorTradingEngine:
             else:
                 quadrant = "MID_RANGE_WAIT"
 
-            bar_5m = self._get_latest_closed_5m_candle(df_1m)
-
             bitmask_hex = "0x00"
             if HAS_BITMASK:
                 try:
@@ -569,6 +580,7 @@ class LiveIndicatorTradingEngine:
                         | ((1 if cum_slope_bull else 0) << 2)
                         | ((1 if cum_slope_bear else 0) << 3)
                         | ((1 if is_hollow_spike else 0) << 4)
+                        | ((1 if (is_choppy_box or is_whipsaw_locked) else 0) << 5)
                     )
                     bitmask_hex = hex(bm_val)
                 except Exception:
@@ -579,13 +591,18 @@ class LiveIndicatorTradingEngine:
                 near_support=near_support, near_resistance=near_resistance,
                 cum_slope_bull=cum_slope_bull, cum_slope_bear=cum_slope_bear,
                 ce_wall_chg=ce_wall_chg, pe_wall_chg=pe_wall_chg, pcr_delta=pcr_delta,
-                is_hollow_spike=is_hollow_spike, bar_5m=bar_5m,
+                is_hollow_spike=is_hollow_spike, is_choppy_box=is_choppy_box,
+                is_whipsaw_locked=is_whipsaw_locked, bar_5m=bar_5m,
                 adr_left=adr_left, cum_flow_val=new_cum, bitmask_hex=bitmask_hex,
                 apex_score=apex_score, now_ist=now_ist,
             )
 
             if is_hollow_spike:
                 verdict_lbl = "⚠️ TRAP_SPIKE"
+            elif is_whipsaw_locked:
+                verdict_lbl = "🔒 WHIPSAW_LOCK"
+            elif is_choppy_box:
+                verdict_lbl = "📦 CHOP_BOX"
             elif near_support and cum_slope_bull:
                 verdict_lbl = f"🟢 BUY_ZONE @Sup {sup_strike}"
             elif near_resistance and cum_slope_bear:
@@ -645,6 +662,8 @@ class LiveIndicatorTradingEngine:
         pe_wall_chg: float,
         pcr_delta: float,
         is_hollow_spike: bool,
+        is_choppy_box: bool,
+        is_whipsaw_locked: bool,
         bar_5m: dict,
         adr_left: float,
         cum_flow_val: float,
@@ -656,32 +675,37 @@ class LiveIndicatorTradingEngine:
         with self.lock:
             spos = self.shadow_positions.get(idx)
 
-        # 1. MONITOR EXISTING SHADOW POSITION
+        # 1. MONITOR EXISTING SHADOW POSITION (100% SPOT-BASED SL, 1:1R C2C & TARGET)
         if spos is not None:
             curr_ltp = self._find_option_ltp_in_chain(chain, spos["instrument_key"])
             if curr_ltp <= 0:
-                sp_diff = (spot - spos["last_spot"]) if spos["side"] == "CE" else (spos["last_spot"] - spot)
-                curr_ltp = max(1.0, round(spos["last_ltp"] + sp_diff * spos["delta"], 2))
+                curr_ltp = float(spos["last_ltp"])
             spos["last_ltp"] = curr_ltp
             spos["last_spot"] = spot
             spos["peak_ltp"] = max(spos["peak_ltp"], curr_ltp)
 
             entry_px = float(spos["entry_ltp"])
-            sl_ltp = float(spos["sl_ltp"])
-            tgt_ltp = float(spos["tgt_ltp"])
             spot_sl = float(spos["spot_sl"])
             spot_tgt = float(spos["spot_tgt"])
-            c2c_arm_ltp = float(spos["c2c_arm_ltp"])
-            c2c_lock_ltp = float(spos["c2c_lock_ltp"])
+            spot_1r_arm = float(spos["spot_1r_arm"])
+            spot_c2c_lock = float(spos["spot_c2c_lock"])
             is_ce = spos["side"] == "CE"
 
-            # Arm structural 1:1R Cost-to-Cost Lock dynamically
-            if spos["peak_ltp"] >= c2c_arm_ltp and not spos.get("c2c_armed"):
-                spos["c2c_armed"] = True
-                spos["sl_ltp"] = c2c_lock_ltp
-                sl_ltp = c2c_lock_ltp
+            # Track peak spot & arm 1:1R Spot Cost-to-Cost Lock dynamically
+            if is_ce:
+                spos["peak_spot"] = max(float(spos.get("peak_spot", spot)), spot)
+                if spos["peak_spot"] >= spot_1r_arm and not spos.get("c2c_armed"):
+                    spos["c2c_armed"] = True
+                    spos["spot_sl"] = spot_c2c_lock
+                    spot_sl = spot_c2c_lock
+            else:
+                spos["peak_spot"] = min(float(spos.get("peak_spot", spot)), spot)
+                if spos["peak_spot"] <= spot_1r_arm and not spos.get("c2c_armed"):
+                    spos["c2c_armed"] = True
+                    spos["spot_sl"] = spot_c2c_lock
+                    spot_sl = spot_c2c_lock
 
-            # Anytime OI + Cumulative Flow + 5m Candle Reversal (after min 3-min hold)
+            # Confirmed Anytime OI + Flow + 5m Candle Breakdown/Breakout Reversal (min 5-min hold)
             try:
                 ent_dt = datetime.strptime(
                     f"{now_ist.strftime('%Y-%m-%d')} {spos['entry_time']}", "%Y-%m-%d %H:%M:%S"
@@ -693,30 +717,33 @@ class LiveIndicatorTradingEngine:
             oi_bear_shift = (pe_wall_chg < 0) or (ce_wall_chg > 0) or (pcr_delta < 0)
             oi_bull_shift = (ce_wall_chg < 0) or (pe_wall_chg > 0) or (pcr_delta > 0)
 
+            bar_low = float(bar_5m.get("low", 0.0))
+            bar_high = float(bar_5m.get("high", 0.0))
+
             anytime_ce_rev = (
                 is_ce
-                and held_sec >= 180
+                and held_sec >= 300
                 and cum_slope_bear
                 and oi_bear_shift
                 and bar_5m.get("is_bear_bar", False)
+                and (bar_low > 0 and spot < bar_low)
             )
             anytime_pe_rev = (
                 (not is_ce)
-                and held_sec >= 180
+                and held_sec >= 300
                 and cum_slope_bull
                 and oi_bull_shift
                 and bar_5m.get("is_bull_bar", False)
+                and (bar_high > 0 and spot > bar_high)
             )
 
             exit_reason = None
             if hhmm >= "15:15":
                 exit_reason = "SHADOW_EOD_1515"
             elif (is_ce and spot <= spot_sl) or (not is_ce and spot >= spot_sl):
-                exit_reason = "STRUCT_SPOT_SL_HIT"
-            elif curr_ltp <= sl_ltp:
-                exit_reason = "STRUCT_C2C_LOCK_EXIT" if spos.get("c2c_armed") else "STRUCT_OPT_SL_HIT"
-            elif (is_ce and spot >= spot_tgt) or (not is_ce and spot <= spot_tgt) or curr_ltp >= tgt_ltp:
-                exit_reason = "STRUCT_WALL_TGT_HIT"
+                exit_reason = "SPOT_1R_C2C_SL" if spos.get("c2c_armed") else "SPOT_SL_HIT"
+            elif (is_ce and spot >= spot_tgt) or (not is_ce and spot <= spot_tgt):
+                exit_reason = "SPOT_WALL_TGT_HIT"
             elif anytime_ce_rev or anytime_pe_rev:
                 exit_reason = "ANYTIME_OI_FLOW_REV"
             elif is_ce and near_resistance and cum_slope_bear:
@@ -737,6 +764,12 @@ class LiveIndicatorTradingEngine:
                 self.shadow_counter += 1
                 t_no = int(spos.get("shadow_no") or self.shadow_counter)
 
+                # Record losing SL/Reversal exits to detect same-zone tug-of-war whipsaws
+                if net < 0 and exit_reason in ("SPOT_SL_HIT", "ANYTIME_OI_FLOW_REV"):
+                    self.zone_whipsaw_history.setdefault(idx, []).append(
+                        (time.time(), float(spos["spot_entry"]), exit_reason)
+                    )
+
                 row = {
                     "shadow_no": t_no,
                     "date": now_ist.strftime("%Y-%m-%d"),
@@ -749,8 +782,8 @@ class LiveIndicatorTradingEngine:
                     "entry_ltp": entry_px,
                     "exit_ltp": curr_ltp,
                     "peak_ltp": spos["peak_ltp"],
-                    "sl_ltp": sl_ltp,
-                    "tgt_ltp": tgt_ltp,
+                    "spot_sl": spot_sl,
+                    "spot_tgt": spot_tgt,
                     "spot_entry": spos["spot_entry"],
                     "spot_exit": spot,
                     "support_oi": cm["sup_strike"],
@@ -771,14 +804,14 @@ class LiveIndicatorTradingEngine:
                 icon = "✅" if net >= 0 else "❌"
                 self._send_telegram_alert(
                     f"\n{icon} <b>[APEX 16 SHADOW EXIT #{t_no}] {idx} {spos['strike']} {spos['side']}</b>\n"
-                    f"📊 <b>In:</b> ₹{entry_px:.2f} ({spos['entry_time'][:5]}) → <b>Exit:</b> ₹{curr_ltp:.2f} ({hhmm}) | <b>Peak:</b> ₹{spos['peak_ltp']:.2f}\n"
+                    f"📊 <b>ATM Opt:</b> ₹{entry_px:.2f} ({spos['entry_time'][:5]}) → ₹{curr_ltp:.2f} ({hhmm}) | <b>Spot:</b> <code>{int(round(spos['spot_entry']))}→{int(round(spot))}</code>\n"
                     f"💰 <b>Net Shadow P&amp;L:</b> <b>₹{net:+,.2f}</b> | <i>{exit_reason}</i> | <b>Day Shadow:</b> <b>₹{self.shadow_day_pnl:+,.2f}</b>"
                 )
                 self.render_shadow_dashboard(hhmm)
             return
 
-        # 2. NEW SHADOW ENTRY: STRICTLY AT SUPPORT (BULL) OR RESISTANCE (BEAR) + 5M CANDLE CONFIRMATION
-        if not ("09:20" <= hhmm <= "14:55") or is_hollow_spike or not bar_5m:
+        # 2. NEW SHADOW ENTRY: STRICTLY WITHIN 0.07% OF WALL + 5M CANDLE + NO CHOPPY TUG-OF-WAR BOX
+        if not ("09:20" <= hhmm <= "14:55") or is_hollow_spike or is_choppy_box or is_whipsaw_locked or not bar_5m:
             return
         if (time.time() - self.last_shadow_exit_ts.get(idx, 0.0)) < 900:
             return
@@ -788,32 +821,25 @@ class LiveIndicatorTradingEngine:
         self.last_shadow_bar_ts[idx] = bar_ts
 
         chosen_opt, side, zone_tag = None, None, ""
-        if near_support and cum_slope_bull and bar_5m.get("is_bull_bar") and cm.get("best_ce"):
-            chosen_opt = cm["best_ce"]
+        if near_support and cum_slope_bull and bar_5m.get("is_bull_bar") and cm.get("atm_ce"):
+            chosen_opt = cm["atm_ce"]
             side = "CE"
             zone_tag = f"Sup {cm['sup_strike']}"
-        elif near_resistance and cum_slope_bear and bar_5m.get("is_bear_bar") and cm.get("best_pe"):
-            chosen_opt = cm["best_pe"]
+        elif near_resistance and cum_slope_bear and bar_5m.get("is_bear_bar") and cm.get("atm_pe"):
+            chosen_opt = cm["atm_pe"]
             side = "PE"
             zone_tag = f"Res {cm['res_strike']}"
 
-        if chosen_opt and chosen_opt["ltp"] >= 30.0:
+        if chosen_opt and chosen_opt["ltp"] >= 20.0:
             entry_ltp = round(float(chosen_opt["ltp"]), 2)
-            lv = self._compute_structural_sl_target(
+            lv = self._compute_pure_spot_levels(
                 side=side,
                 spot=spot,
-                entry_ltp=entry_ltp,
-                delta=chosen_opt["delta"],
                 sup_strike=cm["sup_strike"],
                 res_strike=cm["res_strike"],
                 atr_1m=atr_1m,
                 bar_5m=bar_5m,
             )
-            sl_ltp = lv["sl_ltp"]
-            tgt_ltp = lv["tgt_ltp"]
-            est_ch = self._estimate_opt_charges(entry_ltp, entry_ltp, lot_size)
-            est_risk = round(((entry_ltp - sl_ltp) * lot_size) + est_ch, 2)
-            est_reward = round(((tgt_ltp - entry_ltp) * lot_size) - est_ch, 2)
 
             with self.lock:
                 next_no = self.shadow_counter + len(self.shadow_positions) + 1
@@ -827,16 +853,14 @@ class LiveIndicatorTradingEngine:
                     "entry_ltp": entry_ltp,
                     "last_ltp": entry_ltp,
                     "peak_ltp": entry_ltp,
-                    "sl_ltp": sl_ltp,
-                    "tgt_ltp": tgt_ltp,
                     "spot_sl": lv["spot_sl"],
                     "spot_tgt": lv["spot_tgt"],
-                    "c2c_arm_ltp": lv["c2c_arm_ltp"],
-                    "c2c_lock_ltp": lv["c2c_lock_ltp"],
+                    "spot_1r_arm": lv["spot_1r_arm"],
+                    "spot_c2c_lock": lv["spot_c2c_lock"],
                     "c2c_armed": False,
-                    "delta": chosen_opt["delta"],
                     "spot_entry": spot,
                     "last_spot": spot,
+                    "peak_spot": spot,
                     "zone_tag": zone_tag,
                     "cum_flow_entry": cum_flow_val,
                     "apex_score": apex_score,
@@ -845,12 +869,11 @@ class LiveIndicatorTradingEngine:
             self._save_persistent_shadow_state()
 
             self._send_telegram_alert(
-                f"\n🧠 <b>[APEX 16 SHADOW ENTRY #{next_no}] {idx} {chosen_opt['strike']} {side}</b>\n"
+                f"\n🧠 <b>[APEX 16 SHADOW ENTRY #{next_no}] {idx} {chosen_opt['strike']} {side} (ATM)</b>\n"
                 f"📌 <b>Trigger:</b> <code>{zone_tag}</code> | <b>CumFlow:</b> <code>{cum_flow_val:+.0f}</code> | <b>Apex:</b> <code>{apex_score}</code> | <b>Mask:</b> <code>{bitmask_hex}</code>\n"
-                f"📊 <b>Option Entry:</b> <b>₹{entry_ltp:.2f}</b> (<code>1 Lot = {lot_size}</code> | Δ <code>{chosen_opt['delta']:.2f}</code>) | <b>Spot:</b> <code>{spot:.2f}</code>\n"
-                f"📍 <b>Spot SL / Tgt:</b> <code>{lv['spot_sl']:.2f}</code> / <code>{lv['spot_tgt']:.2f}</code> (<code>1:{lv['rr_ratio']}R</code>)\n"
-                f"🛑 <b>Opt SL:</b> <code>₹{sl_ltp:.2f}</code> (<code>₹-{est_risk:,.0f}</code>) | 🎯 <b>Opt Tgt:</b> <code>₹{tgt_ltp:.2f}</code> (<code>₹+{est_reward:,.0f}</code>)\n"
-                f"🛡️ <b>1:1R C2C Lock:</b> Arms at <code>₹{lv['c2c_arm_ltp']:.2f}</code>"
+                f"📊 <b>ATM Option:</b> <b>₹{entry_ltp:.2f}</b> (<code>1 Lot = {lot_size}</code>) | <b>Spot Entry:</b> <code>{spot:.2f}</code>\n"
+                f"🛑 <b>Spot SL:</b> <code>{lv['spot_sl']:.2f}</code> (<code>-{lv['spot_risk']:.1f} pt</code>) | 🎯 <b>Spot Tgt (1:{lv['rr_ratio']}R):</b> <code>{lv['spot_tgt']:.2f}</code> (<code>+{lv['spot_reward']:.1f} pt</code>)\n"
+                f"🛡️ <b>Spot 1:1R C2C Lock:</b> Arms at Spot <code>{lv['spot_1r_arm']:.2f}</code> → Locks <code>{lv['spot_c2c_lock']:.2f}</code>"
             )
             self.render_shadow_dashboard(hhmm)
 
@@ -892,16 +915,14 @@ class LiveIndicatorTradingEngine:
                     ep = float(p["entry_ltp"])
                     lp = float(p["last_ltp"])
                     pk = float(p["peak_ltp"])
-                    slp = float(p["sl_ltp"])
-                    tgp = float(p["tgt_ltp"])
                     qty = int(p["qty"])
                     mtm = round(((lp - ep) * qty) - 65.0, 2)
                     p_ic = "🟢" if mtm >= 0 else "🔴"
-                    c2c_tag = " | 🛡️<code>C2C-ARMED</code>" if p.get("c2c_armed") else ""
+                    c2c_tag = " | 🛡️<code>SPOT-C2C</code>" if p.get("c2c_armed") else ""
                     lines.extend([
                         f"• <b>#{p.get('shadow_no', '?')} {p['symbol']}</b> <code>{p['strike']} {p['side']}</code> (<code>{qty} Qty</code> | {p.get('zone_tag', '')}){c2c_tag}",
-                        f"  In: <b>₹{ep:.2f}</b> ({p['entry_time'][:5]}) → LTP: <b>₹{lp:.2f}</b> | Peak: <b>₹{pk:.2f}</b> | MTM: {p_ic} <b>₹{mtm:+,.2f}</b>",
-                        f"  Opt SL: <code>₹{slp:.2f}</code> | Opt Tgt: <code>₹{tgp:.2f}</code> | Spot In/Now: <code>{int(round(p['spot_entry']))}/{int(round(p['last_spot']))}</code>",
+                        f"  ATM Opt: <b>₹{ep:.2f}</b> ({p['entry_time'][:5]}) → LTP: <b>₹{lp:.2f}</b> | Peak: <b>₹{pk:.2f}</b> | MTM: {p_ic} <b>₹{mtm:+,.2f}</b>",
+                        f"  Spot In/Now: <code>{p['spot_entry']:.1f}/{p['last_spot']:.1f}</code> | Spot SL: <code>{p['spot_sl']:.1f}</code> | Spot Tgt: <code>{p['spot_tgt']:.1f}</code>",
                     ])
 
             lines.extend(["", f"📒 <b>TODAY'S CLOSED SHADOW TRADES</b>"])
