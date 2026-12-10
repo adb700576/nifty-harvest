@@ -43,7 +43,7 @@ except ImportError:
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
-ENGINE_VERSION = "V5.7_V3KING_1LOT_PURE"
+ENGINE_VERSION = "V5.8_V3KING_OI_RETEST"
 GIT_COMMIT_SHA = os.getenv("GITHUB_SHA", "LOCAL")[:7]
 CODE_BUILD_TAG = f"{ENGINE_VERSION} ({GIT_COMMIT_SHA})"
 
@@ -1073,6 +1073,7 @@ def add_full_indicators(df: pd.DataFrame, with_1h_sentiment: bool = False, fut_v
     x["vol_ratio"] = (x["volume"] / vol_sma20).fillna(1.0)
 
     c_range = (x["high"] - x["low"]).replace(0, 1e-6)
+    x["range"] = c_range
     x["body"] = (x["close"] - x["open"]).abs()
     x["body_ratio"] = x["body"] / c_range
     x["upper_wick"] = x["high"] - x[["open", "close"]].max(axis=1)
@@ -1141,12 +1142,13 @@ def is_vwap_whipsaw_chop(df_tf: pd.DataFrame, is_mcx_15m: bool = False) -> tuple
     if flips >= WHIPSAW_MAX_VWAP_FLIPS:
         return True, f"CHOP({flips}x VWAP)"
 
+    # Require flips >= 2 so a single clean morning reversal (e.g., 09:35) is never wiped as chop
     if not is_mcx_15m and len(sub) >= 6:
         vwap_now = float(sub["vwap"].iloc[-1])
         vwap_prev = float(sub["vwap"].iloc[-6])
         spot_ref = max(float(sub["close"].iloc[-1]), 1.0)
         vwap_move_pct = abs(vwap_now - vwap_prev) / spot_ref
-        if vwap_move_pct < WHIPSAW_MIN_VWAP_SLOPE and flips >= 1:
+        if vwap_move_pct < WHIPSAW_MIN_VWAP_SLOPE and flips >= 2:
             return True, "FLAT_VWAP_CHOP"
 
     return False, ""
@@ -1154,13 +1156,25 @@ def is_vwap_whipsaw_chop(df_tf: pd.DataFrame, is_mcx_15m: bool = False) -> tuple
 
 class FiveMinVwapReversalStrategy:
     """
-    5-Minute Index Options Strategy (Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry)
+    5-Minute Index Options Strategy:
+      - Normal Candles: Strict VWAP Cross ARM -> Rejection Candle -> Breakout Entry
+      - Huge Candles (>= 2.2x ATR) or Long Wicks Crossing Both Sides of VWAP:
+        Avoids chasing the extreme spike; requires 50% Midpoint / VWAP Retest hold first.
     """
 
     def __init__(self):
         self.armed_setup = {}
         self.pending_entry = {}
         self.last_eval_bar_ts = {}
+
+    def _is_huge_or_wick_trap_candle(self, bar: pd.Series, buf: float) -> bool:
+        h, l, vwap = float(bar["high"]), float(bar["low"]), float(bar["vwap"])
+        rng = float(bar.get("range", h - l))
+        atr = max(float(bar.get("atr14", rng * 0.5)), 1e-6)
+        is_huge = rng >= (2.2 * atr)
+        # Wicks pierced both above and below VWAP simultaneously
+        both_wicks_cross_vwap = (h >= vwap + (2.0 * buf)) and (l <= vwap - (2.0 * buf))
+        return is_huge or both_wicks_cross_vwap
 
     def _is_ce_arm_candle(self, bar: pd.Series, buf: float) -> bool:
         o, l, c, vwap = float(bar["open"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
@@ -1178,18 +1192,26 @@ class FiveMinVwapReversalStrategy:
         crossed_vwap = (max(o, h) >= vwap) and (c <= vwap - buf)
         return (strong_body or wick_reject) and crossed_vwap
 
-    def _is_ce_rejection_candle(self, bar: pd.Series, buf: float) -> bool:
+    def _is_ce_rejection_candle(self, bar: pd.Series, buf: float, arm: dict = None) -> bool:
         if not (float(bar["lower_wick"]) > float(bar["upper_wick"])):
             return False
-        c, vwap = float(bar["close"]), float(bar["vwap"])
-        near_vwap = abs(c - vwap) / max(vwap, 1.0) <= 0.0015
+        c, l, vwap = float(bar["close"]), float(bar["low"]), float(bar["vwap"])
+        if arm and arm.get("requires_50_retest"):
+            mid_px = float(arm.get("huge_mid", vwap))
+            tested_zone = (l <= max(mid_px, vwap) + buf) and (c >= min(mid_px, vwap) - buf)
+            return tested_zone and (c >= vwap)
+        near_vwap = abs(c - vwap) / max(vwap, 1.0) <= 0.0018
         return near_vwap and (c >= vwap - 2.0 * buf)
 
-    def _is_pe_rejection_candle(self, bar: pd.Series, buf: float) -> bool:
+    def _is_pe_rejection_candle(self, bar: pd.Series, buf: float, arm: dict = None) -> bool:
         if not (float(bar["upper_wick"]) > float(bar["lower_wick"])):
             return False
-        c, vwap = float(bar["close"]), float(bar["vwap"])
-        near_vwap = abs(c - vwap) / max(vwap, 1.0) <= 0.0015
+        c, h, vwap = float(bar["close"]), float(bar["high"]), float(bar["vwap"])
+        if arm and arm.get("requires_50_retest"):
+            mid_px = float(arm.get("huge_mid", vwap))
+            tested_zone = (h >= min(mid_px, vwap) - buf) and (c <= max(mid_px, vwap) + buf)
+            return tested_zone and (c <= vwap)
+        near_vwap = abs(c - vwap) / max(vwap, 1.0) <= 0.0018
         return near_vwap and (c <= vwap + 2.0 * buf)
 
     def _process_single_closed_bar(self, idx: str, closed_bar: pd.Series, tick_size: float = 0.05):
@@ -1220,25 +1242,38 @@ class FiveMinVwapReversalStrategy:
                 arm = None
 
         just_armed = False
+        is_huge_or_wick = self._is_huge_or_wick_trap_candle(closed_bar, bar_buf)
+        mid_50 = round_to_tick((high_px + low_px) / 2.0, tick_size)
+
         if self._is_ce_arm_candle(closed_bar, bar_buf) and (arm is None or arm["side"] == "PE"):
             self.pending_entry[idx] = None
             arm = {
-                "side": "CE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts,
-                "arm_anchor_sl": round_to_tick(low_px - bar_buf, tick_size), "bars_elapsed": 0,
+                "side": "CE",
+                "arm_time": bar_hhmm,
+                "arm_bar_ts": bar_ts,
+                "arm_anchor_sl": round_to_tick(mid_50 - bar_buf if is_huge_or_wick else low_px - bar_buf, tick_size),
+                "requires_50_retest": is_huge_or_wick,
+                "huge_mid": mid_50,
+                "bars_elapsed": 0,
             }
             self.armed_setup[idx] = arm
             just_armed = True
         elif self._is_pe_arm_candle(closed_bar, bar_buf) and (arm is None or arm["side"] == "CE"):
             self.pending_entry[idx] = None
             arm = {
-                "side": "PE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts,
-                "arm_anchor_sl": round_to_tick(high_px + bar_buf, tick_size), "bars_elapsed": 0,
+                "side": "PE",
+                "arm_time": bar_hhmm,
+                "arm_bar_ts": bar_ts,
+                "arm_anchor_sl": round_to_tick(mid_50 + bar_buf if is_huge_or_wick else high_px + bar_buf, tick_size),
+                "requires_50_retest": is_huge_or_wick,
+                "huge_mid": mid_50,
+                "bars_elapsed": 0,
             }
             self.armed_setup[idx] = arm
             just_armed = True
 
         if arm is not None and not just_armed and arm["arm_bar_ts"] != bar_ts and bar_hhmm >= "09:20":
-            if arm["side"] == "CE" and self._is_ce_rejection_candle(closed_bar, bar_buf):
+            if arm["side"] == "CE" and self._is_ce_rejection_candle(closed_bar, bar_buf, arm):
                 sp_entry = round_to_tick(high_px + bar_buf, tick_size)
                 sp_sl = round_to_tick(low_px - bar_buf, tick_size)
                 sp_risk = round(sp_entry - sp_sl, 2)
@@ -1247,8 +1282,9 @@ class FiveMinVwapReversalStrategy:
                     self.pending_entry[idx] = {
                         "side": "CE", "arm_time": arm["arm_time"], "candle_time": bar_hhmm,
                         "spot_entry": sp_entry, "spot_sl": sp_sl, "spot_target": sp_tgt, "spot_risk": sp_risk,
+                        "retest_tag": "50%_RETEST" if arm.get("requires_50_retest") else "STD",
                     }
-            elif arm["side"] == "PE" and self._is_pe_rejection_candle(closed_bar, bar_buf):
+            elif arm["side"] == "PE" and self._is_pe_rejection_candle(closed_bar, bar_buf, arm):
                 sp_entry = round_to_tick(low_px - bar_buf, tick_size)
                 sp_sl = round_to_tick(high_px + bar_buf, tick_size)
                 sp_risk = round(sp_sl - sp_entry, 2)
@@ -1257,6 +1293,7 @@ class FiveMinVwapReversalStrategy:
                     self.pending_entry[idx] = {
                         "side": "PE", "arm_time": arm["arm_time"], "candle_time": bar_hhmm,
                         "spot_entry": sp_entry, "spot_sl": sp_sl, "spot_target": sp_tgt, "spot_risk": sp_risk,
+                        "retest_tag": "50%_RETEST" if arm.get("requires_50_retest") else "STD",
                     }
 
     def replay_today_completed_bars(self, idx: str, df_5m: pd.DataFrame, tick_size: float = 0.05):
@@ -1359,7 +1396,8 @@ class FiveMinVwapReversalStrategy:
         if pend_now:
             st = f"PEND {pend_now['side']}@{pend_now['spot_entry']}"
         elif arm_now:
-            st = f"ARMED {arm_now['side']}@{arm_now['arm_time']}"
+            r50 = "(50%)" if arm_now.get("requires_50_retest") else ""
+            st = f"ARMED{r50} {arm_now['side']}@{arm_now['arm_time']}"
         else:
             st = "SCAN 5M SPOT"
         return {"action": "NONE", "status": st}
@@ -1591,7 +1629,6 @@ def _load_unresolved_orders() -> dict:
         return {}
     except Exception:
         log.exception("[ORDER SAFETY] Cannot read unresolved order ledger")
-        # Fail closed: malformed ledger must block new live orders.
         return {"LEDGER_READ_ERROR": {"status": "UNKNOWN"}}
 
 
@@ -1741,8 +1778,6 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str,
             )
             return {"status": "success", **result}
 
-        # Do not blindly retry. Cancel remaining quantity, then require manual/broker
-        # reconciliation if any part filled or final status cannot be confirmed.
         cancel_error = None
         try:
             cancel_response = requests.post(
@@ -1777,7 +1812,6 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str,
         }
 
     except requests.RequestException as exc:
-        # A POST timeout is ambiguous: broker may have accepted the order.
         log.exception("[ORDER SAFETY] Placement request failed; outcome may be unknown")
         _save_unresolved_order(f"UNKNOWN_{int(time.time())}", {
             "instrument_key": instrument_key,
@@ -1793,7 +1827,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str,
 
 
 # ==============================================================================
-# 6. UNIFIED V3 KING 1-LOT ENGINE (INDEX 5M SPOT VWAP + MCX MINI 15M VWAP)
+# 6. UNIFIED V3 KING 1-LOT ENGINE (ACTIVE OI/PCR/VWAP ENTRY & EXIT GUARDS)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1805,6 +1839,8 @@ class IntradayV3Engine:
         self.vwap_mcx_15m = FifteenMinMcxVwapSentimentStrategy()
         self.open_pcr = {idx: None for idx in INDICES}
         self.pcr_history = {idx: deque(maxlen=6) for idx in INDICES}
+        self.prev_chain_oi = {}   # {idx: {"pcr": float, "ce_oi": float, "pe_oi": float}}
+        self.latest_oi_delta = {} # {idx: {"pcr_delta": float, "ce_chg": float, "pe_chg": float}}
 
         self.micro = LiveMicrostructureEngine(access_token=UPSTOX_ACCESS_TOKEN, min_score=0) if HAS_MICRO_ENGINE else None
         self.live_intel = LiveIndicatorTradingEngine() if HAS_LIVE_INTEL else None
@@ -2015,8 +2051,8 @@ class IntradayV3Engine:
             (spot_ltp > c2c_sl + (2.0 * tick_sz)) if is_ce_dir else (spot_ltp < c2c_sl - (2.0 * tick_sz))
         )
 
-        # RULE 1: Wave-1 Achieved (>= 1.0R Spot) -> Ratchet SL to Slippage-Covered Cost-to-Cost
-        if (sp_r_now >= 1.0 or sp_max_r >= 1.0) and spot_safely_past_c2c:
+        # RULE 1: True Wave-1 Achieved (>= 1.05R Spot) -> Ratchet SL to Slippage-Covered Cost-to-Cost
+        if (sp_r_now >= 1.05 or sp_max_r >= 1.05) and spot_safely_past_c2c:
             better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
             if better_sl:
                 pos["spot_sl"] = c2c_sl
@@ -2024,10 +2060,10 @@ class IntradayV3Engine:
                 sp_sl = c2c_sl
                 changed = True
 
-        # RULE 2: Post-Wave-1 Exhaustion / VWAP Breakdown / 35% Retrace -> Slippage-Covered C2C Lock
-        in_decent_profit = (sp_max_r >= 0.75) or (opt_max_r >= 0.85)
-        fuel_exhausted = (fuel_score <= 35) or vwap_broken or (retrace_pct >= 0.35 and opt_max_r >= 0.70)
-        if in_decent_profit and fuel_exhausted and spot_safely_past_c2c:
+        # RULE 2: Before 1.05R, NEVER choke runners on a normal pullback candle while Spot is still on
+        # the right side of VWAP! Only lock C2C if VWAP actually breaks against the position.
+        in_decent_profit = (sp_max_r >= 0.85) or (opt_max_r >= 0.90)
+        if in_decent_profit and vwap_broken and spot_safely_past_c2c:
             better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
             if better_sl:
                 pos["spot_sl"] = c2c_sl
@@ -2035,8 +2071,8 @@ class IntradayV3Engine:
                 sp_sl = c2c_sl
                 changed = True
 
-        # RULE 3: Wave-2 Turbo Expansion (Fuel >= 70% past 1.15R, capped at 1:3.5R) -> One-Way Profit Ratchet
-        if fuel_score >= 70 and sp_r_now >= 1.15:
+        # RULE 3: Wave-2 Turbo Expansion (Fuel >= 70% past 1.25R, capped at 1:3.5R) -> One-Way Profit Ratchet
+        if fuel_score >= 70 and sp_r_now >= 1.25:
             expanded_tgt = round_to_tick(
                 (sp_entry + TURBO_RRR_TARGET * sp_risk) if is_ce_dir else (sp_entry - TURBO_RRR_TARGET * sp_risk),
                 tick_sz,
@@ -2057,11 +2093,11 @@ class IntradayV3Engine:
                 changed = True
 
         # RULE 4: Index Options Only — Full 1.0R breathing room for first 180s;
-        # tighten to 0.65R only after 180s if stalled (sp_max_r < 0.25) with weak fuel (<= 25%).
+        # tighten to 0.70R only after 180s if stalled (sp_max_r < 0.25) with weak fuel (<= 25%).
         if not is_mcx_pos and sp_max_r < 0.25 and not pos.get("trail_stage"):
             if elapsed_sec > ENTRY_GRACE_SEC and fuel_score <= 25:
                 tight_sl = round_to_tick(
-                    (sp_entry - 0.65 * sp_risk) if is_ce_dir else (sp_entry + 0.65 * sp_risk),
+                    (sp_entry - 0.70 * sp_risk) if is_ce_dir else (sp_entry + 0.70 * sp_risk),
                     tick_sz,
                 )
                 if (is_ce_dir and tight_sl > sp_sl) or (not is_ce_dir and tight_sl < sp_sl):
@@ -2475,18 +2511,31 @@ class IntradayV3Engine:
             return self.session_sched["nse_start"] <= hhmm <= self.session_sched["nse_end"]
         return any(st <= hhmm <= en for st, en in INDEX_WINDOWS)
 
-    def analyze_pcr(self, idx: str, chain: list) -> float:
+    def analyze_pcr_and_oi_walls(self, idx: str, spot: float, chain: list) -> float:
+        """Tracks live PCR, Call OI changes, and Put OI changes to detect Bull/Bear Traps & Reversals."""
         if not chain:
             return 1.0
         total_pe_oi = sum(float(r.get("put_options", {}).get("market_data", {}).get("oi", 0)) for r in chain)
         total_ce_oi = sum(float(r.get("call_options", {}).get("market_data", {}).get("oi", 0)) for r in chain)
-        pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
+        pcr = round(total_pe_oi / total_ce_oi, 3) if total_ce_oi > 0 else 1.0
         if self.open_pcr[idx] is None:
             self.open_pcr[idx] = pcr
         hist = self.pcr_history[idx]
-        if not hist or hist[-1] != pcr:
-            hist.append(pcr)
-        return pcr
+        if not hist or hist[-1] != round(pcr, 2):
+            hist.append(round(pcr, 2))
+
+        prev = self.prev_chain_oi.get(idx)
+        if prev is not None:
+            self.latest_oi_delta[idx] = {
+                "pcr_delta": round(pcr - prev["pcr"], 4),
+                "ce_chg": total_ce_oi - prev["ce_oi"],
+                "pe_chg": total_pe_oi - prev["pe_oi"],
+            }
+        else:
+            self.latest_oi_delta[idx] = {"pcr_delta": 0.0, "ce_chg": 0.0, "pe_chg": 0.0}
+
+        self.prev_chain_oi[idx] = {"pcr": pcr, "ce_oi": total_ce_oi, "pe_oi": total_pe_oi}
+        return round(pcr, 2)
 
     def get_performance_summary_lines(self, now_ist: datetime, live_mtm: float) -> list:
         today_str = now_ist.strftime("%Y-%m-%d")
@@ -2658,7 +2707,6 @@ class IntradayV3Engine:
             lines.extend(["", f"📊 <b>PERFORMANCE SUMMARY (NET ₹)</b>"])
             lines.extend(self.get_performance_summary_lines(now_ist, live_mtm))
 
-           
             new_msg_id = upsert_telegram_dashboard("\n".join(lines), self.dashboard_msg_id)
             if new_msg_id and new_msg_id != self.dashboard_msg_id:
                 self.dashboard_msg_id = new_msg_id
@@ -2711,7 +2759,6 @@ class IntradayV3Engine:
         threading.Thread(target=_pulse_loop, daemon=True).start()
 
     def close_position_now(self, pos_key: str, ltp: float, exit_reason: str, now_ist: datetime):
-        # Keep the position in persistent state until Upstox confirms a full exit fill.
         with self.pos_lock:
             pos = self.active_positions.get(pos_key)
             if not pos or pos.get("status") == "EXIT_PENDING":
@@ -2749,8 +2796,6 @@ class IntradayV3Engine:
             pos.get("tick_size", 0.05),
         )
         if order_res.get("status") != "success":
-            # Do not fabricate an exit price or journal a completed trade.
-            # Keep EXIT_PENDING persisted; manual broker reconciliation is required.
             with self.pos_lock:
                 current = self.active_positions.get(pos_key)
                 if current:
@@ -2892,7 +2937,7 @@ class IntradayV3Engine:
         if not is_mcx:
             active_expiry, is_today_exp = self.get_smart_expiry(idx, now_ist)
             chain = fetch_option_chain(cfg["spot_key"], active_expiry)
-            pcr = self.analyze_pcr(idx, chain)
+            pcr = self.analyze_pcr_and_oi_walls(idx, spot_now, chain)
             if self.live_intel is not None:
                 self.live_intel.evaluate_and_track(
                     idx=idx,
@@ -3025,6 +3070,19 @@ class IntradayV3Engine:
         spot_target = float(sig["spot_target"])
         spot_risk = max(float(sig["spot_risk"]), 1.0)
         setup_lbl = sig["setup"]
+
+        # OI Divergence / Trap Guard for Index Options: block Bull Trap CE & Bear Trap PE
+        if cfg["type"] == "INDEX_OPT":
+            oi_d = self.latest_oi_delta.get(idx, {})
+            ce_chg = float(oi_d.get("ce_chg", 0.0))
+            pe_chg = float(oi_d.get("pe_chg", 0.0))
+            pcr_d = float(oi_d.get("pcr_delta", 0.0))
+            if side == "CE" and ce_chg > 0 and pe_chg <= 0 and pcr_d <= -0.005:
+                log.info(f"[{idx}] OI_BULL_TRAP_BLOCKED CE (Call OI rising +{ce_chg:.0f}, PCR delta {pcr_d:+.4f})")
+                return
+            if side == "PE" and pe_chg > 0 and ce_chg <= 0 and pcr_d >= 0.005:
+                log.info(f"[{idx}] OI_BEAR_TRAP_BLOCKED PE (Put OI rising +{pe_chg:.0f}, PCR delta {pcr_d:+.4f})")
+                return
 
         apex_score = 50
         if self.micro is not None:
@@ -3175,7 +3233,6 @@ class IntradayV3Engine:
             sp_key = pos.get("spot_key", "")
             curr_spot = float(quotes.get(sp_key, {}).get("last_price", self.latest_spot_ltp.get(pos["symbol"], pos.get("last_spot", 0.0))))
 
-            # Work on a detached copy; commit updates only if the live position still exists.
             working_pos = dict(pos)
             working_pos["last_ltp"] = ltp
             trail_changed = self._compute_fuel_and_dynamic_trail(working_pos, ltp, curr_spot)
@@ -3192,6 +3249,31 @@ class IntradayV3Engine:
             sp_sl = float(pos.get("spot_sl", 0.0))
             sp_tgt = float(pos.get("spot_target", 0.0))
 
+            # Early OI + VWAP Reversal Exit Guard (wakes up APEX/OI monitoring while position is open)
+            early_oi_rev = False
+            if pos["type"] == "INDEX_OPT":
+                try:
+                    today_s = now_ist.strftime("%Y-%m-%d")
+                    e_dt = datetime.strptime(f"{today_s} {str(pos.get('entry_time', ''))[:8]}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+                    held_sec = (now_ist - e_dt).total_seconds()
+                except Exception:
+                    held_sec = 0.0
+
+                df_tf = self.latest_tf_dfs.get(pos["symbol"])
+                oi_d = self.latest_oi_delta.get(pos["symbol"], {})
+                if held_sec >= ENTRY_GRACE_SEC and df_tf is not None and len(df_tf) >= 2 and curr_spot > 0:
+                    prev_bar = df_tf.iloc[-2]
+                    vwap_tf = float(prev_bar.get("vwap", curr_spot))
+                    bar_close = float(prev_bar.get("close", curr_spot))
+                    ce_chg = float(oi_d.get("ce_chg", 0.0))
+                    pe_chg = float(oi_d.get("pe_chg", 0.0))
+                    pcr_d = float(oi_d.get("pcr_delta", 0.0))
+
+                    if is_ce_dir and bar_close < vwap_tf and curr_spot < vwap_tf and (ce_chg > 0 or pcr_d < -0.004):
+                        early_oi_rev = True
+                    elif (not is_ce_dir) and bar_close > vwap_tf and curr_spot > vwap_tf and (pe_chg > 0 or pcr_d > 0.004):
+                        early_oi_rev = True
+
             exit_reason = None
             if pos["type"] == "INDEX_OPT" and hhmm >= nse_exit_t:
                 exit_reason = "MUHURAT_EOD_EXIT" if self.session_sched.get("is_muhurat") else "EOD_EXIT_1515"
@@ -3201,6 +3283,8 @@ class IntradayV3Engine:
                 exit_reason = "SPOT_TARGET_HIT"
             elif pos["type"] == "INDEX_OPT" and ltp >= float(pos["entry_price"]) * (1.0 + OPTION_PROFIT_LOCK_PCT):
                 exit_reason = "OPT_+65%_TARGET"
+            elif early_oi_rev:
+                exit_reason = "EARLY_OI_VWAP_REV"
             elif curr_spot > 0 and sp_sl > 0 and ((is_ce_dir and curr_spot <= sp_sl) or (not is_ce_dir and curr_spot >= sp_sl)):
                 exit_reason = self._classify_sl_exit_reason(pos)
 
@@ -3307,7 +3391,7 @@ class IntradayV3Engine:
             f"────────────────────────────\n"
             f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Sizing:</b> <code>1 Lot (Index &amp; MCX Mini)</code> | <b>CB:</b> <code>{cb_txt}</code>\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⏰ <b>Index Slots (5m):</b> <code>09:15-10:30 &amp; 14:00-15:00 IST</code> (1 Lot | +65% Lock | 4-Rule Fuel Trail)\n"
+            f"⏰ <b>Index Slots (5m):</b> <code>09:15-10:30 &amp; 14:00-15:00 IST</code> (1 Lot | +65% Lock | OI + VWAP Guard)\n"
             f"🛢️ <b>MCX Mini (15m):</b> <code>09:00-23:00 IST</code> (1 Mini Lot | VWAP Cross ARM → Rej → Breakout)"
         )
         self.dashboard_msg_id = load_saved_dashboard_id()
