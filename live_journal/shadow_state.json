@@ -1,7 +1,7 @@
 {
   "date": "2026-12-10",
-  "shadow_counter": 4,
-  "shadow_day_pnl": -5588.39,
+  "shadow_counter": 5,
+  "shadow_day_pnl": -6093.77,
   "shadow_peak_pnl": 0.0,
   "shadow_positions": {},
   "shadow_closed": [
@@ -112,6 +112,33 @@
       "charges": 94.34,
       "net_pnl": 751.66,
       "cum_shadow_pnl": -5588.39
+    },
+    {
+      "shadow_no": 5,
+      "date": "2026-12-10",
+      "entry_time": "11:37:33",
+      "exit_time": "11:47:41",
+      "symbol": "FINNIFTY",
+      "strike": "28700 CE",
+      "side": "CE",
+      "qty": 60,
+      "entry_ltp": 541.2,
+      "exit_ltp": 534.55,
+      "peak_ltp": 543.6,
+      "spot_sl": 28650.64,
+      "spot_tgt": 28788.38,
+      "spot_entry": 28696.55,
+      "spot_exit": 28674.85,
+      "support_oi": 28500,
+      "resistance_oi": 28700,
+      "atr_left": 0.0,
+      "cum_flow": -18.49,
+      "bitmask_hex": "0x00",
+      "exit_reason": "ANYTIME_OI_FLOW_REV",
+      "gross_pnl": -399.0,
+      "charges": 106.38,
+      "net_pnl": -505.38,
+      "cum_shadow_pnl": -6093.77
     }
   ],
   "active_date": {
@@ -122,25 +149,25 @@
     "SENSEX": "2026-12-10"
   },
   "cum_flow": {
-    "NIFTY": 4.79,
-    "BANKNIFTY": 3.46,
-    "FINNIFTY": -19.02,
-    "MIDCPNIFTY": 56.11,
-    "SENSEX": 17.32
+    "NIFTY": 15.82,
+    "BANKNIFTY": 9.49,
+    "FINNIFTY": -18.49,
+    "MIDCPNIFTY": 63.52,
+    "SENSEX": 18.29
   },
   "cum_flow_ema_fast": {
-    "NIFTY": 3.9,
-    "BANKNIFTY": 2.53,
-    "FINNIFTY": -21.18,
-    "MIDCPNIFTY": 54.26,
-    "SENSEX": 16.39
+    "NIFTY": 16.88,
+    "BANKNIFTY": 11.48,
+    "FINNIFTY": -17.57,
+    "MIDCPNIFTY": 62.31,
+    "SENSEX": 19.17
   },
   "cum_flow_ema_slow": {
-    "NIFTY": 5.58,
-    "BANKNIFTY": 4.3,
-    "FINNIFTY": -22.54,
-    "MIDCPNIFTY": 49.74,
-    "SENSEX": 14.45
+    "NIFTY": 13.68,
+    "BANKNIFTY": 10.81,
+    "FINNIFTY": -16.25,
+    "MIDCPNIFTY": 60.3,
+    "SENSEX": 18.68
   },
   "day_open_spot": {
     "NIFTY": 25945.35,
@@ -157,7 +184,7 @@
     "SENSEX": 84781.42
   },
   "day_low_spot": {
-    "NIFTY": 25866.1,
+    "NIFTY": 25861.5,
     "BANKNIFTY": 64104.85,
     "FINNIFTY": 28665.75,
     "MIDCPNIFTY": 14511.3,
@@ -165,33 +192,28 @@
   },
   "last_shadow_exit_ts": {
     "NIFTY": 1796875853.3922203,
-    "FINNIFTY": 1796879369.997813,
+    "FINNIFTY": 1796883463.0331545,
     "SENSEX": 1796878220.6157794
   },
   "last_shadow_bar_ts": {
-    "FINNIFTY": "2026-12-10 10:15:00+05:30",
-    "MIDCPNIFTY": "2026-12-10 10:30:00+05:30",
-    "NIFTY": "2026-12-10 10:25:00+05:30",
-    "SENSEX": "2026-12-10 10:25:00+05:30",
-    "BANKNIFTY": "2026-12-10 10:25:00+05:30"
+    "FINNIFTY": "2026-12-10 11:30:00+05:30",
+    "MIDCPNIFTY": "2026-12-10 11:40:00+05:30",
+    "NIFTY": "2026-12-10 11:40:00+05:30",
+    "SENSEX": "2026-12-10 11:40:00+05:30",
+    "BANKNIFTY": "2026-12-10 11:40:00+05:30"
   },
   "zone_whipsaw_history": {
     "NIFTY": [],
     "BANKNIFTY": [],
     "FINNIFTY": [
       [
-        1796877502.4055603,
-        28690.85,
-        "SPOT_SL_HIT"
+        1796883463.0331635,
+        28696.55,
+        "ANYTIME_OI_FLOW_REV"
       ]
     ],
     "MIDCPNIFTY": [],
-    "SENSEX": [
-      [
-        1796878220.6157887,
-        84512.26,
-        "SPOT_SL_HIT"
-      ]
-    ]
-  }
+    "SENSEX": []
+  },
+  "huge_candle_state": {}
 }
