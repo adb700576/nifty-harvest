@@ -112,7 +112,7 @@ class LiveIndicatorTradingEngine:
         self.last_shadow_bar_ts = {}
         self.zone_whipsaw_history = {}  # {idx: [(ts, spot_entry, exit_reason), ...]}
 
-        self.shadow_dash_msg_id = self._load_shadow_dashboard_id()
+        self.shadow_dash_msg_id = None
         self.dash_pulse = False
         self.last_dash_render_ts = 0.0
 
