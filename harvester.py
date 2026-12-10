@@ -8,7 +8,7 @@ import requests
 import pandas as pd
 
 IST = pytz.timezone("Asia/Kolkata")
-DB_PATH = os.getenv("VAULT_DB_PATH", "nifty_vault.db")
+DB_PATH = os.getenv("VAULT_DB_PATH", "live_journal/nifty_vault.db")
 BASE_URL = "https://api.upstox.com"
 
 ACCESS_TOKEN = ""
@@ -27,7 +27,14 @@ def norm_pdf(x: float) -> float:
     return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
 
 
-def calculate_full_greeks(spot: float, strike: float, t_years: float, opt_price: float, opt_type: str = "CE", r: float = 0.07):
+def calculate_full_greeks(
+    spot: float,
+    strike: float,
+    t_years: float,
+    opt_price: float,
+    opt_type: str = "CE",
+    r: float = 0.07,
+):
     """Computes IV, Delta, Gamma, Daily Theta, and Vega using Black-Scholes."""
     if spot <= 0 or strike <= 0 or t_years <= 0 or opt_price <= 0.05:
         return 0.0, 0.0, 0.0, 0.0, 0.0
@@ -105,6 +112,10 @@ def is_clean_trading_minute(ts_str: str) -> bool:
 
 
 def init_db():
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("""
@@ -143,7 +154,6 @@ def init_db():
         )
     """)
 
-    # जुन्या टेबलमध्ये नवीन कॉलम्स नसल्यास सुरक्षितपणे जोडा
     existing_opt_cols = {row[1] for row in cur.execute("PRAGMA table_info(nifty_options_1m);").fetchall()}
     required_opt_cols = {
         "date": "TEXT",
@@ -198,7 +208,6 @@ def get_nifty_spot_history(target_date: str):
         print(f"[-] {target_date} साठी NIFTY 50 स्पॉट कॅन्डल्स मिळाल्या नाहीत.", flush=True)
         return None, {}
 
-    # कालक्रमानुसार लावा आणि फक्त 09:20 ते 15:10 IST ठेवा
     raw_candles = sorted(raw_candles, key=lambda x: str(x[0]))
     clean_candles = [c for c in raw_candles if is_clean_trading_minute(str(c[0]))]
     if not clean_candles:
@@ -221,9 +230,12 @@ def get_nifty_spot_history(target_date: str):
     conn.commit()
     conn.close()
 
-    spot_mid_or_close = float(clean_candles[-1][4])
-    print(f"[+] [Harvester] {target_date} NIFTY 50 स्पॉट (09:20-15:10): {len(clean_candles)} कॅन्डल्स | Close: {spot_mid_or_close}", flush=True)
-    return spot_mid_or_close, spot_map
+    spot_close_latest = float(clean_candles[-1][4])
+    print(
+        f"[+] [Harvester] {target_date} NIFTY 50 स्पॉट (09:20-15:10): {len(clean_candles)} कॅन्डल्स | Close: {spot_close_latest}",
+        flush=True,
+    )
+    return spot_close_latest, spot_map
 
 
 def harvest_options_for_date(target_date: str, spot_price: float, spot_map: dict):
@@ -265,7 +277,6 @@ def harvest_options_for_date(target_date: str, spot_price: float, spot_map: dict
     diffs = [round(exp_strikes[i + 1] - exp_strikes[i], 2) for i in range(len(exp_strikes) - 1) if (exp_strikes[i + 1] - exp_strikes[i]) > 0]
     strike_step = float(min(diffs)) if diffs else 50.0
 
-    # दिवसाच्या लो ते हाय पर्यंतचे सर्व ±10 स्ट्राइक्स कव्हर करा
     day_min_sp = min(spot_map.values()) if spot_map else spot_price
     day_max_sp = max(spot_map.values()) if spot_map else spot_price
     low_atm = round(day_min_sp / strike_step) * strike_step
@@ -274,7 +285,10 @@ def harvest_options_for_date(target_date: str, spot_price: float, spot_map: dict
         s for base in (low_atm, high_atm)
         for s in [base + (i * strike_step) for i in range(-10, 11)]
     })
-    print(f"[+] [Harvester] ट्रॅक करायचे स्ट्राइक्स (±10 Strikes, Step {strike_step}): {len(strikes_to_track)} strikes", flush=True)
+    print(
+        f"[+] [Harvester] ट्रॅक करायचे स्ट्राइक्स (±10 Strikes, Step {strike_step}): {len(strikes_to_track)} strikes",
+        flush=True,
+    )
 
     df_target = df_opt[
         (df_opt["expiry"] == active_expiry)
@@ -299,7 +313,6 @@ def harvest_options_for_date(target_date: str, spot_price: float, spot_map: dict
         if not c_list:
             continue
 
-        # कालक्रमानुसार लावून 09:20-15:10 फिल्टर लावा आणि minute-by-minute price_change / change_oi / buildup काढा
         c_list = sorted(c_list, key=lambda x: str(x[0]))
         clean_c_list = [c for c in c_list if is_clean_trading_minute(str(c[0]))]
 
@@ -342,7 +355,10 @@ def harvest_options_for_date(target_date: str, spot_price: float, spot_map: dict
     spot_count = cur.fetchone()[0]
     conn.close()
 
-    print(f"✅ [{target_date}] व्हॉल्टमध्ये एकूण {total_opt_candles} स्वच्छ ऑप्शन रेकॉर्ड्स (09:20-15:10) सेव्ह झाले (Total Spot rows: {spot_count}).", flush=True)
+    print(
+        f"✅ [{target_date}] व्हॉल्टमध्ये एकूण {total_opt_candles} स्वच्छ ऑप्शन रेकॉर्ड्स (09:20-15:10) सेव्ह झाले (Total Spot rows: {spot_count}).",
+        flush=True,
+    )
 
 
 def get_target_dates_to_harvest() -> list:
@@ -353,7 +369,6 @@ def get_target_dates_to_harvest() -> list:
     now_ist = datetime.datetime.now(IST)
     dates = []
     probe = now_ist
-    # चालू ट्रेडिंग दिवस आणि मागील ट्रेडिंग दिवस (जेणेकरून कालचा व आजचा दोन्ही डेटा सिंक राहतील)
     while len(dates) < 2:
         if probe.weekday() < 5:
             dates.append(probe.strftime("%Y-%m-%d"))
