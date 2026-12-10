@@ -2658,9 +2658,7 @@ class IntradayV3Engine:
             lines.extend(["", f"📊 <b>PERFORMANCE SUMMARY (NET ₹)</b>"])
             lines.extend(self.get_performance_summary_lines(now_ist, live_mtm))
 
-            if self.live_intel is not None:
-                lines.extend(self.live_intel.get_telegram_dashboard_lines())
-
+           
             new_msg_id = upsert_telegram_dashboard("\n".join(lines), self.dashboard_msg_id)
             if new_msg_id and new_msg_id != self.dashboard_msg_id:
                 self.dashboard_msg_id = new_msg_id
@@ -3312,7 +3310,7 @@ class IntradayV3Engine:
             f"⏰ <b>Index Slots (5m):</b> <code>09:15-10:30 &amp; 14:00-15:00 IST</code> (1 Lot | +65% Lock | 4-Rule Fuel Trail)\n"
             f"🛢️ <b>MCX Mini (15m):</b> <code>09:00-23:00 IST</code> (1 Mini Lot | VWAP Cross ARM → Rej → Breakout)"
         )
-        self.dashboard_msg_id = None
+        self.dashboard_msg_id = load_saved_dashboard_id()
         self.start_heartbeat_thread()
 
         while True:
