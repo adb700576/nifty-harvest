@@ -74,7 +74,7 @@ _GSHEET_BOOK = None
 
 # Session & Prime Time Slots (IST) - Index Prime (09:15-10:30 & 14:00-15:00) & MCX (09:00-23:00)
 SESSION_MAX_RUNTIME_SEC = 20700
-INDEX_WINDOWS = (("09:15", "10:30"), ("14:00", "15:00"))
+INDEX_WINDOWS = (("09:15", "10:30"), ("13:00", "15:00"))
 INDEX_EXIT_TIME = "15:15"
 
 MCX_WINDOWS = (("09:00", "23:00"),)
