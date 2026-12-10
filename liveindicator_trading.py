@@ -1,8 +1,8 @@
 # ==============================================================================
-# LIVE INDICATOR TRADING & SHADOW VIRTUAL P&L ENGINE (APEX 16 • SUP/RES + CUM FLOW)
-# Logic: Day Cumulative Flow + Tight 0.07% OI Wall Zone + Huge Candle 50% Retest/Trap
+# LIVE INDICATOR TRADING & SHADOW VIRTUAL P&L ENGINE (APEX 16 • PULLBACK & RETEST)
+# Logic: Strict VWAP Trend Alignment + 3-Step Pullback & Retest (ARM -> RETEST -> BREAK)
+# Setups: Support/VWAP Bounce Retest (CE) | Support Breakdown Retest (PE) | Huge 50% Retest
 # Execution: Pure ATM Strike + Capped Pure Spot SL (<=0.16%) / 1:1R C2C / 1:2R-3R Tgt
-# Chop Guard: 3-Bar Range Compression Filter + Flow Separation (+1.2) + Zone Whipsaw Lock
 # Exit Guard: Confirmed Anytime OI/Flow + 5m Candle Breakdown/Breakout Reversal
 # Sorting: Prefix-Reversal Pancake Sort for Radar Momentum Ranking
 # ==============================================================================
@@ -66,16 +66,19 @@ SHADOW_FIELDS = [
 class LiveIndicatorTradingEngine:
     """
     Read-Only Institutional Microstructure & Shadow P&L Engine (APEX 16):
-      1. Accumulates Day-Long Cumulative Flow (Price Tick * Vol + Delta-PCR + OI Wall Shifts)
-         from 09:15 IST onwards (resets daily, persisted across session handovers).
-      2. Enters Pure ATM CE/PE via two institutional triggers:
-         a) OI Wall Zone (within 0.07% of Support/Resistance) + Strong CumFlow + 5m Candle
-         b) Huge Impulse Candle (>=2.2x ATR) 50% Midpoint Retest OR 50% Trap Reversal
+      1. Enforces Strict VWAP Trend Alignment:
+         - CE only when Spot > VWAP (never buys falling knives below VWAP).
+         - PE only when Spot < VWAP (captures support breakdowns & resistance rejections).
+      2. Never enters on a single raw green/red candle — enforces a 3-Step State Machine:
+         Step 1 (ARM): Impulse move / wall break establishes directional bias.
+         Step 2 (RETEST): Price pulls back to OI Wall, VWAP, or Huge Candle 50% Midpoint
+                          and forms a confirmed rejection candle.
+         Step 3 (TRIGGER): Live Spot breaks past the Retest Candle High (CE) or Low (PE).
       3. Controls SL (capped at 0.16% spot), 1:1R C2C Lock, and 1:2R-3R Target 100% on Spot.
     """
 
-    def __init__(self, zone_proximity_pct: float = 0.0007, max_spot_risk_pct: float = 0.0016):
-        self.zone_proximity_pct = zone_proximity_pct  # 0.07% (~18 pts NIFTY, ~20 pts FINNIFTY, ~45 pts BANKNIFTY)
+    def __init__(self, zone_proximity_pct: float = 0.0008, max_spot_risk_pct: float = 0.0016):
+        self.zone_proximity_pct = zone_proximity_pct  # 0.08% (~20 pts NIFTY, ~23 pts FINNIFTY, ~50 pts BANKNIFTY)
         self.max_spot_risk_pct = max_spot_risk_pct    # 0.16% hard cap (~41 pts NIFTY, ~46 pts FINNIFTY)
         self.lock = threading.Lock()
         self.dash_lock = threading.Lock()
@@ -96,8 +99,13 @@ class LiveIndicatorTradingEngine:
         self.day_high_spot = {}
         self.day_low_spot = {}
 
-        # Huge impulse candle tracker per symbol: {idx: {"bar_ts": str, "dir": "BULL"|"BEAR", "high": float, "low": float, "mid": float}}
+        # Huge impulse candle tracker per symbol
         self.huge_candle_state = {}
+
+        # 3-Step Pullback & Retest State Machine per symbol:
+        # {idx: {"stage": "ARMED"|"RETEST_READY", "side": "CE"|"PE", "setup_tag": str,
+        #        "arm_ts": str, "zone_lvl": float, "trigger_px": float, "retest_anchor": float, "bars": int}}
+        self.retest_setup = {}
 
         # Latest live summary per symbol for 2nd Pinned Telegram Dashboard
         self.latest_intel = {}
@@ -110,8 +118,9 @@ class LiveIndicatorTradingEngine:
         self.shadow_peak_pnl = 0.0
         self.last_shadow_exit_ts = {}
         self.last_shadow_bar_ts = {}
-        self.zone_whipsaw_history = {}  # {idx: [(ts, spot_entry, exit_reason), ...]}
+        self.zone_whipsaw_history = {}
 
+        # Always start fresh pin on new session boot so 2nd Pin never gets lost
         self.shadow_dash_msg_id = None
         self.dash_pulse = False
         self.last_dash_render_ts = 0.0
@@ -137,18 +146,6 @@ class LiveIndicatorTradingEngine:
             requests.post(url, json=payload, timeout=8)
         except Exception as e:
             log.warning(f"[SHADOW TELEGRAM] Alert error: {e}")
-
-    def _load_shadow_dashboard_id(self):
-        today_str = datetime.now(IST).strftime("%Y-%m-%d")
-        if os.path.isfile(SHADOW_DASHBOARD_FILE):
-            try:
-                with open(SHADOW_DASHBOARD_FILE, "r", encoding="utf-8") as f:
-                    st = json.load(f)
-                if st.get("date") == today_str and st.get("message_id"):
-                    return int(st["message_id"])
-            except Exception:
-                pass
-        return None
 
     def _save_shadow_dashboard_id(self, msg_id: int):
         if not msg_id:
@@ -225,6 +222,7 @@ class LiveIndicatorTradingEngine:
                 "last_shadow_bar_ts": dict(self.last_shadow_bar_ts),
                 "zone_whipsaw_history": dict(self.zone_whipsaw_history),
                 "huge_candle_state": dict(self.huge_candle_state),
+                "retest_setup": dict(self.retest_setup),
             }
         try:
             tmp = SHADOW_STATE_FILE + ".tmp"
@@ -261,6 +259,7 @@ class LiveIndicatorTradingEngine:
                 self.last_shadow_bar_ts.update(st.get("last_shadow_bar_ts") or {})
                 self.zone_whipsaw_history.update(st.get("zone_whipsaw_history") or {})
                 self.huge_candle_state.update(st.get("huge_candle_state") or {})
+                self.retest_setup.update(st.get("retest_setup") or {})
             log.info(
                 f"[SHADOW RESTORED] {len(self.shadow_closed)} closed | {len(self.shadow_positions)} open | Net: ₹{self.shadow_day_pnl:+.2f}"
             )
@@ -354,7 +353,6 @@ class LiveIndicatorTradingEngine:
                     max_ce_oi = ce_oi
                     res_k = int(strike)
 
-            # Pick exact ATM strike (nearest strike to current spot, just like live_engine)
             dist_from_atm = abs(strike - atm_strike)
             if dist_from_atm <= step:
                 ce_ltp = float(ce_mkt.get("ltp") or 0.0)
@@ -392,7 +390,7 @@ class LiveIndicatorTradingEngine:
     def _get_5m_candle_context(self, idx: str, df_1m: pd.DataFrame, spot: float, atr_1m: float) -> dict:
         """
         Returns latest closed 5m candle, 3-bar range compression check, AND detects/tracks
-        Huge Impulse Candles (>= 2.2x ATR5m with >= 55% body) for 50% Retest or Trap Reversal.
+        Huge Impulse Candles (>= 2.2x ATR5m with >= 55% body).
         """
         if df_1m is None or len(df_1m) < 6:
             return {}
@@ -412,7 +410,6 @@ class LiveIndicatorTradingEngine:
         lower_wick = min(o_p, c_p) - l_p
         upper_wick = h_p - max(o_p, c_p)
 
-        # Detect Huge Candle (>= 2.2x 5m ATR and strong body >= 55%)
         atr_5m = max(atr_1m * 2.2, spot * 0.0012)
         is_huge_candle = (rng >= (2.2 * atr_5m)) and (body_ratio >= 0.55)
 
@@ -432,7 +429,6 @@ class LiveIndicatorTradingEngine:
             seen = hc.setdefault("seen_bars", [])
             if bar_ts not in seen:
                 seen.append(bar_ts)
-            # Expire huge candle setup after 6 closed 5m bars (30 mins)
             if len(seen) > 7:
                 self.huge_candle_state.pop(idx, None)
                 hc = None
@@ -441,13 +437,15 @@ class LiveIndicatorTradingEngine:
         if len(df_5m) >= 4:
             recent_3 = df_5m.iloc[-4:-1]
             box_span = float(recent_3["high"].max() - recent_3["low"].min())
-            min_trending_span = max(atr_1m * 3.5, spot * 0.0018)  # ~45 pts on NIFTY
+            min_trending_span = max(atr_1m * 3.5, spot * 0.0018)
             if box_span < min_trending_span:
                 is_choppy_box = True
 
         return {
             "bar_ts": bar_ts,
             "open": o_p, "high": h_p, "low": l_p, "close": c_p,
+            "lower_wick_ratio": lower_wick / rng,
+            "upper_wick_ratio": upper_wick / rng,
             "is_bull_bar": (c_p > o_p) or ((lower_wick / rng) >= 0.45 and c_p >= (l_p + 0.55 * rng)),
             "is_bear_bar": (c_p < o_p) or ((upper_wick / rng) >= 0.45 and c_p <= (h_p - 0.55 * rng)),
             "is_choppy_box": is_choppy_box,
@@ -523,6 +521,152 @@ class LiveIndicatorTradingEngine:
             "rr_ratio": round(spot_reward / max(spot_risk, 1.0), 1),
         }
 
+    def _update_pullback_retest_state(
+        self,
+        idx: str,
+        spot: float,
+        vwap: float,
+        zone_pts: float,
+        sup_strike: int,
+        res_strike: int,
+        cum_slope_bull: bool,
+        cum_slope_bear: bool,
+        bar_5m: dict,
+        is_choppy_box: bool,
+    ) -> dict:
+        """
+        3-Step Pullback & Retest Engine (Never enters on a single raw green/red candle):
+          Stage 1 (ARMED): Trend aligned with VWAP + CumFlow + Wall Break/Bounce or Huge Candle.
+          Stage 2 (RETEST_READY): Subsequent closed 5m candle pulls back to retest the zone/VWAP/50%-Mid
+                                  with a confirmed rejection wick/close, setting exact Trigger High/Low.
+          Stage 3 (FIRE_NOW): Live Spot breaks past the Retest Candle's Trigger High (CE) or Low (PE).
+        """
+        if not bar_5m:
+            return {"action": "NONE", "label": ""}
+
+        bar_ts = bar_5m["bar_ts"]
+        o_p, h_p, l_p, c_p = bar_5m["open"], bar_5m["high"], bar_5m["low"], bar_5m["close"]
+        hc = bar_5m.get("huge_candle")
+        st = self.retest_setup.get(idx)
+
+        # Check live tick breakout on an already-confirmed RETEST_READY setup
+        if st is not None and st.get("stage") == "RETEST_READY":
+            if st["side"] == "CE":
+                if spot <= st["retest_anchor"] - (0.5 * zone_pts) or spot < vwap:
+                    self.retest_setup.pop(idx, None)
+                    st = None
+                elif spot >= st["trigger_px"]:
+                    fired = dict(st)
+                    self.retest_setup.pop(idx, None)
+                    return {"action": "FIRE_NOW", **fired}
+            elif st["side"] == "PE":
+                if spot >= st["retest_anchor"] + (0.5 * zone_pts) or spot > vwap:
+                    self.retest_setup.pop(idx, None)
+                    st = None
+                elif spot <= st["trigger_px"]:
+                    fired = dict(st)
+                    self.retest_setup.pop(idx, None)
+                    return {"action": "FIRE_NOW", **fired}
+
+        # Evaluate state transitions only once per newly closed 5m candle
+        if st is not None and st.get("last_bar_ts") == bar_ts:
+            return {
+                "action": "WAIT",
+                "label": f"{'🎯TRIG' if st['stage']=='RETEST_READY' else '⏳RETEST'} {st['side']}@{int(round(st['trigger_px'] if st['stage']=='RETEST_READY' else st['zone_lvl']))}",
+            }
+
+        if st is not None:
+            st["last_bar_ts"] = bar_ts
+            st["bars"] = int(st.get("bars", 0)) + 1
+            # Expire setup if not triggered within 5 closed 5m bars (25 mins)
+            if st["bars"] > 5:
+                self.retest_setup.pop(idx, None)
+                st = None
+            # Invalidate if spot loses VWAP alignment
+            elif st["side"] == "CE" and c_p < vwap:
+                self.retest_setup.pop(idx, None)
+                st = None
+            elif st["side"] == "PE" and c_p > vwap:
+                self.retest_setup.pop(idx, None)
+                st = None
+
+        # Transition ARMED -> RETEST_READY when a closed 5m candle pulls back to zone & rejects
+        if st is not None and st.get("stage") == "ARMED" and st.get("arm_ts") != bar_ts:
+            z_lvl = float(st["zone_lvl"])
+            if st["side"] == "CE":
+                # Pullback candle dipped near Support / VWAP / 50% Midpoint and closed above it
+                pulled_back = (l_p <= z_lvl + (0.8 * zone_pts)) and (c_p >= z_lvl - (0.3 * zone_pts))
+                rejected_up = (bar_5m["lower_wick_ratio"] >= 0.35) or (c_p > o_p and l_p < o_p)
+                if pulled_back and rejected_up and c_p > vwap and cum_slope_bull:
+                    st["stage"] = "RETEST_READY"
+                    st["trigger_px"] = round(h_p + (0.15 * zone_pts), 2)
+                    st["retest_anchor"] = round(min(l_p, z_lvl), 2)
+            elif st["side"] == "PE":
+                # Pullback candle bounced up near broken Support / Resistance / VWAP / 50% Midpoint and rejected down
+                pulled_back = (h_p >= z_lvl - (0.8 * zone_pts)) and (c_p <= z_lvl + (0.3 * zone_pts))
+                rejected_down = (bar_5m["upper_wick_ratio"] >= 0.35) or (c_p < o_p and h_p > o_p)
+                if pulled_back and rejected_down and c_p < vwap and cum_slope_bear:
+                    st["stage"] = "RETEST_READY"
+                    st["trigger_px"] = round(l_p - (0.15 * zone_pts), 2)
+                    st["retest_anchor"] = round(max(h_p, z_lvl), 2)
+
+        # Look for fresh ARM setup only when no active RETEST_READY setup is waiting
+        if st is None:
+            # 1. Huge Impulse Candle ARM (waits for subsequent 50% midpoint pullback retest)
+            if hc is not None and hc.get("bar_ts") == bar_ts:
+                if hc["dir"] == "BULL" and c_p > vwap and cum_slope_bull:
+                    st = {
+                        "stage": "ARMED", "side": "CE", "setup_tag": f"HUGE_50_RETEST@{int(round(hc['mid']))}",
+                        "arm_ts": bar_ts, "last_bar_ts": bar_ts, "zone_lvl": float(hc["mid"]),
+                        "trigger_px": float(hc["high"]), "retest_anchor": float(hc["mid"]), "bars": 0,
+                    }
+                    self.retest_setup[idx] = st
+                elif hc["dir"] == "BEAR" and c_p < vwap and cum_slope_bear:
+                    st = {
+                        "stage": "ARMED", "side": "PE", "setup_tag": f"HUGE_50_RETEST@{int(round(hc['mid']))}",
+                        "arm_ts": bar_ts, "last_bar_ts": bar_ts, "zone_lvl": float(hc["mid"]),
+                        "trigger_px": float(hc["low"]), "retest_anchor": float(hc["mid"]), "bars": 0,
+                    }
+                    self.retest_setup[idx] = st
+
+            # 2. Trend-Aligned OI Wall / VWAP Impulse ARM (requires non-choppy 5m range)
+            if st is None and not is_choppy_box:
+                # Bullish ARM (strictly Spot > VWAP): bounce off OI Support or breakout above Resistance/VWAP
+                if c_p > vwap and cum_slope_bull and bar_5m["is_bull_bar"]:
+                    if abs(l_p - sup_strike) <= (1.5 * zone_pts) or (o_p <= vwap and c_p > vwap + (0.4 * zone_pts)):
+                        ref_lvl = float(sup_strike) if abs(l_p - sup_strike) <= (1.5 * zone_pts) else round(vwap, 2)
+                        st = {
+                            "stage": "ARMED", "side": "CE", "setup_tag": f"RETEST_CE@{int(round(ref_lvl))}",
+                            "arm_ts": bar_ts, "last_bar_ts": bar_ts, "zone_lvl": ref_lvl,
+                            "trigger_px": round(h_p, 2), "retest_anchor": round(l_p, 2), "bars": 0,
+                        }
+                        self.retest_setup[idx] = st
+
+                # Bearish ARM (strictly Spot < VWAP): rejection from OI Resistance OR clean Support Breakdown
+                elif c_p < vwap and cum_slope_bear and bar_5m["is_bear_bar"]:
+                    if abs(h_p - res_strike) <= (1.5 * zone_pts):
+                        st = {
+                            "stage": "ARMED", "side": "PE", "setup_tag": f"RES_RETEST@{res_strike}",
+                            "arm_ts": bar_ts, "last_bar_ts": bar_ts, "zone_lvl": float(res_strike),
+                            "trigger_px": round(l_p, 2), "retest_anchor": round(h_p, 2), "bars": 0,
+                        }
+                        self.retest_setup[idx] = st
+                    elif (o_p >= sup_strike - (0.3 * zone_pts) and c_p < sup_strike - (0.4 * zone_pts)) or (o_p >= vwap and c_p < vwap - (0.4 * zone_pts)):
+                        ref_lvl = float(sup_strike) if o_p >= sup_strike - (0.3 * zone_pts) else round(vwap, 2)
+                        st = {
+                            "stage": "ARMED", "side": "PE", "setup_tag": f"BRK_RETEST@{int(round(ref_lvl))}",
+                            "arm_ts": bar_ts, "last_bar_ts": bar_ts, "zone_lvl": ref_lvl,
+                            "trigger_px": round(l_p, 2), "retest_anchor": round(h_p, 2), "bars": 0,
+                        }
+                        self.retest_setup[idx] = st
+
+        if st is not None:
+            return {
+                "action": "WAIT",
+                "label": f"{'🎯TRIG' if st['stage']=='RETEST_READY' else '⏳RETEST'} {st['side']}@{int(round(st['trigger_px'] if st['stage']=='RETEST_READY' else st['zone_lvl']))}",
+            }
+        return {"action": "NONE", "label": ""}
+
     def evaluate_and_track(
         self,
         idx: str,
@@ -551,6 +695,7 @@ class LiveIndicatorTradingEngine:
                 self.day_high_spot[idx] = spot
                 self.day_low_spot[idx] = spot
                 self.huge_candle_state.pop(idx, None)
+                self.retest_setup.pop(idx, None)
             else:
                 self.day_high_spot[idx] = max(self.day_high_spot.get(idx, spot), spot)
                 self.day_low_spot[idx] = min(self.day_low_spot.get(idx, spot), spot)
@@ -570,15 +715,16 @@ class LiveIndicatorTradingEngine:
             self.prev_ce_wall_oi[idx] = cm["res_ce_oi"]
             self.prev_pe_wall_oi[idx] = cm["sup_pe_oi"]
 
-            # 1. ACCUMULATE DAY-LONG CUMULATIVE FLOW (09:15 -> NOW)
+            # 1. ACCUMULATE DAY-LONG CUMULATIVE FLOW (Accurate OI Wall Writing Logic)
             last_sp = self.prev_spot.get(idx, spot)
             tick_dir = 1 if spot > last_sp else (-1 if spot < last_sp else 0)
             self.prev_spot[idx] = spot
 
+            # Note: New Call writing (ce_wall_chg > 0) & Put unwinding (pe_wall_chg < 0) are bearish
             tick_delta = (
                 (tick_dir * max(vol_ratio, 0.5))
                 + (pcr_delta * 30.0)
-                + (1.5 if ce_wall_chg < 0 else (-0.5 if ce_wall_chg > 0 else 0.0))
+                + (-1.5 if ce_wall_chg > 0 else (0.5 if ce_wall_chg < 0 and spot > vwap else 0.0))
                 + (1.5 if pe_wall_chg > 0 else (-1.5 if pe_wall_chg < 0 else 0.0))
             )
             new_cum = round(self.cum_flow.get(idx, 0.0) + tick_delta, 2)
@@ -586,16 +732,14 @@ class LiveIndicatorTradingEngine:
 
             fast_prev = self.cum_flow_ema_fast.get(idx, new_cum)
             slow_prev = self.cum_flow_ema_slow.get(idx, new_cum)
-            fast_ema = round((0.18 * new_cum) + (0.82 * fast_prev), 2)
-            slow_ema = round((0.04 * new_cum) + (0.96 * slow_prev), 2)
+            fast_ema = round((0.20 * new_cum) + (0.80 * fast_prev), 2)
+            slow_ema = round((0.05 * new_cum) + (0.95 * slow_prev), 2)
             self.cum_flow_ema_fast[idx] = fast_ema
             self.cum_flow_ema_slow[idx] = slow_ema
 
-            # Require +1.2 EMA separation to filter out flat tug-of-war chop
-            cum_slope_bull = (fast_ema > slow_ema + 1.2) and (pcr_delta >= -0.002)
-            cum_slope_bear = (fast_ema < slow_ema - 1.2) and (pcr_delta <= 0.002)
+            cum_slope_bull = (fast_ema > slow_ema + 1.0) and (pcr_delta >= -0.002)
+            cum_slope_bear = (fast_ema < slow_ema - 1.0) and (pcr_delta <= 0.002)
 
-            # 2. TIGHT 0.07% LOCATION PROXIMITY TO OI SUPPORT OR OI RESISTANCE (~15-20 pts NIFTY)
             sup_strike = cm["sup_strike"]
             res_strike = cm["res_strike"]
             zone_pts = max(spot * self.zone_proximity_pct, 0.15 * step)
@@ -607,42 +751,43 @@ class LiveIndicatorTradingEngine:
             bar_5m = self._get_5m_candle_context(idx, df_1m, spot, atr_1m)
             is_choppy_box = bool(bar_5m.get("is_choppy_box", False))
             is_whipsaw_locked = self._is_zone_whipsaw_locked(idx, spot)
-            hc = bar_5m.get("huge_candle")
+
+            retest_sig = self._update_pullback_retest_state(
+                idx=idx, spot=spot, vwap=vwap, zone_pts=zone_pts,
+                sup_strike=sup_strike, res_strike=res_strike,
+                cum_slope_bull=cum_slope_bull, cum_slope_bear=cum_slope_bear,
+                bar_5m=bar_5m, is_choppy_box=is_choppy_box,
+            )
 
             if spot > vwap and cum_slope_bull:
                 quadrant = "ACCUM_BULL"
-            elif spot < vwap and cum_slope_bull:
-                quadrant = "SUP_ACCUM_DIV"
             elif spot < vwap and cum_slope_bear:
                 quadrant = "DIST_BEAR"
-            elif spot > vwap and cum_slope_bear:
-                quadrant = "RES_DIST_DIV"
             else:
-                quadrant = "MID_RANGE_WAIT"
+                quadrant = "PULLBACK_SCAN"
 
             bitmask_hex = "0x00"
             if HAS_BITMASK:
                 try:
                     bm_val = (
-                        (1 if near_support else 0)
-                        | ((1 if near_resistance else 0) << 1)
+                        (1 if spot > vwap else 0)
+                        | ((1 if spot < vwap else 0) << 1)
                         | ((1 if cum_slope_bull else 0) << 2)
                         | ((1 if cum_slope_bear else 0) << 3)
-                        | ((1 if is_hollow_spike else 0) << 4)
+                        | ((1 if retest_sig["action"] in ("WAIT", "FIRE_NOW") else 0) << 4)
                         | ((1 if (is_choppy_box or is_whipsaw_locked) else 0) << 5)
-                        | ((1 if hc is not None else 0) << 6)
                     )
                     bitmask_hex = hex(bm_val)
                 except Exception:
                     pass
 
             self._manage_shadow_position(
-                idx=idx, spot=spot, atr_1m=atr_1m, zone_pts=zone_pts, chain=chain, cm=cm, lot_size=lot_size,
+                idx=idx, spot=spot, vwap=vwap, atr_1m=atr_1m, chain=chain, cm=cm, lot_size=lot_size,
                 near_support=near_support, near_resistance=near_resistance,
                 cum_slope_bull=cum_slope_bull, cum_slope_bear=cum_slope_bear,
                 ce_wall_chg=ce_wall_chg, pe_wall_chg=pe_wall_chg, pcr_delta=pcr_delta,
-                is_hollow_spike=is_hollow_spike, is_choppy_box=is_choppy_box,
-                is_whipsaw_locked=is_whipsaw_locked, bar_5m=bar_5m,
+                is_hollow_spike=is_hollow_spike, is_whipsaw_locked=is_whipsaw_locked,
+                bar_5m=bar_5m, retest_sig=retest_sig,
                 adr_left=adr_left, cum_flow_val=new_cum, bitmask_hex=bitmask_hex,
                 apex_score=apex_score, now_ist=now_ist,
             )
@@ -651,21 +796,13 @@ class LiveIndicatorTradingEngine:
                 verdict_lbl = "⚠️ TRAP_SPIKE"
             elif is_whipsaw_locked:
                 verdict_lbl = "🔒 WHIPSAW_LOCK"
-            elif hc is not None:
-                verdict_lbl = f"⚡ HUGE_{hc['dir']} (Mid:{int(round(hc['mid']))})"
+            elif retest_sig.get("label"):
+                verdict_lbl = retest_sig["label"]
             elif is_choppy_box:
                 verdict_lbl = "📦 CHOP_BOX"
-            elif near_support and cum_slope_bull:
-                verdict_lbl = f"🟢 BUY_ZONE @Sup {sup_strike}"
-            elif near_resistance and cum_slope_bear:
-                verdict_lbl = f"🔴 SELL_ZONE @Res {res_strike}"
-            elif near_support:
-                verdict_lbl = f"🟡 AT_SUP {sup_strike}"
-            elif near_resistance:
-                verdict_lbl = f"🟡 AT_RES {res_strike}"
             else:
-                flow_dir = "↑" if cum_slope_bull else ("↓" if cum_slope_bear else "→")
-                verdict_lbl = f"⚪ MID (Flow {new_cum:+.0f}{flow_dir})"
+                trend_tag = ">VWAP↑" if spot > vwap else "<VWAP↓"
+                verdict_lbl = f"⚪ SCAN ({trend_tag} | Flow {new_cum:+.0f})"
 
             intel_summary = {
                 "idx": idx,
@@ -702,8 +839,8 @@ class LiveIndicatorTradingEngine:
         self,
         idx: str,
         spot: float,
+        vwap: float,
         atr_1m: float,
-        zone_pts: float,
         chain: list,
         cm: dict,
         lot_size: int,
@@ -715,9 +852,9 @@ class LiveIndicatorTradingEngine:
         pe_wall_chg: float,
         pcr_delta: float,
         is_hollow_spike: bool,
-        is_choppy_box: bool,
         is_whipsaw_locked: bool,
         bar_5m: dict,
+        retest_sig: dict,
         adr_left: float,
         cum_flow_val: float,
         bitmask_hex: str,
@@ -744,7 +881,6 @@ class LiveIndicatorTradingEngine:
             spot_c2c_lock = float(spos["spot_c2c_lock"])
             is_ce = spos["side"] == "CE"
 
-            # Track peak spot & arm 1:1R Spot Cost-to-Cost Lock dynamically
             if is_ce:
                 spos["peak_spot"] = max(float(spos.get("peak_spot", spot)), spot)
                 if spos["peak_spot"] >= spot_1r_arm and not spos.get("c2c_armed"):
@@ -758,7 +894,6 @@ class LiveIndicatorTradingEngine:
                     spos["spot_sl"] = spot_c2c_lock
                     spot_sl = spot_c2c_lock
 
-            # Confirmed Anytime OI + Flow + 5m Candle Breakdown/Breakout Reversal (min 5-min hold)
             try:
                 ent_dt = datetime.strptime(
                     f"{now_ist.strftime('%Y-%m-%d')} {spos['entry_time']}", "%Y-%m-%d %H:%M:%S"
@@ -817,7 +952,6 @@ class LiveIndicatorTradingEngine:
                 self.shadow_counter += 1
                 t_no = int(spos.get("shadow_no") or self.shadow_counter)
 
-                # Record losing SL/Reversal exits to detect same-zone tug-of-war whipsaws
                 if net < 0 and exit_reason in ("SPOT_SL_HIT", "ANYTIME_OI_FLOW_REV"):
                     self.zone_whipsaw_history.setdefault(idx, []).append(
                         (time.time(), float(spos["spot_entry"]), exit_reason)
@@ -863,65 +997,26 @@ class LiveIndicatorTradingEngine:
                 self.render_shadow_dashboard(hhmm)
             return
 
-        # 2. NEW SHADOW ENTRY:
-        #    PATH A: HUGE CANDLE 50% RETEST OR 50% TRAP REVERSAL (can break out of CHOP_BOX)
-        #    PATH B: TIGHT 0.07% OI WALL ZONE + 5M CANDLE CONFIRMATION (outside CHOP_BOX)
-        if not ("09:20" <= hhmm <= "14:55") or is_hollow_spike or is_whipsaw_locked or not bar_5m:
+        # 2. NEW SHADOW ENTRY: FIRES ONLY AFTER COMPLETED 3-STEP PULLBACK & RETEST BREAKOUT
+        if not ("09:20" <= hhmm <= "14:55") or is_hollow_spike or is_whipsaw_locked:
             return
-        if (time.time() - self.last_shadow_exit_ts.get(idx, 0.0)) < 900:
+        if (time.time() - self.last_shadow_exit_ts.get(idx, 0.0)) < 600:
             return
-        bar_ts = bar_5m.get("bar_ts", "")
-        if not bar_ts or self.last_shadow_bar_ts.get(idx) == bar_ts:
+        if retest_sig.get("action") != "FIRE_NOW":
             return
-        self.last_shadow_bar_ts[idx] = bar_ts
 
-        chosen_opt, side, zone_tag, custom_anchor = None, None, "", None
-        hc = bar_5m.get("huge_candle")
+        side = retest_sig["side"]
+        # Strict VWAP Trend Alignment Guard
+        if side == "CE" and not (spot > vwap and cum_slope_bull):
+            return
+        if side == "PE" and not (spot < vwap and cum_slope_bear):
+            return
 
-        # PATH A: Huge Impulse Candle 50% Midpoint Retest or Institutional Trap Reversal
-        if hc is not None and hc.get("bar_ts") != bar_ts:
-            hc_mid = float(hc["mid"])
-            if hc["dir"] == "BULL":
-                # A1: Pullback into 50% midpoint -> bounce continuation
-                if abs(spot - hc_mid) <= (1.3 * zone_pts) and cum_slope_bull and bar_5m.get("is_bull_bar") and cm.get("atm_ce"):
-                    chosen_opt = cm["atm_ce"]
-                    side = "CE"
-                    zone_tag = f"HUGE_50_RETEST @{int(round(hc_mid))}"
-                    custom_anchor = hc_mid
-                # A2: Huge Bull Candle failed & broke below 50% midpoint -> Trap Reversal PE
-                elif spot < (hc_mid - zone_pts) and cum_slope_bear and bar_5m.get("is_bear_bar") and cm.get("atm_pe"):
-                    chosen_opt = cm["atm_pe"]
-                    side = "PE"
-                    zone_tag = f"HUGE_TRAP_REV @{int(round(hc_mid))}"
-                    custom_anchor = hc_mid
-            elif hc["dir"] == "BEAR":
-                # A1: Pullback up into 50% midpoint -> drop continuation
-                if abs(spot - hc_mid) <= (1.3 * zone_pts) and cum_slope_bear and bar_5m.get("is_bear_bar") and cm.get("atm_pe"):
-                    chosen_opt = cm["atm_pe"]
-                    side = "PE"
-                    zone_tag = f"HUGE_50_RETEST @{int(round(hc_mid))}"
-                    custom_anchor = hc_mid
-                # A2: Huge Bear Candle failed & broke above 50% midpoint -> Trap Reversal CE
-                elif spot > (hc_mid + zone_pts) and cum_slope_bull and bar_5m.get("is_bull_bar") and cm.get("atm_ce"):
-                    chosen_opt = cm["atm_ce"]
-                    side = "CE"
-                    zone_tag = f"HUGE_TRAP_REV @{int(round(hc_mid))}"
-                    custom_anchor = hc_mid
-
-        # PATH B: Standard Tight 0.07% OI Support/Resistance Wall Entry (requires non-choppy 5m range)
-        if chosen_opt is None and not is_choppy_box:
-            if near_support and cum_slope_bull and bar_5m.get("is_bull_bar") and cm.get("atm_ce"):
-                chosen_opt = cm["atm_ce"]
-                side = "CE"
-                zone_tag = f"Sup {cm['sup_strike']}"
-            elif near_resistance and cum_slope_bear and bar_5m.get("is_bear_bar") and cm.get("atm_pe"):
-                chosen_opt = cm["atm_pe"]
-                side = "PE"
-                zone_tag = f"Res {cm['res_strike']}"
+        chosen_opt = cm.get("atm_ce") if side == "CE" else cm.get("atm_pe")
+        zone_tag = retest_sig.get("setup_tag", "RETEST")
+        custom_anchor = float(retest_sig.get("retest_anchor", spot))
 
         if chosen_opt and chosen_opt["ltp"] >= 20.0:
-            if chosen_opt["strike"] and zone_tag.startswith("HUGE_"):
-                self.huge_candle_state.pop(idx, None)
             entry_ltp = round(float(chosen_opt["ltp"]), 2)
             lv = self._compute_pure_spot_levels(
                 side=side,
@@ -1029,7 +1124,7 @@ class LiveIndicatorTradingEngine:
             else:
                 lines.append("<i>No closed shadow trades yet today.</i>")
 
-            lines.extend(["", f"📡 <b>INDEX OI WALLS &amp; CUMULATIVE FLOW RADAR</b>"])
+            lines.extend(["", f"📡 <b>INDEX OI WALLS &amp; PULLBACK RETEST RADAR</b>"])
             active_radars = [
                 self.latest_intel[i]
                 for i in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX")
@@ -1046,7 +1141,7 @@ class LiveIndicatorTradingEngine:
             self._upsert_shadow_dashboard("\n".join(lines))
 
     def get_telegram_dashboard_lines(self) -> list:
-        """Compact 2-line summary in 1st Pinned Message (full details are in 2nd Pinned Message)."""
+        """Compact 2-line summary if ever requested."""
         if not self.latest_intel:
             return []
         with self.lock:
