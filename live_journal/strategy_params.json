@@ -1,6 +1,6 @@
 {
-  "brain_version": "v2026.12.10.2335",
-  "target_session_date": "2026-12-11",
+  "brain_version": "v2026.12.11.2340",
+  "target_session_date": "2026-12-14",
   "is_expiry_day": false,
   "driver_gear": 1,
   "capital_per_trade": 25000.0,
@@ -9,7 +9,7 @@
   "index_max_risk_inr": 1062.5,
   "mcx_max_risk_inr": 3187.5,
   "min_fuel_score": 48.0,
-  "expiry_slope_fuel_score": 35.0,
+  "expiry_slope_fuel_score": 37.0,
   "expiry_slope_start": "13:45",
   "expiry_slope_end": "14:45",
   "expiry_strike_offset": 0,
@@ -39,8 +39,8 @@
       "cooldown": true
     },
     "GOLD": {
-      "min_fuel": 47.0,
-      "cooldown": false
+      "min_fuel": 50.0,
+      "cooldown": true
     },
     "NATURALGAS": {
       "min_fuel": 44.0,
@@ -67,7 +67,7 @@
       "cooldown": true
     },
     "COPPER": {
-      "min_fuel": 49.0,
+      "min_fuel": 52.0,
       "cooldown": true
     },
     "FINNIFTY": {
@@ -75,7 +75,7 @@
       "cooldown": true
     }
   },
-  "last_lesson": "SHIELD TRIGGERED -> Gear 1->1 | Risk & Fuel tightened (Day \u20b9-2432) | BANKNIFTY Cooldown (Fuel 49.0+) | NIFTY Cooldown (Fuel 46.0+)",
+  "last_lesson": "SHIELD TRIGGERED -> Gear 1->1 | Risk & Fuel tightened (Day \u20b9-16135) | COPPER Cooldown (Fuel 52.0+) | GOLD Cooldown (Fuel 50.0+)",
   "sl_buffer_mult": 0.12,
   "last_tuned": "2026-11-21 16:52 IST",
   "event_mode": false,
