@@ -1,10 +1,11 @@
 # ==============================================================================
-# LIVE INDICATOR TRADING & SHADOW VIRTUAL P&L ENGINE (APEX 16 • PULLBACK & RETEST)
+# LIVE INDICATOR TRADING & SHADOW VIRTUAL P&L ENGINE (APEX 16 • BITMASK GATEKEEPER)
 # Logic: Strict VWAP Trend Alignment + 3-Step Pullback & Retest (ARM -> RETEST -> BREAK)
-# Setups: Support/VWAP Bounce Retest (CE) | Support Breakdown Retest (PE) | Huge 50% Retest
+#        + Option Chain Bitmask Gatekeeper:
+#          - Blocks ALL entries during NOISE_UNWIND (0x00, 0x04, 0x08)
+#          - Blocks CE entries if BEAR_CONFIRMED; Blocks PE entries if BULL_CONFIRMED
 # Execution: Pure ATM Strike + Capped Pure Spot SL (<=0.16%) / 1:1R C2C / 1:2R-3R Tgt
-# Bitmask Radar: Log-Only Option Chain Bitmask Verification (09:20 - 15:10 IST)
-# Sorting: Prefix-Reversal Pancake Sort for Radar Momentum Ranking
+# Window: Strictly 09:20 - 15:10 IST (Excludes 15:15-15:45 settlement window)
 # ==============================================================================
 import os
 import csv
@@ -29,10 +30,6 @@ log = logging.getLogger("LIVE_INDICATOR_TRADING")
 
 
 def pancake_sort(items: list, key=lambda x: x, reverse: bool = False) -> list:
-    """
-    Sorts a list using only prefix reversals (pancake flips).
-    Time complexity: O(n^2), well-suited for small index radar lists.
-    """
     arr = list(items)
     n = len(arr)
     for curr_size in range(n, 1, -1):
@@ -65,17 +62,13 @@ SHADOW_FIELDS = [
 
 class LiveIndicatorTradingEngine:
     """
-    Read-Only Institutional Microstructure & Shadow P&L Engine (APEX 16):
-      1. Enforces Strict VWAP Trend Alignment:
-         - CE only when Spot > VWAP (never buys falling knives below VWAP).
-         - PE only when Spot < VWAP (captures support breakdowns & resistance rejections).
-      2. Never enters on a single raw green/red candle — enforces a 3-Step State Machine:
-         Step 1 (ARM): Impulse move / wall break establishes directional bias.
-         Step 2 (RETEST): Price pulls back to OI Wall, VWAP, or Huge Candle 50% Midpoint
-                          and forms a confirmed rejection candle.
-         Step 3 (TRIGGER): Live Spot breaks past the Retest Candle High (CE) or Low (PE).
-      3. Logs live 8-Bit Option Chain Bitmasks (09:20-15:10 IST) for observation without
-         blocking live orders until verified.
+    APEX 16 Microstructure & Bitmask-Gated Shadow Engine:
+      1. Enforces Strict VWAP Trend Alignment + 3-Step Pullback & Retest (ARM -> RETEST -> BREAK).
+      2. Bitmask Gatekeeper on Trigger:
+         - NOISE_UNWIND -> Blocks both CE and PE entries.
+         - CE Trigger -> Blocked if BEAR_CONFIRMED (only allows BULL_CONFIRMED / NEUTRAL).
+         - PE Trigger -> Blocked if BULL_CONFIRMED (only allows BEAR_CONFIRMED / NEUTRAL).
+      3. Exits all shadow positions by 15:10 IST to avoid 15:15-15:45 settlement noise.
     """
 
     def __init__(self, zone_proximity_pct: float = 0.0008, max_spot_risk_pct: float = 0.0016):
@@ -301,7 +294,6 @@ class LiveIndicatorTradingEngine:
         return round(brokerage + stt + txn + stamp + sebi + gst, 2)
 
     def _extract_chain_metrics(self, spot: float, chain: list, step: int) -> dict:
-        """Identifies strongest OI Support (Max PE OI), OI Resistance (Max CE OI), Total OI, PCR & exact ATM CE/PE."""
         atm_strike = int(round(spot / step) * step)
         out = {
             "pcr": 1.0,
@@ -702,7 +694,6 @@ class LiveIndicatorTradingEngine:
             new_cum = round(self.cum_flow.get(idx, 0.0) + tick_delta, 2)
             self.cum_flow[idx] = new_cum
 
-            # Fast responsive EMA so morning reversals flip within 5-7 mins
             fast_prev = self.cum_flow_ema_fast.get(idx, new_cum)
             slow_prev = self.cum_flow_ema_slow.get(idx, new_cum)
             fast_ema = round((0.35 * new_cum) + (0.65 * fast_prev), 2)
@@ -739,7 +730,7 @@ class LiveIndicatorTradingEngine:
             else:
                 quadrant = "PULLBACK_SCAN"
 
-            # Log-Only 8-Bit Option Chain Bitmask Verification (09:20 - 15:10 IST)
+            # 8-Bit Option Chain Bitmask Verification (09:20 - 15:10 IST)
             bitmask_hex = "0x0"
             bitmask_bias = "NEUTRAL"
             if HAS_BITMASK:
@@ -773,13 +764,15 @@ class LiveIndicatorTradingEngine:
                 verdict_lbl = "⚠️ TRAP_SPIKE"
             elif is_whipsaw_locked:
                 verdict_lbl = "🔒 WHIPSAW_LOCK"
+            elif bitmask_bias == "NOISE_UNWIND":
+                verdict_lbl = f"🚫 NOISE ({bitmask_hex})"
             elif retest_sig.get("label"):
-                verdict_lbl = retest_sig["label"]
+                verdict_lbl = f"{retest_sig['label']} [{bitmask_hex}]"
             elif is_choppy_box:
                 verdict_lbl = "📦 CHOP_BOX"
             else:
                 trend_tag = ">VWAP↑" if spot > vwap else "<VWAP↓"
-                verdict_lbl = f"⚪ SCAN ({trend_tag} | Mask:{bitmask_hex})"
+                verdict_lbl = f"⚪ SCAN ({trend_tag} | {bitmask_hex})"
 
             intel_summary = {
                 "idx": idx,
@@ -904,7 +897,6 @@ class LiveIndicatorTradingEngine:
             )
 
             exit_reason = None
-            # Strictly exit before 15:15 closing/settlement window
             if hhmm >= "15:10":
                 exit_reason = "SHADOW_EOD_1510"
             elif (is_ce and spot <= spot_sl) or (not is_ce and spot >= spot_sl):
@@ -987,6 +979,19 @@ class LiveIndicatorTradingEngine:
         if side == "CE" and not (spot > vwap and cum_slope_bull):
             return
         if side == "PE" and not (spot < vwap and cum_slope_bear):
+            return
+
+        # ======================================================================
+        # OPTION CHAIN BITMASK GATEKEEPER (BLOCK NOISE & OPPOSITE BIAS)
+        # ======================================================================
+        if bitmask_bias == "NOISE_UNWIND":
+            log.info(f"[SHADOW BITMASK BLOCK] {idx} {side} blocked due to NOISE_UNWIND ({bitmask_hex})")
+            return
+        if side == "CE" and bitmask_bias == "BEAR_CONFIRMED":
+            log.info(f"[SHADOW BITMASK BLOCK] {idx} CE blocked due to BEAR_CONFIRMED ({bitmask_hex})")
+            return
+        if side == "PE" and bitmask_bias == "BULL_CONFIRMED":
+            log.info(f"[SHADOW BITMASK BLOCK] {idx} PE blocked due to BULL_CONFIRMED ({bitmask_hex})")
             return
 
         chosen_opt = cm.get("atm_ce") if side == "CE" else cm.get("atm_pe")
