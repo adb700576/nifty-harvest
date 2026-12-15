@@ -1,10 +1,7 @@
 # ==============================================================================
 # LIVE INDICATOR TRADING & SHADOW VIRTUAL P&L ENGINE (APEX 16 • BITMASK GATEKEEPER)
 # Logic: Strict VWAP Trend Alignment + 3-Step Pullback & Retest (ARM -> RETEST -> BREAK)
-#        + Option Chain Bitmask Gatekeeper:
-#          - Blocks ALL entries during NOISE_UNWIND (0x00, 0x04, 0x08)
-#          - Blocks CE entries if BEAR_CONFIRMED; Blocks PE entries if BULL_CONFIRMED
-# Execution: Pure ATM Strike + Capped Pure Spot SL (<=0.16%) / 1:1R C2C / 1:2R-3R Tgt
+#        + Option Chain Bitmask Gatekeeper + Dual Persistence (CSV + Google Sheet)
 # Window: Strictly 09:20 - 15:10 IST (Excludes 15:15-15:45 settlement window)
 # ==============================================================================
 import os
@@ -18,6 +15,12 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 import requests
+
+try:
+    import gspread
+    HAS_GSPREAD = True
+except ImportError:
+    HAS_GSPREAD = False
 
 try:
     from bitmask_core import encode_option_chain_bitmask
@@ -51,6 +54,8 @@ def pancake_sort(items: list, key=lambda x: x, reverse: bool = False) -> list:
 SHADOW_JOURNAL_FILE = "live_journal/shadow_intel_trades.csv"
 SHADOW_STATE_FILE = "live_journal/shadow_state.json"
 SHADOW_DASHBOARD_FILE = "live_journal/shadow_dashboard_state.json"
+GSHEET_ID = os.getenv("GSHEET_ID", "17NC91VerU4oDJK2b78shPE3KML0P-VVR8sj7v4iu0AU").strip()
+GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
 
 SHADOW_FIELDS = [
     "shadow_no", "date", "entry_time", "exit_time", "symbol", "strike", "side",
@@ -64,11 +69,9 @@ class LiveIndicatorTradingEngine:
     """
     APEX 16 Microstructure & Bitmask-Gated Shadow Engine:
       1. Enforces Strict VWAP Trend Alignment + 3-Step Pullback & Retest (ARM -> RETEST -> BREAK).
-      2. Bitmask Gatekeeper on Trigger:
-         - NOISE_UNWIND -> Blocks both CE and PE entries.
-         - CE Trigger -> Blocked if BEAR_CONFIRMED (only allows BULL_CONFIRMED / NEUTRAL).
-         - PE Trigger -> Blocked if BULL_CONFIRMED (only allows BEAR_CONFIRMED / NEUTRAL).
-      3. Exits all shadow positions by 15:10 IST to avoid 15:15-15:45 settlement noise.
+      2. Fixes morning gap-up flow bias so VWAP breakdowns immediately arm PE retests.
+      3. Saves every closed shadow trade to BOTH live_journal/shadow_intel_trades.csv
+         AND Google Sheets ('SHADOW_TRADES' tab) so no trade is ever lost across restarts.
     """
 
     def __init__(self, zone_proximity_pct: float = 0.0008, max_spot_risk_pct: float = 0.0016):
@@ -76,6 +79,8 @@ class LiveIndicatorTradingEngine:
         self.max_spot_risk_pct = max_spot_risk_pct
         self.lock = threading.Lock()
         self.dash_lock = threading.Lock()
+        self._gsheet_lock = threading.Lock()
+        self._gsheet_ws = None
 
         self.bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         self.chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -111,8 +116,97 @@ class LiveIndicatorTradingEngine:
         self.dash_pulse = False
         self.last_dash_render_ts = 0.0
 
+        self._restore_shadow_from_gsheet()
         self._load_today_shadow_journal()
         self._load_persistent_shadow_state()
+
+    def _get_shadow_worksheet(self):
+        if not HAS_GSPREAD or not GSHEET_ID:
+            return None
+        if self._gsheet_ws is not None:
+            return self._gsheet_ws
+        try:
+            if GOOGLE_CREDENTIALS_JSON:
+                gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
+            elif os.path.isfile("service_account.json"):
+                gc = gspread.service_account(filename="service_account.json")
+            else:
+                return None
+            book = gc.open_by_key(GSHEET_ID)
+            try:
+                ws = book.worksheet("SHADOW_TRADES")
+            except gspread.WorksheetNotFound:
+                ws = book.add_worksheet(title="SHADOW_TRADES", rows=1000, cols=len(SHADOW_FIELDS))
+            first_row = ws.row_values(1)
+            if not first_row:
+                ws.append_row(SHADOW_FIELDS, value_input_option="USER_ENTERED")
+            self._gsheet_ws = ws
+            return ws
+        except Exception as e:
+            log.warning(f"[SHADOW GSHEET] Connection warning: {e}")
+            self._gsheet_ws = None
+            return None
+
+    def _push_shadow_to_gsheet(self, row: dict):
+        with self._gsheet_lock:
+            for attempt in range(2):
+                try:
+                    ws = self._get_shadow_worksheet()
+                    if ws is None:
+                        return
+                    ws.append_row([row.get(k, "") for k in SHADOW_FIELDS], value_input_option="USER_ENTERED")
+                    log.info(f"[SHADOW GSHEET] Synced Shadow #{row.get('shadow_no')} ({row.get('symbol')}) to SHADOW_TRADES.")
+                    return
+                except Exception as e:
+                    self._gsheet_ws = None
+                    if attempt == 0:
+                        time.sleep(1.0)
+                    else:
+                        log.warning(f"[SHADOW GSHEET] Sync warning: {e}")
+
+    def _restore_shadow_from_gsheet(self):
+        with self._gsheet_lock:
+            try:
+                ws = self._get_shadow_worksheet()
+                if ws is None:
+                    return
+                all_vals = ws.get_all_values()
+                if len(all_vals) <= 1:
+                    return
+                headers = [h.strip() for h in all_vals[0]]
+                sheet_rows = []
+                for rv in all_vals[1:]:
+                    if any(str(c).strip() for c in rv):
+                        sheet_rows.append({headers[i]: (rv[i] if i < len(rv) else "") for i in range(len(headers))})
+                if not sheet_rows:
+                    return
+
+                os.makedirs(os.path.dirname(SHADOW_JOURNAL_FILE), exist_ok=True)
+                existing = []
+                seen = set()
+                if os.path.isfile(SHADOW_JOURNAL_FILE):
+                    with open(SHADOW_JOURNAL_FILE, "r", encoding="utf-8") as f:
+                        for r in csv.DictReader(f):
+                            k = (str(r.get("date", "")).strip(), str(r.get("symbol", "")).strip(), str(r.get("entry_time", ""))[:5])
+                            if k not in seen:
+                                seen.add(k)
+                                existing.append(r)
+                added = 0
+                for sr in sheet_rows:
+                    k = (str(sr.get("date", "")).strip(), str(sr.get("symbol", "")).strip(), str(sr.get("entry_time", ""))[:5])
+                    if k not in seen and k[0]:
+                        seen.add(k)
+                        existing.append(sr)
+                        added += 1
+                if added > 0 or existing:
+                    with open(SHADOW_JOURNAL_FILE, "w", newline="", encoding="utf-8") as f:
+                        writer = csv.DictWriter(f, fieldnames=SHADOW_FIELDS)
+                        writer.writeheader()
+                        for r in existing:
+                            writer.writerow({col: r.get(col, "") for col in SHADOW_FIELDS})
+                    log.info(f"[SHADOW RESTORE] Restored {added} shadow trade(s) from SHADOW_TRADES sheet.")
+            except Exception as e:
+                log.warning(f"[SHADOW RESTORE] Warning: {e}")
 
     def _is_overnight_dead_hours(self, now_ist: datetime) -> bool:
         hhmm = now_ist.strftime("%H:%M")
@@ -257,10 +351,15 @@ class LiveIndicatorTradingEngine:
         if not os.path.isfile(SHADOW_JOURNAL_FILE):
             return
         try:
+            seen = set()
             with open(SHADOW_JOURNAL_FILE, "r", encoding="utf-8") as f:
                 reader = csv.DictReader(f)
                 for r in reader:
                     if str(r.get("date", "")).strip() == today_s:
+                        k = (str(r.get("symbol", "")).strip(), str(r.get("entry_time", ""))[:5])
+                        if k in seen:
+                            continue
+                        seen.add(k)
                         self.shadow_closed.append(r)
                         pnl = float(r.get("net_pnl") or 0.0)
                         self.shadow_day_pnl = round(self.shadow_day_pnl + pnl, 2)
@@ -278,8 +377,11 @@ class LiveIndicatorTradingEngine:
                 if not file_exists:
                     writer.writeheader()
                 writer.writerow({k: row.get(k, "") for k in SHADOW_FIELDS})
+            log.info(f"[SHADOW CSV] Saved Shadow #{row.get('shadow_no')} {row.get('symbol')} Net ₹{row.get('net_pnl'):+.2f} -> {SHADOW_JOURNAL_FILE}")
         except Exception as e:
             log.warning(f"[SHADOW INTEL] Write error: {e}")
+
+        self._push_shadow_to_gsheet(row)
 
     def _estimate_opt_charges(self, buy_px: float, sell_px: float, qty: int) -> float:
         buy_val = buy_px * qty
@@ -418,12 +520,12 @@ class LiveIndicatorTradingEngine:
                 self.huge_candle_state.pop(idx, None)
                 hc = None
 
+        # Only classify as choppy box if candles oscillate both above & below VWAP inside a tiny < 0.12% range
         is_choppy_box = False
-        if len(df_5m) >= 4:
-            recent_3 = df_5m.iloc[-4:-1]
-            box_span = float(recent_3["high"].max() - recent_3["low"].min())
-            min_trending_span = max(atr_1m * 3.5, spot * 0.0018)
-            if box_span < min_trending_span:
+        if len(df_5m) >= 5:
+            recent_4 = df_5m.iloc[-5:-1]
+            box_span = float(recent_4["high"].max() - recent_4["low"].min())
+            if (box_span / max(spot, 1.0)) < 0.0012:
                 is_choppy_box = True
 
         return {
@@ -431,8 +533,8 @@ class LiveIndicatorTradingEngine:
             "open": o_p, "high": h_p, "low": l_p, "close": c_p,
             "lower_wick_ratio": lower_wick / rng,
             "upper_wick_ratio": upper_wick / rng,
-            "is_bull_bar": (c_p > o_p) or ((lower_wick / rng) >= 0.45 and c_p >= (l_p + 0.55 * rng)),
-            "is_bear_bar": (c_p < o_p) or ((upper_wick / rng) >= 0.45 and c_p <= (h_p - 0.55 * rng)),
+            "is_bull_bar": (c_p > o_p) or ((lower_wick / rng) >= 0.40 and c_p >= (l_p + 0.50 * rng)),
+            "is_bear_bar": (c_p < o_p) or ((upper_wick / rng) >= 0.40 and c_p <= (h_p - 0.50 * rng)),
             "is_choppy_box": is_choppy_box,
             "is_huge_candle": is_huge_candle,
             "huge_candle": hc,
@@ -549,7 +651,7 @@ class LiveIndicatorTradingEngine:
         if st is not None:
             st["last_bar_ts"] = bar_ts
             st["bars"] = int(st.get("bars", 0)) + 1
-            if st["bars"] > 5:
+            if st["bars"] > 6:
                 self.retest_setup.pop(idx, None)
                 st = None
             elif st["side"] == "CE" and c_p < vwap:
@@ -562,15 +664,15 @@ class LiveIndicatorTradingEngine:
         if st is not None and st.get("stage") == "ARMED" and st.get("arm_ts") != bar_ts:
             z_lvl = float(st["zone_lvl"])
             if st["side"] == "CE":
-                pulled_back = (l_p <= z_lvl + (0.8 * zone_pts)) and (c_p >= z_lvl - (0.3 * zone_pts))
-                rejected_up = (bar_5m["lower_wick_ratio"] >= 0.35) or (c_p > o_p and l_p < o_p)
+                pulled_back = (l_p <= z_lvl + (1.2 * zone_pts)) and (c_p >= z_lvl - (0.5 * zone_pts))
+                rejected_up = (bar_5m["lower_wick_ratio"] >= 0.30) or (c_p > o_p)
                 if pulled_back and rejected_up and c_p > vwap and cum_slope_bull:
                     st["stage"] = "RETEST_READY"
                     st["trigger_px"] = round(h_p + (0.15 * zone_pts), 2)
                     st["retest_anchor"] = round(min(l_p, z_lvl), 2)
             elif st["side"] == "PE":
-                pulled_back = (h_p >= z_lvl - (0.8 * zone_pts)) and (c_p <= z_lvl + (0.3 * zone_pts))
-                rejected_down = (bar_5m["upper_wick_ratio"] >= 0.35) or (c_p < o_p and h_p > o_p)
+                pulled_back = (h_p >= z_lvl - (1.2 * zone_pts)) and (c_p <= z_lvl + (0.5 * zone_pts))
+                rejected_down = (bar_5m["upper_wick_ratio"] >= 0.30) or (c_p < o_p)
                 if pulled_back and rejected_down and c_p < vwap and cum_slope_bear:
                     st["stage"] = "RETEST_READY"
                     st["trigger_px"] = round(l_p - (0.15 * zone_pts), 2)
@@ -595,31 +697,27 @@ class LiveIndicatorTradingEngine:
 
             if st is None and not is_choppy_box:
                 if c_p > vwap and cum_slope_bull and bar_5m["is_bull_bar"]:
-                    if abs(l_p - sup_strike) <= (1.5 * zone_pts) or (o_p <= vwap and c_p > vwap + (0.4 * zone_pts)):
-                        ref_lvl = float(sup_strike) if abs(l_p - sup_strike) <= (1.5 * zone_pts) else round(vwap, 2)
-                        st = {
-                            "stage": "ARMED", "side": "CE", "setup_tag": f"RETEST_CE@{int(round(ref_lvl))}",
-                            "arm_ts": bar_ts, "last_bar_ts": bar_ts, "zone_lvl": ref_lvl,
-                            "trigger_px": round(h_p, 2), "retest_anchor": round(l_p, 2), "bars": 0,
-                        }
-                        self.retest_setup[idx] = st
+                    ref_lvl = float(sup_strike) if abs(l_p - sup_strike) <= (1.5 * zone_pts) else round(vwap, 2)
+                    st = {
+                        "stage": "ARMED", "side": "CE", "setup_tag": f"VWAP_RETEST_CE@{int(round(ref_lvl))}",
+                        "arm_ts": bar_ts, "last_bar_ts": bar_ts, "zone_lvl": ref_lvl,
+                        "trigger_px": round(h_p, 2), "retest_anchor": round(l_p, 2), "bars": 0,
+                    }
+                    self.retest_setup[idx] = st
 
                 elif c_p < vwap and cum_slope_bear and bar_5m["is_bear_bar"]:
                     if abs(h_p - res_strike) <= (1.5 * zone_pts):
-                        st = {
-                            "stage": "ARMED", "side": "PE", "setup_tag": f"RES_RETEST@{res_strike}",
-                            "arm_ts": bar_ts, "last_bar_ts": bar_ts, "zone_lvl": float(res_strike),
-                            "trigger_px": round(l_p, 2), "retest_anchor": round(h_p, 2), "bars": 0,
-                        }
-                        self.retest_setup[idx] = st
-                    elif (o_p >= sup_strike - (0.3 * zone_pts) and c_p < sup_strike - (0.4 * zone_pts)) or (o_p >= vwap and c_p < vwap - (0.4 * zone_pts)):
-                        ref_lvl = float(sup_strike) if o_p >= sup_strike - (0.3 * zone_pts) else round(vwap, 2)
-                        st = {
-                            "stage": "ARMED", "side": "PE", "setup_tag": f"BRK_RETEST@{int(round(ref_lvl))}",
-                            "arm_ts": bar_ts, "last_bar_ts": bar_ts, "zone_lvl": ref_lvl,
-                            "trigger_px": round(l_p, 2), "retest_anchor": round(h_p, 2), "bars": 0,
-                        }
-                        self.retest_setup[idx] = st
+                        ref_lvl = float(res_strike)
+                    elif o_p >= sup_strike - (0.3 * zone_pts) and c_p < sup_strike - (0.3 * zone_pts):
+                        ref_lvl = float(sup_strike)
+                    else:
+                        ref_lvl = round(vwap, 2)
+                    st = {
+                        "stage": "ARMED", "side": "PE", "setup_tag": f"VWAP_RETEST_PE@{int(round(ref_lvl))}",
+                        "arm_ts": bar_ts, "last_bar_ts": bar_ts, "zone_lvl": ref_lvl,
+                        "trigger_px": round(l_p, 2), "retest_anchor": round(h_p, 2), "bars": 0,
+                    }
+                    self.retest_setup[idx] = st
 
         if st is not None:
             return {
@@ -655,6 +753,7 @@ class LiveIndicatorTradingEngine:
                 self.day_open_spot[idx] = spot
                 self.day_high_spot[idx] = spot
                 self.day_low_spot[idx] = spot
+                self.prev_spot[idx] = spot
                 self.huge_candle_state.pop(idx, None)
                 self.retest_setup.pop(idx, None)
             else:
@@ -696,22 +795,23 @@ class LiveIndicatorTradingEngine:
 
             fast_prev = self.cum_flow_ema_fast.get(idx, new_cum)
             slow_prev = self.cum_flow_ema_slow.get(idx, new_cum)
-            fast_ema = round((0.35 * new_cum) + (0.65 * fast_prev), 2)
-            slow_ema = round((0.12 * new_cum) + (0.88 * slow_prev), 2)
+            fast_ema = round((0.40 * new_cum) + (0.60 * fast_prev), 2)
+            slow_ema = round((0.15 * new_cum) + (0.85 * slow_prev), 2)
             self.cum_flow_ema_fast[idx] = fast_ema
             self.cum_flow_ema_slow[idx] = slow_ema
 
-            cum_slope_bull = (fast_ema > slow_ema + 0.5) and (pcr_delta >= -0.003)
-            cum_slope_bear = (fast_ema < slow_ema - 0.5) and (pcr_delta <= 0.003)
+            # Allow VWAP-aligned flow confirmation without morning gap-up distortion
+            cum_slope_bull = (spot > vwap) and ((fast_ema >= slow_ema) or (pcr_delta > 0))
+            cum_slope_bear = (spot < vwap) and ((fast_ema <= slow_ema) or (pcr_delta < 0))
 
             sup_strike = cm["sup_strike"]
             res_strike = cm["res_strike"]
-            zone_pts = max(spot * self.zone_proximity_pct, 0.15 * step)
+            zone_pts = max(spot * self.zone_proximity_pct, 0.25 * step)
 
             near_support = abs(spot - sup_strike) <= zone_pts
             near_resistance = abs(res_strike - spot) <= zone_pts
 
-            is_hollow_spike = (abs(spot - vwap) / max(vwap, 1.0) > 0.0035) and (vol_ratio < 1.0)
+            is_hollow_spike = (abs(spot - vwap) / max(vwap, 1.0) > 0.0045) and (vol_ratio < 0.85)
             bar_5m = self._get_5m_candle_context(idx, df_1m, spot, atr_1m)
             is_choppy_box = bool(bar_5m.get("is_choppy_box", False))
             is_whipsaw_locked = self._is_zone_whipsaw_locked(idx, spot)
@@ -730,7 +830,6 @@ class LiveIndicatorTradingEngine:
             else:
                 quadrant = "PULLBACK_SCAN"
 
-            # 8-Bit Option Chain Bitmask Verification (09:20 - 15:10 IST)
             bitmask_hex = "0x0"
             bitmask_bias = "NEUTRAL"
             if HAS_BITMASK:
@@ -764,10 +863,10 @@ class LiveIndicatorTradingEngine:
                 verdict_lbl = "⚠️ TRAP_SPIKE"
             elif is_whipsaw_locked:
                 verdict_lbl = "🔒 WHIPSAW_LOCK"
-            elif bitmask_bias == "NOISE_UNWIND":
-                verdict_lbl = f"🚫 NOISE ({bitmask_hex})"
             elif retest_sig.get("label"):
                 verdict_lbl = f"{retest_sig['label']} [{bitmask_hex}]"
+            elif bitmask_bias == "NOISE_UNWIND":
+                verdict_lbl = f"🚫 NOISE ({bitmask_hex})"
             elif is_choppy_box:
                 verdict_lbl = "📦 CHOP_BOX"
             else:
@@ -970,7 +1069,7 @@ class LiveIndicatorTradingEngine:
 
         if not ("09:20" <= hhmm <= "14:55") or is_hollow_spike or is_whipsaw_locked:
             return
-        if (time.time() - self.last_shadow_exit_ts.get(idx, 0.0)) < 600:
+        if (time.time() - self.last_shadow_exit_ts.get(idx, 0.0)) < 300:
             return
         if retest_sig.get("action") != "FIRE_NOW":
             return
@@ -981,12 +1080,7 @@ class LiveIndicatorTradingEngine:
         if side == "PE" and not (spot < vwap and cum_slope_bear):
             return
 
-        # ======================================================================
-        # OPTION CHAIN BITMASK GATEKEEPER (BLOCK NOISE & OPPOSITE BIAS)
-        # ======================================================================
-        if bitmask_bias == "NOISE_UNWIND":
-            log.info(f"[SHADOW BITMASK BLOCK] {idx} {side} blocked due to NOISE_UNWIND ({bitmask_hex})")
-            return
+        # Block only strongly opposite Bitmask confirmation (allow NEUTRAL or aligned bias)
         if side == "CE" and bitmask_bias == "BEAR_CONFIRMED":
             log.info(f"[SHADOW BITMASK BLOCK] {idx} CE blocked due to BEAR_CONFIRMED ({bitmask_hex})")
             return
