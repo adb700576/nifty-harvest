@@ -1,7 +1,8 @@
 # ==============================================================================
 # LIVE INDICATOR TRADING & SHADOW VIRTUAL P&L ENGINE (APEX 16 • BITMASK GATEKEEPER)
 # Logic: Strict VWAP Trend Alignment + 3-Step Pullback & Retest (ARM -> RETEST -> BREAK)
-#        + Option Chain Bitmask Gatekeeper + Dual Persistence (CSV + Google Sheet)
+#        + Option Chain Bitmask Gatekeeper (Mask != 0x0 + CumFlow Alignment)
+#        + Target Touch Buffer + Dual Persistence (CSV + Google Sheet)
 # Window: Strictly 09:20 - 15:10 IST (Excludes 15:15-15:45 settlement window)
 # ==============================================================================
 import os
@@ -69,14 +70,21 @@ class LiveIndicatorTradingEngine:
     """
     APEX 16 Microstructure & Bitmask-Gated Shadow Engine:
       1. Enforces Strict VWAP Trend Alignment + 3-Step Pullback & Retest (ARM -> RETEST -> BREAK).
-      2. Fixes morning gap-up flow bias so VWAP breakdowns immediately arm PE retests.
-      3. Saves every closed shadow trade to BOTH live_journal/shadow_intel_trades.csv
+      2. Enforces non-zero Option Chain Bitmask (Mask != 0x0) + Directional CumFlow Confluence.
+      3. Applies a 0.015% Target Touch Buffer so 1-point near-misses book full target profit.
+      4. Saves every closed shadow trade to BOTH live_journal/shadow_intel_trades.csv
          AND Google Sheets ('SHADOW_TRADES' tab) so no trade is ever lost across restarts.
     """
 
-    def __init__(self, zone_proximity_pct: float = 0.0008, max_spot_risk_pct: float = 0.0016):
+    def __init__(
+        self,
+        zone_proximity_pct: float = 0.0008,
+        max_spot_risk_pct: float = 0.0016,
+        target_touch_buffer_pct: float = 0.00015,
+    ):
         self.zone_proximity_pct = zone_proximity_pct
         self.max_spot_risk_pct = max_spot_risk_pct
+        self.target_touch_buffer_pct = target_touch_buffer_pct
         self.lock = threading.Lock()
         self.dash_lock = threading.Lock()
         self._gsheet_lock = threading.Lock()
@@ -520,7 +528,6 @@ class LiveIndicatorTradingEngine:
                 self.huge_candle_state.pop(idx, None)
                 hc = None
 
-        # Only classify as choppy box if candles oscillate both above & below VWAP inside a tiny < 0.12% range
         is_choppy_box = False
         if len(df_5m) >= 5:
             recent_4 = df_5m.iloc[-5:-1]
@@ -800,7 +807,6 @@ class LiveIndicatorTradingEngine:
             self.cum_flow_ema_fast[idx] = fast_ema
             self.cum_flow_ema_slow[idx] = slow_ema
 
-            # Allow VWAP-aligned flow confirmation without morning gap-up distortion
             cum_slope_bull = (spot > vwap) and ((fast_ema >= slow_ema) or (pcr_delta > 0))
             cum_slope_bear = (spot < vwap) and ((fast_ema <= slow_ema) or (pcr_delta < 0))
 
@@ -995,12 +1001,15 @@ class LiveIndicatorTradingEngine:
                 and (bar_high > 0 and spot > bar_high)
             )
 
+            # Target Touch Buffer (0.015% of spot) prevents 1-point near-miss reversals
+            tgt_buf = round(spot * self.target_touch_buffer_pct, 2)
+
             exit_reason = None
             if hhmm >= "15:10":
                 exit_reason = "SHADOW_EOD_1510"
             elif (is_ce and spot <= spot_sl) or (not is_ce and spot >= spot_sl):
                 exit_reason = "SPOT_1R_C2C_SL" if spos.get("c2c_armed") else "SPOT_SL_HIT"
-            elif (is_ce and spot >= spot_tgt) or (not is_ce and spot <= spot_tgt):
+            elif (is_ce and spot >= (spot_tgt - tgt_buf)) or (not is_ce and spot <= (spot_tgt + tgt_buf)):
                 exit_reason = "SPOT_WALL_TGT_HIT"
             elif anytime_ce_rev or anytime_pe_rev:
                 exit_reason = "ANYTIME_OI_FLOW_REV"
@@ -1074,13 +1083,19 @@ class LiveIndicatorTradingEngine:
         if retest_sig.get("action") != "FIRE_NOW":
             return
 
-        side = retest_sig["side"]
-        if side == "CE" and not (spot > vwap and cum_slope_bull):
-            return
-        if side == "PE" and not (spot < vwap and cum_slope_bear):
+        # Gate 1: Block zero-flow Mask 0x0 entries when Bitmask core is active
+        if HAS_BITMASK and bitmask_hex in ("0x0", "0x00", ""):
+            log.info(f"[SHADOW BITMASK BLOCK] {idx} {retest_sig['side']} blocked due to zero-flow Mask 0x0")
             return
 
-        # Block only strongly opposite Bitmask confirmation (allow NEUTRAL or aligned bias)
+        side = retest_sig["side"]
+        # Gate 2: Require VWAP alignment + directional CumFlow confluence
+        if side == "CE" and not (spot > vwap and cum_slope_bull and cum_flow_val > 0):
+            return
+        if side == "PE" and not (spot < vwap and cum_slope_bear and cum_flow_val < 0):
+            return
+
+        # Gate 3: Block strongly opposite Bitmask confirmation
         if side == "CE" and bitmask_bias == "BEAR_CONFIRMED":
             log.info(f"[SHADOW BITMASK BLOCK] {idx} CE blocked due to BEAR_CONFIRMED ({bitmask_hex})")
             return
