@@ -38,8 +38,14 @@ try:
 except ImportError:
     HAS_LIVE_INTEL = False
 
+try:
+    from bitmask_dual_shift_v4 import Composite32BitDualShiftEngine
+    HAS_BITMASK_32 = True
+except ImportError:
+    HAS_BITMASK_32 = False
+
 # ==============================================================================
-# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (PURE VWAP PA MODE)
+# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (PURE VWAP PA + 32-BIT)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -68,8 +74,8 @@ STRICT_LOTS = 1
 ENABLE_CIRCUIT_BREAKERS = os.getenv("ENABLE_CIRCUIT_BREAKERS", "false").strip().lower() == "true"
 MAX_SL_PER_SYMBOL_PER_DAY = 2
 DAILY_PORTFOLIO_LOSS_CAP = -5000.0
-MAX_TRADE_RISK_INR = 2500.0          # Reject any single setup whose initial SL exceeds ₹2,500
-MAX_ATTEMPTS_PER_VWAP_CROSS = 2      # Max 2 rejection attempts per single-side VWAP cross cycle
+MAX_TRADE_RISK_INR = 2500.0
+MAX_ATTEMPTS_PER_VWAP_CROSS = 2
 
 _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
@@ -83,17 +89,17 @@ MCX_WINDOWS = (("17:00", "20:00"),)
 MCX_EXIT_TIME = "20:15"
 
 REENTRY_COOLDOWN_SEC = 60
-WHIPSAW_MAX_VWAP_FLIPS = 3           # >= 3 VWAP crosses in lookback = Chop
-DEAD_MARKET_LOOKBACK_BARS = 6        # 6 bars flat range check
-DEAD_MARKET_MAX_RANGE_PCT = 0.0025   # < 0.25% range over 6 bars = Dead / No-Movement Box
-DEAD_BREAKOUT_MIN_ATR = 1.20         # Breakout candle out of dead box must be >= 1.2x ATR14
-REJECTION_MIN_ATR = 0.85             # Hammer / Reverse Hammer candle range >= 0.85x ATR14
+WHIPSAW_MAX_VWAP_FLIPS = 3
+DEAD_MARKET_LOOKBACK_BARS = 6
+DEAD_MARKET_MAX_RANGE_PCT = 0.0025
+DEAD_BREAKOUT_MIN_ATR = 1.20
+REJECTION_MIN_ATR = 0.85
 DASHBOARD_PULSE_SEC = 10.0
 
 # Pure Price-Action Buffers & Trailing Rules
-ENTRY_BUFFER_PCT = 0.0003            # 0.03% buffer above/below Rejection Candle
-OPTION_PROFIT_LOCK_PCT = 0.85        # Emergency option spike lock (+85%)
-ENTRY_GRACE_SEC = 120                # 2-minute initial structural breathing room
+ENTRY_BUFFER_PCT = 0.0003
+OPTION_PROFIT_LOCK_PCT = 0.85
+ENTRY_GRACE_SEC = 120
 
 DEFAULT_ATM_DELTA = 0.50
 MIN_OPTION_PREMIUM = 25.0
@@ -196,6 +202,8 @@ def ms_to_ist_hhmm(epoch_ms) -> str:
 
 def map_setup_to_strategy(setup_str: str) -> str:
     s = str(setup_str or "").upper()
+    if "32BIT" in s:
+        return "32BIT_DUAL_SHIFT"
     if "15M_MCX" in s:
         return "15M_MCX_VWAP"
     return "5M_VWAP_PA"
@@ -274,7 +282,7 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
 
 
 # ==============================================================================
-# ROBUST MULTI-FORMAT GOOGLE SHEETS + LOCAL JOURNAL SYNC (WITH CODE_VERSION)
+# ROBUST MULTI-FORMAT GOOGLE SHEETS + LOCAL JOURNAL SYNC
 # ==============================================================================
 def _normalize_date_str(val) -> str:
     s = str(val or "").strip()
@@ -1116,12 +1124,6 @@ def build_resampled_tf_df(df_1m: pd.DataFrame, tf_mins: int = 5, warmup_df: pd.D
 
 
 def inspect_market_regime(df_tf: pd.DataFrame) -> dict:
-    """
-    Distinguishes:
-      1. WHIPSAW_CHOP: >= 3 VWAP flips in last 6 completed bars (oscillating above/below VWAP)
-      2. DEAD_MARKET_BOX: Last 6 completed bars compressed inside < 0.25% range with flat VWAP
-      3. TREND / COIL: Healthy directional or single-sided VWAP coiling market
-    """
     if df_tf.empty or len(df_tf) < (DEAD_MARKET_LOOKBACK_BARS + 2):
         return {"is_chop": False, "is_dead": False, "label": "", "box_high": 0.0, "box_low": 0.0}
 
@@ -1150,15 +1152,6 @@ def inspect_market_regime(df_tf: pd.DataFrame) -> dict:
 
 
 class PureVwapPriceActionStrategy:
-    """
-    Unified Pure Price-Action Strategy for 5m Index Options & 15m MCX Mini Futures:
-      1. VWAP Cross -> ARM (Stays active even across 5-6 coiling candles as long as VWAP holds)
-      2. Pullback to VWAP Zone -> Hammer (CE/BUY) or Reverse Hammer / Shooting Star (PE/SELL)
-      3. Breakout of Rejection Candle High + Buffer (CE/BUY) or Low - Buffer (PE/SELL)
-      4. Dead-Market Provision: If stuck in a flat < 0.25% range for 6+ bars, skips small noise
-         and enters only on a strong >= 1.2x ATR breakout candle closing outside the Dead Box.
-    """
-
     def __init__(self, is_mcx: bool = False):
         self.is_mcx = is_mcx
         self.armed_setup = {}
@@ -1183,7 +1176,6 @@ class PureVwapPriceActionStrategy:
         return (strong_body or shooting_wick) and crossed_vwap
 
     def _is_hammer_bull_rejection(self, bar: pd.Series, buf: float) -> bool:
-        """Hammer / Bullish VWAP Rejection: lower wick > upper wick, closes >= VWAP, decent candle size."""
         o, h, l, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
         rng = float(bar.get("range", h - l))
         atr = max(float(bar.get("atr14", rng)), 1e-6)
@@ -1197,7 +1189,6 @@ class PureVwapPriceActionStrategy:
         return is_hammer_shape and pullback_to_vwap and closes_above_vwap
 
     def _is_reverse_hammer_bear_rejection(self, bar: pd.Series, buf: float) -> bool:
-        """Reverse Hammer / Shooting Star Bearish VWAP Rejection: upper wick > lower wick, closes <= VWAP."""
         o, h, l, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
         rng = float(bar.get("range", h - l))
         atr = max(float(bar.get("atr14", rng)), 1e-6)
@@ -1644,7 +1635,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str,
 
 
 # ==============================================================================
-# 6. UNIFIED V6 PURE PRICE-ACTION ENGINE (1R C2C + CANDLE-BY-CANDLE TRAIL)
+# 6. UNIFIED V6 PURE PRICE-ACTION + 32-BIT DUAL-SHIFT ENGINE
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1661,6 +1652,15 @@ class IntradayV3Engine:
 
         self.micro = LiveMicrostructureEngine(access_token=UPSTOX_ACCESS_TOKEN, min_score=0) if HAS_MICRO_ENGINE else None
         self.live_intel = LiveIndicatorTradingEngine() if HAS_LIVE_INTEL else None
+        self.bitmask_32 = (
+            Composite32BitDualShiftEngine(
+                access_token=UPSTOX_ACCESS_TOKEN,
+                tg_token=TELEGRAM_BOT_TOKEN,
+                tg_chat_id=TELEGRAM_CHAT_ID,
+                paper_mode=PAPER_MODE,
+            )
+            if HAS_BITMASK_32 else None
+        )
         self.daily_sl_counts = {idx: 0 for idx in INDICES}
 
         self.last_exit_ts = {}
@@ -1700,6 +1700,19 @@ class IntradayV3Engine:
             "mcx_exit": MCX_EXIT_TIME,
             "is_muhurat": False,
         }
+
+    def _next_trade_no_for_side_engine(self) -> int:
+        with self.pos_lock:
+            self.trade_counter = max(self.trade_counter, len(self.closed_trades)) + 1
+            return self.trade_counter
+
+    def _add_day_pnl_for_side_engine(self, net_pnl: float) -> float:
+        self.day_pnl = round(self.day_pnl + float(net_pnl), 2)
+        return self.day_pnl
+
+    def _register_closed_trade_from_side_engine(self, row: dict):
+        with self.pos_lock:
+            self.closed_trades.append(dict(row))
 
     def acquire_single_instance_lock(self) -> bool:
         os.makedirs("live_journal", exist_ok=True)
@@ -2983,6 +2996,9 @@ class IntradayV3Engine:
             self.ws_connected = False
 
         self.render_live_dashboard(now_ist.strftime("%H:%M"))
+        if self.bitmask_32 is not None:
+            self.bitmask_32.upsert_32bit_pinned_dashboard(now_ist)
+
         if reason_label != "SESSION HANDOVER":
             notify(
                 f"\n🔴 <b>SESSION CLOSED ({reason_label})</b>  |  <code>{now_ist.strftime('%H:%M')} IST</code>\n"
@@ -3054,13 +3070,12 @@ class IntradayV3Engine:
 
         cb_txt = "ON" if ENABLE_CIRCUIT_BREAKERS else "OFF (FREE-HAND)"
         notify(
-            f"🌅 <b>{ENGINE_VERSION} • ONLINE (PURE PRICE ACTION)</b>\n"
+            f"🌅 <b>{ENGINE_VERSION} + 32-BIT DUAL-SHIFT • ONLINE</b>\n"
             f"────────────────────────────\n"
             f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Sizing:</b> <code>1 Lot</code> | <b>Max Risk/Trade:</b> <code>₹{MAX_TRADE_RISK_INR:,.0f}</code> | <b>CB:</b> <code>{cb_txt}</code>\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⏰ <b>Index Pure PA (5m):</b> <code>09:15-10:30 IST</code> (VWAP Cross → Pullback → Hammer/Rev-Hammer + Buffer + PCR)\n"
-            f"🛢️ <b>MCX Mini Pure PA (15m):</b> <code>17:00-20:00 IST</code> (VWAP Cross → Pullback → Hammer/Rev-Hammer + Buffer)\n"
-            f"🛡️ <b>Exit:</b> <code>1R Cost-to-Cost → 5m/15m Candle Trail (Full Rally Capture)</code>"
+            f"⏰ <b>Index Pure PA (5m):</b> <code>09:15-10:30 IST</code> | <b>32-Bit Engine:</b> <code>10:00 AM &amp; 13:00 PM</code>\n"
+            f"🛢️ <b>MCX Mini Pure PA (15m):</b> <code>17:00-20:00 IST</code>"
         )
         self.dashboard_msg_id = load_saved_dashboard_id()
         self.start_heartbeat_thread()
@@ -3096,6 +3111,28 @@ class IntradayV3Engine:
                     )
 
             self.manage_open_positions(now_ist)
+
+            # Call Side-Car 32-Bit Dual-Shift Engine (10:00 AM & 13:00 PM + Separate Pinned Dashboard)
+            if self.bitmask_32 is not None and self.session_sched.get("nse_open", True):
+                try:
+                    self.bitmask_32.run_cycle(
+                        now_ist=now_ist,
+                        indices_cfg=INDICES,
+                        expiries_map=self.expiries,
+                        fetch_warmup_fn=fetch_historical_warmup_candles,
+                        fetch_intraday_fn=fetch_intraday_candles,
+                        fetch_chain_fn=fetch_option_chain,
+                        fetch_quotes_fn=fetch_ltp_quote,
+                        place_order_fn=place_marketable_limit_order,
+                        fetch_charges_fn=fetch_exact_trade_charges,
+                        record_journal_fn=record_trade_journal,
+                        notify_fn=notify,
+                        get_next_trade_no_fn=self._next_trade_no_for_side_engine,
+                        add_day_pnl_fn=self._add_day_pnl_for_side_engine,
+                        register_closed_trade_fn=self._register_closed_trade_from_side_engine,
+                    )
+                except Exception as bm_err:
+                    log.warning(f"[32BIT SIDE-ENGINE] Cycle warning: {bm_err}")
 
             if hhmm >= "20:30":
                 self.shutdown_cleanly(now_ist, "EOD CLOSED")
