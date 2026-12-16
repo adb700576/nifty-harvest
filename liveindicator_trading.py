@@ -3,7 +3,7 @@
 # Logic: Strict VWAP Trend Alignment + 3-Step Pullback & Retest (ARM -> RETEST -> BREAK)
 #        + Option Chain Bitmask Gatekeeper (Mask != 0x0 + CumFlow Alignment)
 #        + Target Touch Buffer + Dual Persistence (CSV + Google Sheet)
-# Window: Strictly 09:20 - 15:10 IST (Excludes 15:15-15:45 settlement window)
+# Window: Strictly 09:15 - 10:30 IST (Exits by 10:45 IST)
 # ==============================================================================
 import os
 import csv
@@ -1001,12 +1001,11 @@ class LiveIndicatorTradingEngine:
                 and (bar_high > 0 and spot > bar_high)
             )
 
-            # Target Touch Buffer (0.015% of spot) prevents 1-point near-miss reversals
             tgt_buf = round(spot * self.target_touch_buffer_pct, 2)
 
             exit_reason = None
-            if hhmm >= "15:10":
-                exit_reason = "SHADOW_EOD_1510"
+            if hhmm >= "10:45":
+                exit_reason = "SHADOW_EOD_1045"
             elif (is_ce and spot <= spot_sl) or (not is_ce and spot >= spot_sl):
                 exit_reason = "SPOT_1R_C2C_SL" if spos.get("c2c_armed") else "SPOT_SL_HIT"
             elif (is_ce and spot >= (spot_tgt - tgt_buf)) or (not is_ce and spot <= (spot_tgt + tgt_buf)):
@@ -1076,26 +1075,23 @@ class LiveIndicatorTradingEngine:
                 self.render_shadow_dashboard(hhmm)
             return
 
-        if not ("09:20" <= hhmm <= "14:55") or is_hollow_spike or is_whipsaw_locked:
+        if not ("09:15" <= hhmm <= "10:30") or is_hollow_spike or is_whipsaw_locked:
             return
         if (time.time() - self.last_shadow_exit_ts.get(idx, 0.0)) < 300:
             return
         if retest_sig.get("action") != "FIRE_NOW":
             return
 
-        # Gate 1: Block zero-flow Mask 0x0 entries when Bitmask core is active
         if HAS_BITMASK and bitmask_hex in ("0x0", "0x00", ""):
             log.info(f"[SHADOW BITMASK BLOCK] {idx} {retest_sig['side']} blocked due to zero-flow Mask 0x0")
             return
 
         side = retest_sig["side"]
-        # Gate 2: Require VWAP alignment + directional CumFlow confluence
         if side == "CE" and not (spot > vwap and cum_slope_bull and cum_flow_val > 0):
             return
         if side == "PE" and not (spot < vwap and cum_slope_bear and cum_flow_val < 0):
             return
 
-        # Gate 3: Block strongly opposite Bitmask confirmation
         if side == "CE" and bitmask_bias == "BEAR_CONFIRMED":
             log.info(f"[SHADOW BITMASK BLOCK] {idx} CE blocked due to BEAR_CONFIRMED ({bitmask_hex})")
             return
@@ -1217,7 +1213,7 @@ class LiveIndicatorTradingEngine:
             else:
                 lines.append("<i>No closed shadow trades yet today.</i>")
 
-            lines.extend(["", f"📡 <b>INDEX OI WALLS &amp; BITMASK RADAR (09:20-15:10)</b>"])
+            lines.extend(["", f"📡 <b>INDEX OI WALLS &amp; BITMASK RADAR (09:15-10:30)</b>"])
             active_radars = [
                 self.latest_intel[i]
                 for i in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX")
