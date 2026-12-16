@@ -1,8 +1,7 @@
 # ==============================================================================
 # FILE: bitmask_dual_shift_v4.py
 # Standalone Side-Engine for 32-Bit Composite Dual-Shift Strategy (v4.1)
-# Shift 1 (09:58 - 10:05 IST): Morning Option Buying (R1, R2, R3, R4 | VIX >= 11.5 | 0-DTE Skip)
-# Shift 2 (12:58 - 13:05 IST): Afternoon Bull Put Spread (R5: Sell_Mask 1011 / 0010)
+# Includes Dedicated Separate Pinned Telegram Dashboard + Auto CSV/GSheet Sync
 # ==============================================================================
 import os
 import json
@@ -26,6 +25,7 @@ S2_SL_INR = -1800.0
 S2_NEXTDAY_EXIT_HHMM = "09:30"
 
 BITMASK_STATE_FILE = "live_journal/bitmask_32_state.json"
+BITMASK_DASHBOARD_STATE_FILE = "live_journal/dashboard_state_32bit.json"
 
 BITMASK_SYMBOLS = {
     "NIFTY":     {"spot_key": "NSE_INDEX|Nifty 50",   "step": 50,  "default_lot": 65},
@@ -37,17 +37,24 @@ BITMASK_SYMBOLS = {
 class Composite32BitDualShiftEngine:
     """
     Side-car module invoked from main IntradayV3Engine.
-    Reuses main engine's Upstox fetchers, order executor, journal & Telegram alerts.
+    Maintains its own separate pinned Telegram dashboard for 32-Bit Dual-Shift Engine.
     """
 
-    def __init__(self, access_token: str):
+    def __init__(self, access_token: str, tg_token: str = "", tg_chat_id: str = "", paper_mode: bool = True):
         self.access_token = access_token
-        self.s1_triggered_dates = {}   # {sym: "YYYY-MM-DD"}
-        self.s2_triggered_dates = {}   # {sym: "YYYY-MM-DD"}
-        self.active_baskets = {}       # {basket_id: dict}
+        self.tg_token = tg_token or os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        self.tg_chat_id = tg_chat_id or os.getenv("TELEGRAM_CHAT_ID", "").strip()
+        self.paper_mode = paper_mode
+
+        self.s1_triggered_dates = {}
+        self.s2_triggered_dates = {}
+        self.active_baskets = {}
+        self.closed_today = []
         self.latest_vix = 14.0
         self.last_vix_ts = 0.0
-        self.latest_scan_status = {}
+        self.latest_scan_info = {}
+        self.dashboard_msg_id = self._load_dashboard_id()
+        self.pulse_toggle = False
         self._load_state()
 
     def _headers(self) -> dict:
@@ -57,12 +64,36 @@ class Composite32BitDualShiftEngine:
             "Content-Type": "application/json",
         }
 
+    def _load_dashboard_id(self):
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        if os.path.isfile(BITMASK_DASHBOARD_STATE_FILE):
+            try:
+                with open(BITMASK_DASHBOARD_STATE_FILE, "r", encoding="utf-8") as f:
+                    st = json.load(f)
+                if st.get("date") == today_str and st.get("message_id"):
+                    return int(st["message_id"])
+            except Exception:
+                pass
+        return None
+
+    def _save_dashboard_id(self, msg_id: int):
+        if not msg_id:
+            return
+        os.makedirs("live_journal", exist_ok=True)
+        try:
+            with open(BITMASK_DASHBOARD_STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump({"date": datetime.now(IST).strftime("%Y-%m-%d"), "message_id": int(msg_id)}, f)
+        except Exception:
+            pass
+
     def _save_state(self):
         os.makedirs("live_journal", exist_ok=True)
         payload = {
+            "date": datetime.now(IST).strftime("%Y-%m-%d"),
             "s1_triggered_dates": self.s1_triggered_dates,
             "s2_triggered_dates": self.s2_triggered_dates,
             "active_baskets": self.active_baskets,
+            "closed_today": self.closed_today,
         }
         try:
             tmp = BITMASK_STATE_FILE + ".tmp"
@@ -81,8 +112,96 @@ class Composite32BitDualShiftEngine:
             self.s1_triggered_dates = data.get("s1_triggered_dates", {})
             self.s2_triggered_dates = data.get("s2_triggered_dates", {})
             self.active_baskets = data.get("active_baskets", {})
+            if data.get("date") == datetime.now(IST).strftime("%Y-%m-%d"):
+                self.closed_today = data.get("closed_today", [])
         except Exception as e:
             log.warning(f"[32BIT STATE] Load error: {e}")
+
+    def upsert_32bit_pinned_dashboard(self, now_ist: datetime):
+        if not self.tg_token or not self.tg_chat_id:
+            return
+        hhmm = now_ist.strftime("%H:%M")
+        if hhmm >= "23:36" or hhmm < "08:30":
+            return
+
+        self.pulse_toggle = not self.pulse_toggle
+        dot = "🟢" if self.pulse_toggle else "🔵"
+        mode_lbl = "PAPER" if self.paper_mode else "LIVE"
+
+        live_mtm = round(sum(float(b.get("last_net_mtm", 0.0)) for b in self.active_baskets.values()), 2)
+        realized = round(sum(float(t.get("pnl", 0.0)) for t in self.closed_today), 2)
+        day_net = round(realized + live_mtm, 2)
+        wins = sum(1 for t in self.closed_today if float(t.get("pnl", 0.0)) > 0)
+        tot_c = len(self.closed_today)
+        wr = int(round((wins / tot_c) * 100.0)) if tot_c > 0 else 0
+        net_icon = "🟢" if day_net >= 0 else "🔴"
+
+        lines = [
+            f"{dot} <b>32-BIT DUAL-SHIFT ENGINE (v4.1)</b> | <code>{hhmm} IST</code> | <code>{mode_lbl}</code>",
+            f"────────────────────────────",
+            f"💰 <b>32-Bit Net P&amp;L:</b> {net_icon} <b>₹{day_net:+,.2f}</b> (VIX: <code>{self.latest_vix:.2f}</code>)",
+            f"• Realized: <b>₹{realized:+,.2f}</b> | Live MTM: <b>₹{live_mtm:+,.2f}</b> | Trades: <b>{tot_c}</b> ({wins}W/{tot_c - wins}L • {wr}%)",
+        ]
+
+        if self.active_baskets:
+            lines.extend(["", f"🔥 <b>OPEN 32-BIT BASKETS ({len(self.active_baskets)})</b>"])
+            for b in self.active_baskets.values():
+                mtm = float(b.get("last_net_mtm", 0.0))
+                b_icon = "🟢" if mtm >= 0 else "🔴"
+                legs_s = "+".join(f"{l['strike']}{l['opt_type']}" for l in b.get("legs", []))
+                lines.append(
+                    f"• <b>#{b['trade_no']} {b['symbol']}</b> [<code>{b['rule_tag']}</code>] <code>{legs_s}</code> → {b_icon} <b>₹{mtm:+,.2f}</b>"
+                )
+
+        lines.extend(["", f"📡 <b>32-BIT SNAPSHOT STATUS (S1: 10:00 AM | S2: 13:00 PM)</b>"])
+        for sym in ("NIFTY", "SENSEX", "BANKNIFTY"):
+            info = self.latest_scan_info.get(sym)
+            if info:
+                lines.append(
+                    f"• <b>{sym}:</b> <code>{info['spot']}</code> | PCR <b>{info['pcr']:.2f}</b> | Mask <code>{info['ind_8']}</code> | <code>{info['status']}</code>"
+                )
+            else:
+                lines.append(f"• <b>{sym}:</b> <code>WAITING SNAPSHOT (09:58 / 12:58)</code>")
+
+        if self.closed_today:
+            lines.extend(["", f"📒 <b>TODAY'S 32-BIT CLOSED TRADES</b>"])
+            for t in self.closed_today[-6:]:
+                ic = "✅" if float(t["pnl"]) >= 0 else "❌"
+                lines.append(
+                    f"• <b>#{t['trade_no']} {t['symbol']}</b> <code>{t['contract']}</code> {ic} <b>₹{float(t['pnl']):+,.2f}</b> (<i>{t['exit_reason']}</i>)"
+                )
+
+        text = "\n".join(lines)[:3950]
+
+        if self.dashboard_msg_id:
+            try:
+                resp = requests.post(
+                    f"https://api.telegram.org/bot{self.tg_token}/editMessageText",
+                    json={"chat_id": self.tg_chat_id, "message_id": self.dashboard_msg_id, "text": text, "parse_mode": "HTML"},
+                    timeout=8,
+                ).json()
+                if resp.get("ok") or "message is not modified" in str(resp.get("description", "")).lower():
+                    return
+            except Exception:
+                return
+
+        try:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{self.tg_token}/sendMessage",
+                json={"chat_id": self.tg_chat_id, "text": text, "parse_mode": "HTML", "disable_notification": True},
+                timeout=8,
+            ).json()
+            if resp.get("ok"):
+                new_id = int(resp["result"]["message_id"])
+                self.dashboard_msg_id = new_id
+                self._save_dashboard_id(new_id)
+                requests.post(
+                    f"https://api.telegram.org/bot{self.tg_token}/pinChatMessage",
+                    json={"chat_id": self.tg_chat_id, "message_id": new_id, "disable_notification": True},
+                    timeout=6,
+                )
+        except Exception as e:
+            log.warning(f"[32BIT DASHBOARD] Telegram error: {e}")
 
     def fetch_india_vix(self) -> float:
         if (time.time() - self.last_vix_ts) < 60 and self.latest_vix > 0:
@@ -167,7 +286,6 @@ class Composite32BitDualShiftEngine:
                 st[i] = st[i - 1]
         x["st"] = st
 
-        # Use last completed 15m candle (or latest candle at snapshot time)
         r = x.iloc[-2] if len(x) >= 2 else x.iloc[-1]
 
         b0 = int((r["ema9"] > r["ema21"]) and (r["ema21"] > r["ema50"])) << 0
@@ -181,7 +299,6 @@ class Composite32BitDualShiftEngine:
         b8 = int(r["atr_pct"] > r["atr_sma"]) << 8
         b9 = int(cur_vix > 14.0) << 9
 
-        # Option Chain Microstructure Bits 10..15
         tot_ce_oi, tot_pe_oi, tot_ce_chg, tot_pe_chg = 0.0, 0.0, 0.0, 0.0
         atm = int(round(spot_now / step) * step)
         atm_iv, atm_gamma, atm_theta = cur_vix, 0.001, 10.0
@@ -278,19 +395,12 @@ class Composite32BitDualShiftEngine:
         notify_fn,
         get_next_trade_no_fn,
         add_day_pnl_fn,
+        register_closed_trade_fn=None,
     ):
-        """
-        Called once per main-bot loop cycle:
-          1. Monitors active 32-bit baskets for TP / SL / EOD / Next-Day 09:30 exit.
-          2. Evaluates Shift 1 snapshot (09:58 - 10:04 IST).
-          3. Evaluates Shift 2 snapshot (12:58 - 13:04 IST).
-        """
         today_str = now_ist.strftime("%Y-%m-%d")
         hhmm = now_ist.strftime("%H:%M")
 
-        # ------------------------------------------------------------------
-        # A. MANAGE ACTIVE 32-BIT BASKETS (TP / SL / TIME EXIT)
-        # ------------------------------------------------------------------
+        # 1. Monitor active 32-bit baskets
         if self.active_baskets:
             all_leg_keys = [
                 lg["instrument_key"]
@@ -334,103 +444,116 @@ class Composite32BitDualShiftEngine:
                     self._close_basket(
                         b_id, exit_reason, now_ist,
                         place_order_fn, fetch_charges_fn, record_journal_fn,
-                        notify_fn, get_next_trade_no_fn, add_day_pnl_fn
+                        notify_fn, add_day_pnl_fn, register_closed_trade_fn
                     )
 
-        # ------------------------------------------------------------------
-        # B. SNAPSHOT ENTRY WINDOWS (SHIFT 1: 09:58-10:04 | SHIFT 2: 12:58-13:04)
-        # ------------------------------------------------------------------
+        # 2. Evaluate Snapshot Windows (09:58-10:04 & 12:58-13:04 IST)
         in_s1_window = "09:58" <= hhmm <= "10:04"
         in_s2_window = "12:58" <= hhmm <= "13:04"
-        if not (in_s1_window or in_s2_window):
-            return
+        if in_s1_window or in_s2_window:
+            cur_vix = self.fetch_india_vix()
 
-        cur_vix = self.fetch_india_vix()
+            for sym, meta in BITMASK_SYMBOLS.items():
+                cfg = indices_cfg.get(sym, {})
+                spot_key = cfg.get("spot_key", meta["spot_key"])
+                step = int(cfg.get("step", meta["step"]))
+                lot_qty = int(cfg.get("lot_size", meta["default_lot"]))
+                tick_sz = float(cfg.get("tick_size", 0.05))
 
-        for sym, meta in BITMASK_SYMBOLS.items():
-            cfg = indices_cfg.get(sym, {})
-            spot_key = cfg.get("spot_key", meta["spot_key"])
-            step = int(cfg.get("step", meta["step"]))
-            lot_qty = int(cfg.get("lot_size", meta["default_lot"]))
-            tick_sz = float(cfg.get("tick_size", 0.05))
+                valid_exps = expiries_map.get(sym, [])
+                if not valid_exps:
+                    continue
+                nearest_exp = valid_exps[0]
+                is_0dte = (nearest_exp == today_str)
 
-            valid_exps = expiries_map.get(sym, [])
-            if not valid_exps:
-                continue
-            nearest_exp = valid_exps[0]
-            is_0dte = (nearest_exp == today_str)
-
-            df_15m = self._fetch_15m_with_warmup(spot_key, fetch_warmup_fn, fetch_intraday_fn)
-            if df_15m.empty:
-                continue
-            spot_now = float(df_15m["close"].iloc[-1])
-            chain = fetch_chain_fn(spot_key, nearest_exp)
-            if not chain:
-                continue
-
-            snap = self.compute_32bit_snapshot(df_15m, cur_vix, chain, spot_now, step)
-            if not snap:
-                continue
-
-            atm = int(round(spot_now / step) * step)
-            ind_8 = snap["ind_8"]
-            ind_16_u32 = snap["ind_16_u32"]
-            atr_exp = snap["atr_exp"]
-            pcr_ok = snap["pcr_ok"]
-
-            # --- SHIFT 1 (10:00 AM OPTION BUYING) ---
-            if in_s1_window and self.s1_triggered_dates.get(sym) != today_str:
-                self.s1_triggered_dates[sym] = today_str
-                self._save_state()
-
-                if is_0dte:
-                    log.info(f"[32BIT S1] {sym} skipped (0-DTE Expiry Today: {nearest_exp})")
+                df_15m = self._fetch_15m_with_warmup(spot_key, fetch_warmup_fn, fetch_intraday_fn)
+                if df_15m.empty:
+                    continue
+                spot_now = float(df_15m["close"].iloc[-1])
+                chain = fetch_chain_fn(spot_key, nearest_exp)
+                if not chain:
                     continue
 
-                strat_bit, rule_tag, strat_name, leg_specs = 0, None, None, []
-                if ind_8 == "11110000" and atr_exp:
-                    strat_bit, rule_tag, strat_name = 18, "R1_11110000_ATR", "Long Straddle"
-                    leg_specs = [(atm, "CE", "BUY", lot_qty), (atm, "PE", "BUY", lot_qty)]
-                elif ind_8 == "11010010" and atr_exp and cur_vix >= VIX_STRADDLE_MIN:
-                    strat_bit, rule_tag, strat_name = 18, "R2_11010010_ATR_VIX11.5", "Long Straddle"
-                    leg_specs = [(atm, "CE", "BUY", lot_qty), (atm, "PE", "BUY", lot_qty)]
-                elif ind_8 == "10001111" and (atr_exp or pcr_ok):
-                    strat_bit, rule_tag, strat_name = 16, "R3_10001111_BULL", "Buy Call"
-                    leg_specs = [(atm, "CE", "BUY", lot_qty)]
-                elif ind_8 == "10100001" and cur_vix >= VIX_STRADDLE_MIN:
-                    strat_bit, rule_tag, strat_name = 18, "R4_10100001_SPRING_VIX11.5", "Long Straddle"
-                    leg_specs = [(atm, "CE", "BUY", lot_qty), (atm, "PE", "BUY", lot_qty)]
+                snap = self.compute_32bit_snapshot(df_15m, cur_vix, chain, spot_now, step)
+                if not snap:
+                    continue
 
-                if leg_specs:
-                    mask_32 = f"{(1 << strat_bit) >> 16:016b}_{ind_16_u32:016b}"
-                    self._open_basket(
-                        sym=sym, shift="SHIFT1_10AM", rule_tag=rule_tag,
-                        strat_name=strat_name, mask_32=mask_32, expiry=nearest_exp,
-                        chain=chain, leg_specs=leg_specs, tick_sz=tick_sz,
-                        now_ist=now_ist, place_order_fn=place_order_fn,
-                        notify_fn=notify_fn, get_next_trade_no_fn=get_next_trade_no_fn,
-                    )
+                atm = int(round(spot_now / step) * step)
+                ind_8 = snap["ind_8"]
+                ind_16_u32 = snap["ind_16_u32"]
+                atr_exp = snap["atr_exp"]
+                pcr_ok = snap["pcr_ok"]
 
-            # --- SHIFT 2 (13:00 PM BULL PUT SPREAD) ---
-            if in_s2_window and self.s2_triggered_dates.get(sym) != today_str:
-                self.s2_triggered_dates[sym] = today_str
-                self._save_state()
+                status_txt = f"S1:{ind_8} | S2:{snap['sell_4']}"
 
-                sm = snap["sell_4"]
-                if sm in ("1011", "0010"):
-                    # Hedge leg first (BUY), then short leg (SELL) for margin benefit
-                    leg_specs = [
-                        (atm - 5 * step, "PE", "BUY", lot_qty),
-                        (atm - 2 * step, "PE", "SELL", lot_qty),
-                    ]
-                    mask_32 = f"{(1 << 24) >> 16:016b}_{ind_16_u32:016b}"
-                    self._open_basket(
-                        sym=sym, shift="SHIFT2_1PM", rule_tag=f"R5_SELL_{sm}",
-                        strat_name="Bull Put Spread", mask_32=mask_32, expiry=nearest_exp,
-                        chain=chain, leg_specs=leg_specs, tick_sz=tick_sz,
-                        now_ist=now_ist, place_order_fn=place_order_fn,
-                        notify_fn=notify_fn, get_next_trade_no_fn=get_next_trade_no_fn,
-                    )
+                # --- SHIFT 1 (10:00 AM OPTION BUYING) ---
+                if in_s1_window and self.s1_triggered_dates.get(sym) != today_str:
+                    self.s1_triggered_dates[sym] = today_str
+                    self._save_state()
+
+                    if is_0dte:
+                        status_txt = f"SKIP_0DTE ({nearest_exp})"
+                        log.info(f"[32BIT S1] {sym} skipped (0-DTE Expiry Today: {nearest_exp})")
+                    else:
+                        strat_bit, rule_tag, strat_name, leg_specs = 0, None, None, []
+                        if ind_8 == "11110000" and atr_exp:
+                            strat_bit, rule_tag, strat_name = 18, "R1_11110000_ATR", "Long Straddle"
+                            leg_specs = [(atm, "CE", "BUY", lot_qty), (atm, "PE", "BUY", lot_qty)]
+                        elif ind_8 == "11010010" and atr_exp and cur_vix >= VIX_STRADDLE_MIN:
+                            strat_bit, rule_tag, strat_name = 18, "R2_11010010_ATR_VIX11.5", "Long Straddle"
+                            leg_specs = [(atm, "CE", "BUY", lot_qty), (atm, "PE", "BUY", lot_qty)]
+                        elif ind_8 == "10001111" and (atr_exp or pcr_ok):
+                            strat_bit, rule_tag, strat_name = 16, "R3_10001111_BULL", "Buy Call"
+                            leg_specs = [(atm, "CE", "BUY", lot_qty)]
+                        elif ind_8 == "10100001" and cur_vix >= VIX_STRADDLE_MIN:
+                            strat_bit, rule_tag, strat_name = 18, "R4_10100001_SPRING_VIX11.5", "Long Straddle"
+                            leg_specs = [(atm, "CE", "BUY", lot_qty), (atm, "PE", "BUY", lot_qty)]
+
+                        if leg_specs:
+                            mask_32 = f"{(1 << strat_bit) >> 16:016b}_{ind_16_u32:016b}"
+                            status_txt = f"ACTIVE {rule_tag}"
+                            self._open_basket(
+                                sym=sym, shift="SHIFT1_10AM", rule_tag=rule_tag,
+                                strat_name=strat_name, mask_32=mask_32, expiry=nearest_exp,
+                                chain=chain, leg_specs=leg_specs, tick_sz=tick_sz,
+                                now_ist=now_ist, place_order_fn=place_order_fn,
+                                notify_fn=notify_fn, get_next_trade_no_fn=get_next_trade_no_fn,
+                            )
+                        else:
+                            status_txt = f"S1_NO_MATCH ({ind_8})"
+
+                # --- SHIFT 2 (13:00 PM BULL PUT SPREAD) ---
+                if in_s2_window and self.s2_triggered_dates.get(sym) != today_str:
+                    self.s2_triggered_dates[sym] = today_str
+                    self._save_state()
+
+                    sm = snap["sell_4"]
+                    if sm in ("1011", "0010"):
+                        leg_specs = [
+                            (atm - 5 * step, "PE", "BUY", lot_qty),
+                            (atm - 2 * step, "PE", "SELL", lot_qty),
+                        ]
+                        mask_32 = f"{(1 << 24) >> 16:016b}_{ind_16_u32:016b}"
+                        status_txt = f"ACTIVE R5_SELL_{sm}"
+                        self._open_basket(
+                            sym=sym, shift="SHIFT2_1PM", rule_tag=f"R5_SELL_{sm}",
+                            strat_name="Bull Put Spread", mask_32=mask_32, expiry=nearest_exp,
+                            chain=chain, leg_specs=leg_specs, tick_sz=tick_sz,
+                            now_ist=now_ist, place_order_fn=place_order_fn,
+                            notify_fn=notify_fn, get_next_trade_no_fn=get_next_trade_no_fn,
+                        )
+                    else:
+                        status_txt = f"S2_NO_MATCH ({sm})"
+
+                self.latest_scan_info[sym] = {
+                    "spot": int(round(spot_now)),
+                    "pcr": snap["pcr"],
+                    "ind_8": ind_8,
+                    "status": status_txt,
+                }
+
+        # 3. Update Separate Pinned Telegram Dashboard
+        self.upsert_32bit_pinned_dashboard(now_ist)
 
     def _open_basket(
         self, sym, shift, rule_tag, strat_name, mask_32, expiry,
@@ -495,13 +618,12 @@ class Composite32BitDualShiftEngine:
     def _close_basket(
         self, basket_id, exit_reason, now_ist,
         place_order_fn, fetch_charges_fn, record_journal_fn,
-        notify_fn, get_next_trade_no_fn, add_day_pnl_fn
+        notify_fn, add_day_pnl_fn, register_closed_trade_fn=None
     ):
         b = self.active_baskets.get(basket_id)
         if not b:
             return
 
-        # Close short legs first, then long legs
         ordered_legs = sorted(b["legs"], key=lambda x: 0 if x["tx_side"] == "SELL" else 1)
         tot_gross, tot_brk, tot_tax, tot_chg = 0.0, 0.0, 0.0, 0.0
         leg_summaries = []
@@ -529,7 +651,6 @@ class Composite32BitDualShiftEngine:
         day_pnl_after = add_day_pnl_fn(net_pnl)
 
         self.active_baskets.pop(basket_id, None)
-        self._save_state()
 
         journal_row = {
             "trade_no": b["trade_no"],
@@ -558,6 +679,11 @@ class Composite32BitDualShiftEngine:
             "setup": f"32BIT_{b['rule_tag']}",
             "code_version": "32BIT_V4.1",
         }
+        self.closed_today.append(journal_row)
+        self._save_state()
+
+        if register_closed_trade_fn is not None:
+            register_closed_trade_fn(journal_row)
         record_journal_fn(journal_row)
 
         icon = "✅" if net_pnl >= 0 else "❌"
