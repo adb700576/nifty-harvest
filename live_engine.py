@@ -74,13 +74,13 @@ MAX_ATTEMPTS_PER_VWAP_CROSS = 2      # Max 2 rejection attempts per single-side 
 _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
 
-# Continuous Trading Windows (No 10:30-13:00 Blackout)
+# Focused High-Momentum Trading Windows
 SESSION_MAX_RUNTIME_SEC = 20700
-INDEX_WINDOWS = (("09:20", "15:00"),)
-INDEX_EXIT_TIME = "15:15"
+INDEX_WINDOWS = (("09:15", "10:30"),)
+INDEX_EXIT_TIME = "10:45"
 
-MCX_WINDOWS = (("09:15", "22:45"),)
-MCX_EXIT_TIME = "23:15"
+MCX_WINDOWS = (("17:00", "20:00"),)
+MCX_EXIT_TIME = "20:15"
 
 REENTRY_COOLDOWN_SEC = 60
 WHIPSAW_MAX_VWAP_FLIPS = 3           # >= 3 VWAP crosses in lookback = Chop
@@ -1223,7 +1223,6 @@ class PureVwapPriceActionStrategy:
         atr_px = max(float(closed_bar.get("atr14", rng_px)), tick_size * 2)
         bar_buf = calc_pct_buffer(close_px, tick_size)
 
-        # 1. Check if existing ARM invalidated by opposite VWAP close (NEVER expires by time/bars!)
         arm = self.armed_setup.get(idx)
         if arm is not None:
             if arm["side"] == "CE" and close_px < (vwap_px - 2.0 * bar_buf):
@@ -1235,7 +1234,6 @@ class PureVwapPriceActionStrategy:
                 self.pending_entry[idx] = None
                 arm = None
 
-        # 2. Fresh VWAP Cross ARM detection
         just_armed = False
         if self._is_bull_arm_candle(closed_bar, bar_buf) and (arm is None or arm["side"] == "PE"):
             self.pending_entry[idx] = None
@@ -1260,7 +1258,6 @@ class PureVwapPriceActionStrategy:
             self.armed_setup[idx] = arm
             just_armed = True
 
-        # 3. Dead-Market Box Breakout Provision (e.g., 07 Dec 14:40 breakout after flat VWAP glue)
         if regime.get("is_dead"):
             box_h = float(regime.get("box_high", 0.0))
             box_l = float(regime.get("box_low", 0.0))
@@ -1289,11 +1286,9 @@ class PureVwapPriceActionStrategy:
                             "is_box_breakout": True,
                         }
                         return
-            # Stay flat inside dead box until genuine breakout occurs
             self.pending_entry[idx] = None
             return
 
-        # 4. Standard Pullback -> Hammer (CE/BUY) or Reverse Hammer (PE/SELL) Rejection Setup
         attempts_used = self.cross_attempt_count.get(idx, 0)
         if arm is not None and not just_armed and arm["arm_bar_ts"] != bar_ts and attempts_used < MAX_ATTEMPTS_PER_VWAP_CROSS:
             if arm["side"] == "CE" and self._is_hammer_bull_rejection(closed_bar, bar_buf):
@@ -1349,7 +1344,6 @@ class PureVwapPriceActionStrategy:
         if df_tf.empty or len(df_tf) < 2:
             return {"action": "NONE", "status": f"SCAN {tf_lbl}"}
 
-        # Check live breakout of pending Hammer / Reverse Hammer candle (+ Buffer + PCR Direction)
         pend = self.pending_entry.get(idx)
         if pend is not None and not has_open_position:
             if pend["side"] == "CE":
@@ -1357,7 +1351,6 @@ class PureVwapPriceActionStrategy:
                     self.pending_entry[idx] = None
                     pend = None
                 elif live_px >= pend["spot_entry"]:
-                    # For Index Options, confirm PCR is rising or flat-rising (not falling)
                     if not self.is_mcx and pcr_trend == "FALLING":
                         return {"action": "NONE", "status": f"WAIT PCR↑ CE@{pend['spot_entry']}"}
                     self.pending_entry[idx] = None
@@ -1375,7 +1368,6 @@ class PureVwapPriceActionStrategy:
                     self.pending_entry[idx] = None
                     pend = None
                 elif live_px <= pend["spot_entry"]:
-                    # For Index Options, confirm PCR is falling or flat-falling (not rising)
                     if not self.is_mcx and pcr_trend == "RISING":
                         return {"action": "NONE", "status": f"WAIT PCR↓ PE@{pend['spot_entry']}"}
                     self.pending_entry[idx] = None
@@ -1403,7 +1395,6 @@ class PureVwapPriceActionStrategy:
             if has_open_position:
                 self.pending_entry[idx] = None
 
-            # Exit open trade only if a completed bar decisively closes on the opposite side of VWAP
             arm = self.armed_setup.get(idx)
             if has_open_position and open_pos_side and arm is not None and arm["side"] != open_pos_side:
                 close_px = float(closed_bar["close"])
@@ -1669,7 +1660,6 @@ class IntradayV3Engine:
         self.latest_oi_delta = {}
 
         self.micro = LiveMicrostructureEngine(access_token=UPSTOX_ACCESS_TOKEN, min_score=0) if HAS_MICRO_ENGINE else None
-        # APEX 16 Shadow Lab remains completely untouched
         self.live_intel = LiveIndicatorTradingEngine() if HAS_LIVE_INTEL else None
         self.daily_sl_counts = {idx: 0 for idx in INDICES}
 
@@ -1766,13 +1756,6 @@ class IntradayV3Engine:
         return "TRAIL_SL_HIT"
 
     def _update_rally_trailing_sl(self, pos: dict, opt_ltp: float, spot_ltp: float = None) -> bool:
-        """
-        Pure Trend-Following Trailing SL (No Fixed 1:2R Cap):
-          - Stage 1: At >= 1.0R Spot gain, lock SL to Slippage-Covered Cost-to-Cost (1R+C2C)
-          - Stage 2: At >= 1.5R Spot gain, trail SL behind each completed 5m/15m candle's
-                     Low - Buffer (CE/BUY) or High + Buffer (PE/SELL) to ride full rallies
-                     until profit booking reverses a candle.
-        """
         changed = False
         is_short = pos["tx_side"] == "SELL"
         entry = float(pos["entry_price"])
@@ -1827,7 +1810,6 @@ class IntradayV3Engine:
             (spot_ltp > c2c_sl + (2.0 * tick_sz)) if is_ce_dir else (spot_ltp < c2c_sl - (2.0 * tick_sz))
         )
 
-        # Stage 1: Lock Cost-to-Cost once Spot hits >= 1.0R
         if (sp_r_now >= 1.0 or sp_max_r >= 1.0) and spot_safely_past_c2c:
             better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
             if better_sl:
@@ -1836,7 +1818,6 @@ class IntradayV3Engine:
                 sp_sl = c2c_sl
                 changed = True
 
-        # Stage 2: Once >= 1.5R achieved, trail SL behind each completed 5m/15m candle to ride full rallies
         df_tf = self.latest_tf_dfs.get(pos["symbol"])
         if sp_max_r >= 1.5 and df_tf is not None and len(df_tf) >= 2:
             prev_closed_bar = df_tf.iloc[-2]
@@ -2254,7 +2235,6 @@ class IntradayV3Engine:
         return any(st <= hhmm <= en for st, en in INDEX_WINDOWS)
 
     def analyze_pcr_trend(self, idx: str, chain: list) -> tuple:
-        """Tracks live PCR and classifies direction as RISING, FALLING, or FLAT."""
         if not chain:
             return 1.0, "FLAT"
         total_pe_oi = sum(float(r.get("put_options", {}).get("market_data", {}).get("oi", 0)) for r in chain)
@@ -2433,7 +2413,7 @@ class IntradayV3Engine:
             else:
                 lines.append("<i>No closed trades yet today.</i>")
 
-            lines.extend(["", f"📡 <b>INDICES PURE PA (5m VWAP • 09:20-15:00 • HAMMER/REV-HAMMER + PCR)</b>"])
+            lines.extend(["", f"📡 <b>INDICES PURE PA (5m VWAP • 09:15-10:30 • HAMMER/REV-HAMMER + PCR)</b>"])
             for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
                 s = self.last_summaries.get(idx)
                 if s:
@@ -2442,7 +2422,7 @@ class IntradayV3Engine:
                         f"• <b>{s['idx']}:</b> <code>{s['spot']}</code> (VWAP <code>{s['vwap']}</code>) | PCR <b>{s['pcr']:.2f}{pcr_arrow}</b> | <code>{s['short_status']}</code>"
                     )
 
-            lines.extend(["", f"🛢️ <b>MCX MINI PURE PA (15m VWAP • 09:15-22:45 • HAMMER/REV-HAMMER)</b>"])
+            lines.extend(["", f"🛢️ <b>MCX MINI PURE PA (15m VWAP • 17:00-20:00 • HAMMER/REV-HAMMER)</b>"])
             for idx in ("CRUDEOIL", "NATURALGAS", "GOLD", "SILVER", "COPPER"):
                 s = self.last_summaries.get(idx)
                 if s:
@@ -2523,8 +2503,7 @@ class IntradayV3Engine:
         if exit_reason == "SPOT_SL_HIT" and idx in self.daily_sl_counts:
             self.daily_sl_counts[idx] += 1
 
-        # Keep ARM alive if stopped out before VWAP actually broke so a 2nd pullback can still enter
-        if exit_reason in ("OPP_VWAP_EXIT", "EOD_EXIT_1515", "MCX_EOD_EXIT_2315"):
+        if exit_reason in ("OPP_VWAP_EXIT", "EOD_EXIT_1045", "MCX_EOD_EXIT_2015"):
             if pos["type"] == "MCX_FUT":
                 self.vwap_pa_15m.armed_setup[idx] = None
                 self.vwap_pa_15m.pending_entry[idx] = None
@@ -2685,7 +2664,6 @@ class IntradayV3Engine:
             active_expiry, _ = self.get_smart_expiry(idx, now_ist)
             chain = fetch_option_chain(cfg["spot_key"], active_expiry)
             pcr, pcr_trend = self.analyze_pcr_trend(idx, chain)
-            # Keep APEX 16 Shadow Lab running completely unchanged
             if self.live_intel is not None:
                 self.live_intel.evaluate_and_track(
                     idx=idx,
@@ -2718,7 +2696,7 @@ class IntradayV3Engine:
             pa_engine.pending_entry[idx] = None
             with self.pos_lock:
                 open_cnt = sum(1 for p in self.active_positions.values() if p["symbol"] == idx)
-            slot_txt = "09:15-22:45" if is_mcx else "09:20-15:00"
+            slot_txt = "17:00-20:00" if is_mcx else "09:15-10:30"
             st_lbl = f"ACTIVE({open_cnt}) | SLOT {slot_txt}" if open_cnt > 0 else f"SLOT {slot_txt}"
             return {
                 "idx": idx, "is_mcx": is_mcx,
@@ -2969,9 +2947,9 @@ class IntradayV3Engine:
 
             exit_reason = None
             if pos["type"] == "INDEX_OPT" and hhmm >= nse_exit_t:
-                exit_reason = "MUHURAT_EOD_EXIT" if self.session_sched.get("is_muhurat") else "EOD_EXIT_1515"
+                exit_reason = "MUHURAT_EOD_EXIT" if self.session_sched.get("is_muhurat") else "EOD_EXIT_1045"
             elif pos["type"] == "MCX_FUT" and hhmm >= mcx_exit_t:
-                exit_reason = "MCX_EOD_EXIT_2315"
+                exit_reason = "MCX_EOD_EXIT_2015"
             elif pos["type"] == "INDEX_OPT" and ltp >= float(pos["entry_price"]) * (1.0 + OPTION_PROFIT_LOCK_PCT):
                 exit_reason = "OPT_+85%_LOCK"
             elif curr_spot > 0 and sp_sl > 0 and ((is_ce_dir and curr_spot <= sp_sl) or (not is_ce_dir and curr_spot >= sp_sl)):
@@ -3080,8 +3058,8 @@ class IntradayV3Engine:
             f"────────────────────────────\n"
             f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Sizing:</b> <code>1 Lot</code> | <b>Max Risk/Trade:</b> <code>₹{MAX_TRADE_RISK_INR:,.0f}</code> | <b>CB:</b> <code>{cb_txt}</code>\n"
             f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⏰ <b>Index Pure PA (5m):</b> <code>09:20-15:00 IST</code> (VWAP Cross → Pullback → Hammer/Rev-Hammer + Buffer + PCR)\n"
-            f"🛢️ <b>MCX Mini Pure PA (15m):</b> <code>09:15-22:45 IST</code> (VWAP Cross → Pullback → Hammer/Rev-Hammer + Buffer)\n"
+            f"⏰ <b>Index Pure PA (5m):</b> <code>09:15-10:30 IST</code> (VWAP Cross → Pullback → Hammer/Rev-Hammer + Buffer + PCR)\n"
+            f"🛢️ <b>MCX Mini Pure PA (15m):</b> <code>17:00-20:00 IST</code> (VWAP Cross → Pullback → Hammer/Rev-Hammer + Buffer)\n"
             f"🛡️ <b>Exit:</b> <code>1R Cost-to-Cost → 5m/15m Candle Trail (Full Rally Capture)</code>"
         )
         self.dashboard_msg_id = load_saved_dashboard_id()
@@ -3114,18 +3092,18 @@ class IntradayV3Engine:
                     notify(
                         f"🟡 <b>NSE/BSE HOLIDAY ({today_s}) • MCX ARMED</b>\n"
                         f"────────────────────────────\n"
-                        f"🛢️ <i>Index disabled; MCX Mini commodity trading active.</i>"
+                        f"🛢️ <i>Index disabled; MCX Mini commodity trading active (17:00-20:00 IST).</i>"
                     )
 
             self.manage_open_positions(now_ist)
 
-            if hhmm >= "23:35":
+            if hhmm >= "20:30":
                 self.shutdown_cleanly(now_ist, "EOD CLOSED")
                 break
 
-            if not self.session_sched["nse_open"] and hhmm < self.session_sched.get("mcx_start", "09:15"):
-                self.bot_status_text = f"STANDBY (MCX OPENS {self.session_sched.get('mcx_start', '09:15')})"
-            elif self.session_sched["is_muhurat"] and hhmm < self.session_sched.get("nse_start", "18:00") and hhmm < self.session_sched.get("mcx_start", "09:15"):
+            if not self.session_sched["nse_open"] and hhmm < self.session_sched.get("mcx_start", "17:00"):
+                self.bot_status_text = f"STANDBY (MCX OPENS {self.session_sched.get('mcx_start', '17:00')})"
+            elif self.session_sched["is_muhurat"] and hhmm < self.session_sched.get("nse_start", "18:00") and hhmm < self.session_sched.get("mcx_start", "17:00"):
                 self.bot_status_text = f"STANDBY (MUHURAT {self.session_sched.get('nse_start', '18:00')})"
             else:
                 self.bot_status_text = "BOT LIVE"
@@ -3133,7 +3111,7 @@ class IntradayV3Engine:
             for idx, cfg in INDICES.items():
                 is_mcx = cfg["type"] == "MCX_FUT"
                 if not is_mcx:
-                    nse_closed_now = (not self.session_sched["nse_open"]) or (hhmm > self.session_sched.get("nse_exit", "15:20"))
+                    nse_closed_now = (not self.session_sched["nse_open"]) or (hhmm > self.session_sched.get("nse_exit", INDEX_EXIT_TIME))
                     if nse_closed_now:
                         if idx not in self.last_summaries:
                             spot_df = fetch_intraday_candles(cfg["spot_key"], 5)
@@ -3142,7 +3120,7 @@ class IntradayV3Engine:
                                 self.last_summaries[idx] = {
                                     "idx": idx, "is_mcx": False, "spot": close_v, "vwap": close_v,
                                     "pcr": 0.0, "pcr_trend": "FLAT", "vol_ratio": 0.0, "atr": 0.0,
-                                    "short_status": "HOLIDAY" if not self.session_sched["nse_open"] else "CLOSED",
+                                    "short_status": "HOLIDAY" if not self.session_sched["nse_open"] else "WINDOW_DONE",
                                 }
                         continue
                 res = self.evaluate_instrument(idx, cfg, now_ist)
