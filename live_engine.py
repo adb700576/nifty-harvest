@@ -2019,6 +2019,12 @@ class IntradayV3Engine:
             self.daily_sl_counts = {idx: 0 for idx in INDICES}
             seen_today = set()
             for r in _read_journal_rows_safely(JOURNAL_FILE):
+                # Shadow (APEX 16) ट्रेड्स मुख्य बॉटच्या P&L मध्ये मिक्स होऊ नयेत म्हणून वगळा:
+                setup_str = str(r.get("setup", "")).strip().upper()
+                tno_str = str(r.get("trade_no", "")).strip().upper()
+                if setup_str.startswith("SHADOW_") or tno_str.startswith("SH"):
+                    continue
+
                 d_str = _normalize_date_str(r.get("date"))
                 if d_str == today_str:
                     sym = str(r.get("symbol", "")).strip().upper()
@@ -2286,6 +2292,12 @@ class IntradayV3Engine:
         past_rows = []
         for r in _read_journal_rows_safely(JOURNAL_FILE):
             try:
+                # Shadow (APEX 16) ट्रेड्स Weekly/Monthly/Yearly समरीमध्ये मिक्स होऊ नयेत म्हणून वगळा:
+                setup_str = str(r.get("setup", "")).strip().upper()
+                tno_str = str(r.get("trade_no", "")).strip().upper()
+                if setup_str.startswith("SHADOW_") or tno_str.startswith("SH"):
+                    continue
+
                 d_str = _normalize_date_str(r.get("date"))
                 if not d_str or d_str == today_str:
                     continue
@@ -2445,6 +2457,10 @@ class IntradayV3Engine:
 
             lines.extend(["", f"📊 <b>PERFORMANCE SUMMARY (NET ₹)</b>"])
             lines.extend(self.get_performance_summary_lines(now_ist, live_mtm))
+
+            # --- APEX 16 SHADOW SUMMARY LINE (2ND PINNED MSG REFERENCE) ---
+            if self.live_intel is not None:
+                lines.extend(self.live_intel.get_telegram_dashboard_lines())
 
             new_msg_id = upsert_telegram_dashboard("\n".join(lines), self.dashboard_msg_id)
             if new_msg_id and new_msg_id != self.dashboard_msg_id:
