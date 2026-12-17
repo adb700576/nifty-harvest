@@ -1,7 +1,9 @@
 # ==============================================================================
 # FILE: bitmask_dual_shift_v4.py
-# Standalone Side-Engine for 32-Bit Composite Dual-Shift Strategy (v4.1)
-# Includes Dedicated Separate Pinned Telegram Dashboard + Auto CSV/GSheet Sync
+# Standalone Side-Engine for 32-Bit Composite Dual-Shift Strategy (v4.2)
+# Includes: Auto Lot Scaling (NIFTY 15k | BN 30k | SENSEX 15k)
+#         + Insufficient Balance Telegram Alert + Top-Up Guard
+#         + Dedicated Separate Pinned Telegram Dashboard + Auto CSV/GSheet Sync
 # ==============================================================================
 import os
 import json
@@ -11,6 +13,8 @@ import requests
 import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta, timezone
+
+from auto_lot_manager import evaluate_lots_and_margin, record_bucket_pnl
 
 IST = timezone(timedelta(hours=5, minutes=30))
 log = logging.getLogger("BITMASK_32_V4")
@@ -137,7 +141,7 @@ class Composite32BitDualShiftEngine:
         net_icon = "🟢" if day_net >= 0 else "🔴"
 
         lines = [
-            f"{dot} <b>32-BIT DUAL-SHIFT ENGINE (v4.1)</b> | <code>{hhmm} IST</code> | <code>{mode_lbl}</code>",
+            f"{dot} <b>32-BIT DUAL-SHIFT ENGINE (v4.2 AUTO-LOT)</b> | <code>{hhmm} IST</code> | <code>{mode_lbl}</code>",
             f"────────────────────────────",
             f"💰 <b>32-Bit Net P&amp;L:</b> {net_icon} <b>₹{day_net:+,.2f}</b> (VIX: <code>{self.latest_vix:.2f}</code>)",
             f"• Realized: <b>₹{realized:+,.2f}</b> | Live MTM: <b>₹{live_mtm:+,.2f}</b> | Trades: <b>{tot_c}</b> ({wins}W/{tot_c - wins}L • {wr}%)",
@@ -148,9 +152,10 @@ class Composite32BitDualShiftEngine:
             for b in self.active_baskets.values():
                 mtm = float(b.get("last_net_mtm", 0.0))
                 b_icon = "🟢" if mtm >= 0 else "🔴"
+                b_lots = int(b.get("lots", 1))
                 legs_s = "+".join(f"{l['strike']}{l['opt_type']}" for l in b.get("legs", []))
                 lines.append(
-                    f"• <b>#{b['trade_no']} {b['symbol']}</b> [<code>{b['rule_tag']}</code>] <code>{legs_s}</code> → {b_icon} <b>₹{mtm:+,.2f}</b>"
+                    f"• <b>#{b['trade_no']} {b['symbol']} ({b_lots}L)</b> [<code>{b['rule_tag']}</code>] <code>{legs_s}</code> → {b_icon} <b>₹{mtm:+,.2f}</b>"
                 )
 
         lines.extend(["", f"📡 <b>32-BIT SNAPSHOT STATUS (S1: 10:00 AM | S2: 13:00 PM)</b>"])
@@ -424,18 +429,19 @@ class Composite32BitDualShiftEngine:
                 net_mtm = round(gross_mtm - est_chg, 2)
                 b["last_net_mtm"] = net_mtm
 
+                b_lots = max(int(b.get("lots", 1)), 1)
                 exit_reason = None
                 if b["shift"] == "SHIFT1_10AM":
-                    if net_mtm >= S1_TP_INR:
+                    if net_mtm >= S1_TP_INR * b_lots:
                         exit_reason = "32BIT_TP_2500"
-                    elif net_mtm <= S1_SL_INR:
+                    elif net_mtm <= S1_SL_INR * b_lots:
                         exit_reason = "32BIT_SL_1800"
                     elif hhmm >= S1_EXIT_HHMM:
                         exit_reason = "32BIT_EOD_1515"
                 else:
-                    if net_mtm >= S2_TP_INR:
+                    if net_mtm >= S2_TP_INR * b_lots:
                         exit_reason = "32BIT_S2_TP_1800"
-                    elif net_mtm <= S2_SL_INR:
+                    elif net_mtm <= S2_SL_INR * b_lots:
                         exit_reason = "32BIT_S2_SL_1800"
                     elif (today_str > b["entry_date"]) and (hhmm >= S2_NEXTDAY_EXIT_HHMM):
                         exit_reason = "32BIT_NEXTDAY_0930"
@@ -571,6 +577,22 @@ class Composite32BitDualShiftEngine:
                 return
             resolved_legs.append(lg)
 
+        # --- AUTO LOT SCALING & INSUFFICIENT MARGIN GUARD ---
+        cost_1lot = round(sum(lg["ltp"] * lg["qty"] for lg in resolved_legs if lg["tx_side"] == "BUY"), 2)
+        can_trade, lots, status_msg = evaluate_lots_and_margin(
+            index_name=sym,
+            cost_1lot=cost_1lot,
+            paper_mode=self.paper_mode,
+            access_token=self.access_token,
+            tg_send_fn=notify_fn,
+        )
+        if not can_trade:
+            log.warning(f"[32BIT {sym}] Trade skipped due to insufficient margin: {status_msg}")
+            return
+
+        for lg in resolved_legs:
+            lg["qty"] = int(lg["qty"]) * int(lots)
+
         filled_legs = []
         for lg in resolved_legs:
             res = place_order_fn(lg["instrument_key"], lg["qty"], lg["tx_side"], lg["ltp"], tick_sz)
@@ -596,6 +618,7 @@ class Composite32BitDualShiftEngine:
             "strat_name": strat_name,
             "mask_32": mask_32,
             "expiry": expiry,
+            "lots": int(lots),
             "entry_date": now_ist.strftime("%Y-%m-%d"),
             "entry_time": now_ist.strftime("%H:%M:%S"),
             "tick_size": tick_sz,
@@ -605,11 +628,11 @@ class Composite32BitDualShiftEngine:
         self._save_state()
 
         legs_txt = " + ".join(
-            f"{l['tx_side']} {l['strike']}{l['opt_type']} @ ₹{l['entry_price']:.2f}"
+            f"{l['tx_side']} {l['strike']}{l['opt_type']} x{l['qty']} @ ₹{l['entry_price']:.2f}"
             for l in filled_legs
         )
         notify_fn(
-            f"\n🧬 <b>32-BIT ENGINE ENTRY #{t_no} • {sym} ({shift})</b>\n"
+            f"\n🧬 <b>32-BIT ENGINE ENTRY #{t_no} • {sym} ({shift} | {lots} Lot{'s' if lots > 1 else ''})</b>\n"
             f"📌 <b>Rule:</b> <code>{rule_tag}</code> → <b>{strat_name}</b>\n"
             f"📊 <b>Legs:</b> <code>{legs_txt}</code>\n"
             f"🔢 <b>32-Bit Mask:</b> <code>{mask_32}</code>"
@@ -650,8 +673,12 @@ class Composite32BitDualShiftEngine:
         net_pnl = round(tot_gross - tot_chg, 2)
         day_pnl_after = add_day_pnl_fn(net_pnl)
 
+        # --- UPDATE INDEPENDENT BUCKET CAPITAL ---
+        record_bucket_pnl(b["symbol"], net_pnl)
+
         self.active_baskets.pop(basket_id, None)
 
+        b_lots = max(int(b.get("lots", 1)), 1)
         journal_row = {
             "trade_no": b["trade_no"],
             "date": now_ist.strftime("%Y-%m-%d"),
@@ -667,8 +694,8 @@ class Composite32BitDualShiftEngine:
             "peak_price": round(sum(float(l.get("last_ltp") or l["entry_price"]) for l in b["legs"]), 2),
             "max_r": 0.0,
             "points": round(tot_gross / max(b["legs"][0]["qty"], 1), 2),
-            "sl": S1_SL_INR if b["shift"] == "SHIFT1_10AM" else S2_SL_INR,
-            "target": S1_TP_INR if b["shift"] == "SHIFT1_10AM" else S2_TP_INR,
+            "sl": (S1_SL_INR if b["shift"] == "SHIFT1_10AM" else S2_SL_INR) * b_lots,
+            "target": (S1_TP_INR if b["shift"] == "SHIFT1_10AM" else S2_TP_INR) * b_lots,
             "exit_reason": exit_reason,
             "gross_pnl": round(tot_gross, 2),
             "brokerage": round(tot_brk, 2),
@@ -677,7 +704,7 @@ class Composite32BitDualShiftEngine:
             "pnl": net_pnl,
             "day_pnl": day_pnl_after,
             "setup": f"32BIT_{b['rule_tag']}",
-            "code_version": "32BIT_V4.1",
+            "code_version": "32BIT_V4.2_AUTOLOT",
         }
         self.closed_today.append(journal_row)
         self._save_state()
@@ -688,6 +715,6 @@ class Composite32BitDualShiftEngine:
 
         icon = "✅" if net_pnl >= 0 else "❌"
         notify_fn(
-            f"\n{icon} <b>32-BIT EXIT #{b['trade_no']} • {b['symbol']}</b> ({b['rule_tag']})\n"
+            f"\n{icon} <b>32-BIT EXIT #{b['trade_no']} • {b['symbol']} ({b_lots}L)</b> ({b['rule_tag']})\n"
             f"📊 <b>Exit:</b> <code>{' | '.join(leg_summaries)}</code> | <b>Net P&amp;L:</b> <b>₹{net_pnl:+,.2f}</b> | <i>{exit_reason}</i>"
         )
