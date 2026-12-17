@@ -2,7 +2,7 @@
 # LIVE INDICATOR TRADING & SHADOW VIRTUAL P&L ENGINE (APEX 16 • BITMASK GATEKEEPER)
 # Logic: Strict VWAP Trend Alignment + 3-Step Pullback & Retest (ARM -> RETEST -> BREAK)
 #        + Option Chain Bitmask Gatekeeper (Mask != 0x0 + CumFlow Alignment)
-#        + Target Touch Buffer + Dual Persistence (CSV + Google Sheet)
+#        + Target Touch Buffer + Triple Persistence (Shadow CSV + Main trade_journal.csv + GSheet)
 # Window: Strictly 09:15 - 10:30 IST (Exits by 10:45 IST)
 # ==============================================================================
 import os
@@ -53,6 +53,7 @@ def pancake_sort(items: list, key=lambda x: x, reverse: bool = False) -> list:
 
 
 SHADOW_JOURNAL_FILE = "live_journal/shadow_intel_trades.csv"
+MAIN_JOURNAL_FILE = "live_journal/trade_journal.csv"
 SHADOW_STATE_FILE = "live_journal/shadow_state.json"
 SHADOW_DASHBOARD_FILE = "live_journal/shadow_dashboard_state.json"
 GSHEET_ID = os.getenv("GSHEET_ID", "17NC91VerU4oDJK2b78shPE3KML0P-VVR8sj7v4iu0AU").strip()
@@ -65,6 +66,14 @@ SHADOW_FIELDS = [
     "cum_flow", "bitmask_hex", "exit_reason", "gross_pnl", "charges", "net_pnl", "cum_shadow_pnl"
 ]
 
+MAIN_JOURNAL_FIELDS = [
+    "trade_no", "date", "entry_time", "exit_time", "symbol", "contract", "side",
+    "qty", "pnl_units", "entry_price", "exit_price", "peak_price", "max_r",
+    "points", "sl", "target", "exit_reason",
+    "gross_pnl", "brokerage", "taxes_other", "charges", "pnl", "day_pnl", "setup",
+    "code_version",
+]
+
 
 class LiveIndicatorTradingEngine:
     """
@@ -72,7 +81,8 @@ class LiveIndicatorTradingEngine:
       1. Enforces Strict VWAP Trend Alignment + 3-Step Pullback & Retest (ARM -> RETEST -> BREAK).
       2. Enforces non-zero Option Chain Bitmask (Mask != 0x0) + Directional CumFlow Confluence.
       3. Applies a 0.015% Target Touch Buffer so 1-point near-misses book full target profit.
-      4. Saves every closed shadow trade to BOTH live_journal/shadow_intel_trades.csv
+      4. Saves every closed shadow trade to live_journal/shadow_intel_trades.csv,
+         live_journal/trade_journal.csv (Unified Strategy-wise Journal),
          AND Google Sheets ('SHADOW_TRADES' tab) so no trade is ever lost across restarts.
     """
 
@@ -388,6 +398,47 @@ class LiveIndicatorTradingEngine:
             log.info(f"[SHADOW CSV] Saved Shadow #{row.get('shadow_no')} {row.get('symbol')} Net ₹{row.get('net_pnl'):+.2f} -> {SHADOW_JOURNAL_FILE}")
         except Exception as e:
             log.warning(f"[SHADOW INTEL] Write error: {e}")
+
+        # --- SYNC SHADOW TRADE TO MAIN trade_journal.csv (UNIFIED STRATEGY-WISE JOURNAL) ---
+        try:
+            qty_v = int(row.get("qty", 1) or 1)
+            ch_tot = float(row.get("charges", 0.0) or 0.0)
+            main_row = {
+                "trade_no": f"SH{row.get('shadow_no')}",
+                "date": row.get("date", ""),
+                "entry_time": row.get("entry_time", ""),
+                "exit_time": row.get("exit_time", ""),
+                "symbol": row.get("symbol", ""),
+                "contract": row.get("strike", ""),
+                "side": row.get("side", ""),
+                "qty": qty_v,
+                "pnl_units": qty_v,
+                "entry_price": row.get("entry_ltp", 0.0),
+                "exit_price": row.get("exit_ltp", 0.0),
+                "peak_price": row.get("peak_ltp", 0.0),
+                "max_r": 0.0,
+                "points": round(float(row.get("gross_pnl", 0.0) or 0.0) / max(qty_v, 1), 2),
+                "sl": row.get("spot_sl", 0.0),
+                "target": row.get("spot_tgt", 0.0),
+                "exit_reason": row.get("exit_reason", ""),
+                "gross_pnl": row.get("gross_pnl", 0.0),
+                "brokerage": 40.0,
+                "taxes_other": round(max(ch_tot - 40.0, 0.0), 2),
+                "charges": ch_tot,
+                "pnl": row.get("net_pnl", 0.0),
+                "day_pnl": row.get("cum_shadow_pnl", 0.0),
+                "setup": f"SHADOW_APEX16_{row.get('bitmask_hex', '0x0')}",
+                "code_version": "SHADOW_APEX16",
+            }
+            m_exists = os.path.isfile(MAIN_JOURNAL_FILE) and os.path.getsize(MAIN_JOURNAL_FILE) > 0
+            with open(MAIN_JOURNAL_FILE, "a", newline="", encoding="utf-8") as mf:
+                mw = csv.DictWriter(mf, fieldnames=MAIN_JOURNAL_FIELDS)
+                if not m_exists:
+                    mw.writeheader()
+                mw.writerow(main_row)
+            log.info(f"[SHADOW -> MAIN CSV] Synced SH{row.get('shadow_no')} to {MAIN_JOURNAL_FILE}")
+        except Exception as e:
+            log.warning(f"[SHADOW -> MAIN CSV] Sync warning: {e}")
 
         self._push_shadow_to_gsheet(row)
 
