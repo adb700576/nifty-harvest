@@ -2,9 +2,14 @@ name: Daily Harvest Vault
 
 on:
   schedule:
-    - cron: '15 3 * * 1-5'   # Session 1: 08:45 AM IST (10 min buffer for GitHub peak queue -> ready before 09:00 AM)
-    - cron: '16 9 * * 1-5'   # Session 2: 02:46 PM IST (Exits cleanly at 08:31 PM IST)
-    - cron: '08 15 * * 1-5'  # Session 3: 08:38 PM IST (Runs till 11:35 PM IST + Nightly Forensics)
+    # Session 1: 08:45 AM IST -> Runs till ~12:30 PM IST (Pure PA + 32-Bit Shift 1)
+    - cron: '15 3 * * 1-5'
+    # Session 2: 12:50 PM IST -> Runs till ~15:35 PM IST (32-Bit Shift 2 + Exact 15:15 EOD Exit!)
+    - cron: '20 7 * * 1-5'
+    # Session 3: 04:50 PM IST -> Runs till ~20:15 PM IST (MCX Mini Pure PA)
+    - cron: '20 11 * * 1-5'
+    # Session 4: 11:20 PM IST -> Nightly Forensics, Vault Harvester & EOD Report
+    - cron: '50 17 * * 1-5'
   workflow_dispatch:
 
 concurrency:
@@ -17,16 +22,16 @@ permissions:
 jobs:
   harvest:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 230   # प्रत्येक सेशन कमाल 3 तास 50 मिनिटे (कधीही 6-तास मर्यादा लागणार नाही)
     steps:
-      - name: Check Market Hours Gate (Block 23:36 - 08:25 IST Sleep Window)
+      - name: Check Market Hours Gate (Block 23:56 - 08:25 IST Sleep Window)
         id: time_gate
         run: |
           python -c "
           from datetime import datetime, timezone, timedelta
           ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
           hhmm = ist.strftime('%H:%M')
-          is_sleep = (hhmm >= '23:36' or hhmm < '08:25')
+          is_sleep = (hhmm >= '23:56' or hhmm < '08:25')
           print(f'Current IST: {hhmm} | Sleep Guard Active: {is_sleep}')
           with open('$GITHUB_OUTPUT', 'a') as f:
               f.write(f'allow_run={str(not is_sleep).lower()}\n')
@@ -46,7 +51,8 @@ jobs:
         if: steps.time_gate.outputs.allow_run == 'true'
         run: |
           pip install requests pandas numpy pytz urllib3 pyotp playwright openpyxl matplotlib upstox-python-sdk gspread google-auth
-          playwright install --with-deps chromium
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/azure-cli.list || true
+          playwright install chromium
 
       - name: Auto-Generate Fresh Upstox Token (Market Hours Only)
         if: steps.time_gate.outputs.allow_run == 'true'
@@ -114,7 +120,7 @@ jobs:
           fi
           python -u live_engine.py
 
-      - name: Run Nightly Vault Harvester, Brain Calibration & Journal Report (23:25-23:55 IST Only)
+      - name: Run Nightly Vault Harvester, Brain Calibration & Journal Report (23:20-23:55 IST Only)
         if: always() && steps.time_gate.outputs.allow_run == 'true'
         continue-on-error: true
         env:
@@ -141,7 +147,7 @@ jobs:
           live_engine.restore_journal_from_google_sheet()
           ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
           hhmm = ist.strftime('%H:%M')
-          if '23:25' <= hhmm <= '23:55':
+          if '23:20' <= hhmm <= '23:55':
               if os.path.isfile('harvester.py'):
                   subprocess.run(['python', '-u', 'harvester.py'], check=False)
               if os.path.isfile('auto_tuner.py'):
@@ -154,7 +160,7 @@ jobs:
               if os.path.isfile('generate_journal_analytics.py'):
                   subprocess.run(['python', '-u', 'generate_journal_analytics.py'], check=False)
           else:
-              print(f'Skipping EOD report at {hhmm} IST (only runs between 23:25 and 23:55 IST).')
+              print(f'Skipping EOD report at {hhmm} IST (only runs between 23:20 and 23:55 IST).')
           "
 
       - name: Upload Live Trade Journal & Memory Artifact
