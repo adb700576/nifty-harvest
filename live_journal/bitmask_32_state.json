@@ -1,0 +1,49 @@
+{
+  "date": "2026-12-17",
+  "s1_triggered_dates": {
+    "NIFTY": "2026-12-17",
+    "SENSEX": "2026-12-17",
+    "BANKNIFTY": "2026-12-17"
+  },
+  "s2_triggered_dates": {
+    "NIFTY": "2026-12-17",
+    "SENSEX": "2026-12-17",
+    "BANKNIFTY": "2026-12-17"
+  },
+  "active_baskets": {
+    "NIFTY__SHIFT1_10AM__20261217": {
+      "trade_no": 1,
+      "symbol": "NIFTY",
+      "shift": "SHIFT1_10AM",
+      "rule_tag": "R1_11110000_ATR",
+      "strat_name": "Long Straddle",
+      "mask_32": "0000000000000100_0000001111110000",
+      "expiry": "2026-12-22",
+      "entry_date": "2026-12-17",
+      "entry_time": "09:58:00",
+      "tick_size": 0.05,
+      "legs": [
+        {
+          "instrument_key": "NSE_FO|58564",
+          "strike": 25450,
+          "opt_type": "CE",
+          "tx_side": "BUY",
+          "qty": 65,
+          "entry_price": 192.6,
+          "last_ltp": 282.6
+        },
+        {
+          "instrument_key": "NSE_FO|58565",
+          "strike": 25450,
+          "opt_type": "PE",
+          "tx_side": "BUY",
+          "qty": 65,
+          "entry_price": 141.2,
+          "last_ltp": 65.5
+        }
+      ],
+      "last_net_mtm": 819.5
+    }
+  },
+  "closed_today": []
+}
