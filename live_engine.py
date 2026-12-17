@@ -81,7 +81,7 @@ _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
 
 # Focused High-Momentum Trading Windows
-SESSION_MAX_RUNTIME_SEC = 20700
+SESSION_MAX_RUNTIME_SEC = 13200
 INDEX_WINDOWS = (("09:15", "10:30"),)
 INDEX_EXIT_TIME = "10:45"
 
@@ -181,7 +181,7 @@ def _safe_int(val, default: int = 0) -> int:
 
 def is_scheduled_handover_window(now_ist: datetime) -> bool:
     hhmm = now_ist.strftime("%H:%M")
-    return ("14:35" <= hhmm <= "15:05") or ("16:35" <= hhmm <= "17:05") or ("20:25" <= hhmm <= "20:50")
+    return ("12:25" <= hhmm <= "12:50") or ("15:25" <= hhmm <= "15:40") or ("16:35" <= hhmm <= "17:05") or ("20:15" <= hhmm <= "20:50")
 
 
 def is_overnight_dead_hours(now_ist: datetime) -> bool:
