@@ -2,14 +2,14 @@ name: Daily Harvest Vault
 
 on:
   schedule:
-    # Session 1: 08:45 AM IST -> Runs till ~12:20 PM IST (Pure PA + 32-Bit Shift 1)
+    # Session 1: 08:45 AM IST -> Runs till ~12:20 PM IST (32-Bit Shift 1 + MCX W1)
     - cron: '15 3 * * 1-5'
-    # Session 2: 12:35 PM IST -> 1:00 PM IST च्या 32-Bit Shift 2 साठी 25 मिनिटे बफर!
+    # Session 2: 12:35 PM IST -> Runs till ~16:10 PM IST (32-Bit Shift 2 + MCX W2)
     - cron: '5 7 * * 1-5'
-    # Session 3: 04:50 PM IST -> Runs till ~20:15 PM IST (MCX Mini Pure PA)
+    # Session 3: 04:50 PM IST -> Runs till ~20:25 PM IST (MCX W3 Part 1)
     - cron: '20 11 * * 1-5'
-    # Session 4: 11:10 PM IST -> Nightly Forensics, Vault Harvester & EOD Report (45 min buffer)
-    - cron: '40 17 * * 1-5'
+    # Session 4: 08:15 PM IST -> Runs till ~23:25 PM IST (MCX W3 Part 2 + EOD 23:15 + Nightly Report)
+    - cron: '45 14 * * 1-5'
   workflow_dispatch:
 
 concurrency:
@@ -99,7 +99,7 @@ jobs:
               agent.generate_institutional_homework_briefing(send_morning_msg=True)
           "
 
-      - name: Run Self-Maturing V3 Live Engine (with Tick-by-Tick AI Trading Agent)
+      - name: Run V7 Bitmask Orchestrator (Index 32-Bit + MCX 12-Bit)
         if: steps.time_gate.outputs.allow_run == 'true'
         env:
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_TOKEN || secrets.UPSTOX_ACCESS_TOKEN }}
