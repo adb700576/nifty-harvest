@@ -25,12 +25,6 @@ except ImportError:
     HAS_GSPREAD = False
 
 try:
-    from liveindicator_trading import LiveIndicatorTradingEngine
-    HAS_LIVE_INTEL = True
-except ImportError:
-    HAS_LIVE_INTEL = False
-
-try:
     from bitmask_dual_shift_v4 import Composite32BitDualShiftEngine
     HAS_BITMASK_32 = True
 except ImportError:
@@ -580,7 +574,6 @@ def upsert_telegram_dashboard(text: str, message_id: int = None) -> int:
         return message_id
     safe_text = _safe_telegram_html(text)
     if message_id:
-        edit_url = f"https://api.upstox.com"  # dummy unused
         edit_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText"
         payload = {"chat_id": TELEGRAM_CHAT_ID, "message_id": message_id, "text": safe_text, "parse_mode": "HTML"}
         try:
@@ -1018,7 +1011,6 @@ class IntradayV3Engine:
         self.fut_contracts = {}
         self.mcx_warmup_15m = {}
 
-        self.live_intel = LiveIndicatorTradingEngine() if HAS_LIVE_INTEL else None
         self.bitmask_32 = (
             Composite32BitDualShiftEngine(
                 access_token=UPSTOX_ACCESS_TOKEN,
