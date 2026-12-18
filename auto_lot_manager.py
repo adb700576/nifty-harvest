@@ -5,9 +5,9 @@ import requests
 STATE_FILE = "live_journal/auto_lot_state.json"
 
 DEFAULT_CONFIG = {
-    "NIFTY":     {"lot_size": 65, "init_cap": 15000.0, "buffer": 4000.0, "max_lots": 5},
-    "BANKNIFTY": {"lot_size": 30, "init_cap": 30000.0, "buffer": 5000.0, "max_lots": 5},
-    "SENSEX":    {"lot_size": 20, "init_cap": 15000.0, "buffer": 4500.0, "max_lots": 5},
+    "NIFTY":     {"lot_size": 65, "init_cap": 25000.0, "buffer": 4000.0, "max_lots": 5},
+    "BANKNIFTY": {"lot_size": 30, "init_cap": 50000.0, "buffer": 5000.0, "max_lots": 5},
+    "SENSEX":    {"lot_size": 20, "init_cap": 25000.0, "buffer": 4500.0, "max_lots": 5},
 }
 
 
