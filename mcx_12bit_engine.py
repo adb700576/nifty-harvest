@@ -23,30 +23,30 @@ C2C_PCT         = 0.0015   # +0.15% Peak -> Move SL to Cost-to-Cost (₹0)
 TRAIL_START_PCT = 0.0025   # +0.25% Peak -> Start Trailing
 TRAIL_STEP_PCT  = 0.0005   # +0.05% Trailing Step
 
-# 10 Validated 2026 MCX 12-Bit Balanced Rules (Net P&L: ₹+3,23,505 | 171 Trades)
+# 10 Validated 2026 MCX 12-Bit Dynamic % Rules (Net P&L: ₹+3,23,475 | 166 Trades)
 MCX_12BIT_RULES = {
     "COPPER": {
         "rules": [
-            {"side": "BUY",  "window": ("17:00", "22:00"), "ind_12": "000111110000", "atr_exp": True},
-            {"side": "SELL", "window": ("17:00", "22:00"), "ind_12": "011111110000", "atr_exp": True},
+            {"side": "BUY",  "window": ("12:00", "17:00"), "ind_12": "011111110000", "atr_exp": False},
+            {"side": "SELL", "window": ("17:00", "22:00"), "ind_12": "000111110000", "atr_exp": False},
         ],
     },
     "CRUDEOIL": {
         "rules": [
-            {"side": "BUY",  "window": ("09:15", "12:00"), "ind_12": "000011010010", "atr_exp": False},
-            {"side": "SELL", "window": ("17:00", "22:00"), "ind_12": "001011110000", "atr_exp": True},
+            {"side": "BUY",  "window": ("17:00", "22:00"), "ind_12": "011011110000", "atr_exp": True},
+            {"side": "SELL", "window": ("17:00", "22:00"), "ind_12": "100110001111", "atr_exp": True},
         ],
     },
     "GOLD": {
         "rules": [
-            {"side": "BUY",  "window": ("17:00", "22:00"), "ind_12": "011111110000", "atr_exp": True},
-            {"side": "SELL", "window": ("09:15", "12:00"), "ind_12": "000011110000", "atr_exp": True},
+            {"side": "BUY",  "window": ("17:00", "22:00"), "ind_12": "000011110000", "atr_exp": False},
+            {"side": "SELL", "window": ("12:00", "17:00"), "ind_12": "001011110000", "atr_exp": False},
         ],
     },
     "NATURALGAS": {
         "rules": [
-            {"side": "BUY",  "window": ("12:00", "17:00"), "ind_12": "001011100000", "atr_exp": False},
-            {"side": "SELL", "window": ("09:15", "12:00"), "ind_12": "001010010010", "atr_exp": False},
+            {"side": "BUY",  "window": ("12:00", "17:00"), "ind_12": "000111110000", "atr_exp": True},
+            {"side": "SELL", "window": ("12:00", "17:00"), "ind_12": "100010001111", "atr_exp": False},
         ],
     },
     "SILVER": {
