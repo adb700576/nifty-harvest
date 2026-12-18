@@ -1,175 +1,194 @@
 {
-  "date": "2026-12-17",
-  "shadow_counter": 1,
-  "shadow_day_pnl": -1706.99,
-  "shadow_peak_pnl": 130.0,
+  "date": "2026-12-18",
+  "shadow_counter": 2,
+  "shadow_day_pnl": -1390.69,
+  "shadow_peak_pnl": 1592.0,
   "shadow_positions": {},
   "shadow_closed": [
     {
       "shadow_no": 1,
-      "date": "2026-12-17",
-      "entry_time": "09:56:19",
-      "exit_time": "10:04:16",
-      "symbol": "NIFTY",
-      "strike": "25450 PE",
+      "date": "2026-12-18",
+      "entry_time": "09:31:33",
+      "exit_time": "09:48:26",
+      "symbol": "FINNIFTY",
+      "strike": "28500 PE",
       "side": "PE",
-      "qty": 65,
-      "entry_ltp": 144.8,
-      "exit_ltp": 119.5,
-      "peak_ltp": 147.9,
-      "spot_sl": 25504.39,
-      "spot_tgt": 25341.42,
-      "spot_entry": 25463.65,
-      "spot_exit": 25524.8,
-      "support_oi": 25500,
-      "resistance_oi": 25800,
-      "atr_left": 145.3,
-      "cum_flow": -50.4,
-      "bitmask_hex": "0xc",
+      "qty": 60,
+      "entry_ltp": 317.2,
+      "exit_ltp": 308.0,
+      "peak_ltp": 333.95,
+      "spot_sl": 28533.31,
+      "spot_tgt": 28372.18,
+      "spot_entry": 28479.6,
+      "spot_exit": 28507.25,
+      "support_oi": 28500,
+      "resistance_oi": 28600,
+      "atr_left": 208.8,
+      "cum_flow": -10.69,
+      "bitmask_hex": "0x4",
+      "exit_reason": "REACHED_SUP_BUYING_START",
+      "gross_pnl": -552.0,
+      "charges": 81.5,
+      "net_pnl": -633.5,
+      "cum_shadow_pnl": -633.5
+    },
+    {
+      "shadow_no": 2,
+      "date": "2026-12-18",
+      "entry_time": "09:41:39",
+      "exit_time": "09:51:31",
+      "symbol": "BANKNIFTY",
+      "strike": "63300 PE",
+      "side": "PE",
+      "qty": 30,
+      "entry_ltp": 622.55,
+      "exit_ltp": 600.0,
+      "peak_ltp": 669.55,
+      "spot_sl": 63395.37,
+      "spot_tgt": 63004.09,
+      "spot_entry": 63297.55,
+      "spot_exit": 63395.55,
+      "support_oi": 63000,
+      "resistance_oi": 63500,
+      "atr_left": 443.5,
+      "cum_flow": -32.3,
+      "bitmask_hex": "0x3",
       "exit_reason": "SPOT_SL_HIT",
-      "gross_pnl": -1644.5,
-      "charges": 62.49,
-      "net_pnl": -1706.99,
-      "cum_shadow_pnl": -1706.99
+      "gross_pnl": -676.5,
+      "charges": 80.69,
+      "net_pnl": -757.19,
+      "cum_shadow_pnl": -1390.69
     }
   ],
   "active_date": {
-    "NIFTY": "2026-12-17",
-    "SENSEX": "2026-12-17",
-    "BANKNIFTY": "2026-12-17",
-    "FINNIFTY": "2026-12-17",
-    "MIDCPNIFTY": "2026-12-17"
+    "NIFTY": "2026-12-18",
+    "BANKNIFTY": "2026-12-18",
+    "FINNIFTY": "2026-12-18",
+    "MIDCPNIFTY": "2026-12-18",
+    "SENSEX": "2026-12-18"
   },
   "cum_flow": {
-    "NIFTY": -50.4,
-    "SENSEX": -24.24,
-    "BANKNIFTY": -15.37,
-    "FINNIFTY": -27.43,
-    "MIDCPNIFTY": -29.84
+    "NIFTY": -10.68,
+    "BANKNIFTY": -32.3,
+    "FINNIFTY": -7.25,
+    "MIDCPNIFTY": -21.72,
+    "SENSEX": -6.93
   },
   "cum_flow_ema_fast": {
-    "NIFTY": -49.82,
-    "SENSEX": -24.45,
-    "BANKNIFTY": -15.18,
-    "FINNIFTY": -27.84,
-    "MIDCPNIFTY": -30.41
+    "NIFTY": -11.21,
+    "BANKNIFTY": -32.44,
+    "FINNIFTY": -8.2,
+    "MIDCPNIFTY": -22.57,
+    "SENSEX": -7.58
   },
   "cum_flow_ema_slow": {
-    "NIFTY": -48.16,
-    "SENSEX": -24.79,
-    "BANKNIFTY": -15.77,
-    "FINNIFTY": -28.8,
-    "MIDCPNIFTY": -31.34
+    "NIFTY": -13.52,
+    "BANKNIFTY": -31.75,
+    "FINNIFTY": -9.57,
+    "MIDCPNIFTY": -23.0,
+    "SENSEX": -8.26
   },
   "day_open_spot": {
-    "NIFTY": 25521.1,
-    "SENSEX": 83084.35,
-    "BANKNIFTY": 62976.05,
-    "FINNIFTY": 28397.4,
-    "MIDCPNIFTY": 14427.35
+    "NIFTY": 25578.65,
+    "BANKNIFTY": 63332.8,
+    "FINNIFTY": 28499.7,
+    "MIDCPNIFTY": 14454.75,
+    "SENSEX": 83279.48
   },
   "day_high_spot": {
-    "NIFTY": 25563.6,
-    "SENSEX": 83245.18,
-    "BANKNIFTY": 63318.35,
-    "FINNIFTY": 28480.85,
-    "MIDCPNIFTY": 14442.55
+    "NIFTY": 25625.95,
+    "BANKNIFTY": 63407.0,
+    "FINNIFTY": 28543.35,
+    "MIDCPNIFTY": 14454.75,
+    "SENSEX": 83412.91
   },
   "day_low_spot": {
-    "NIFTY": 25463.65,
-    "SENSEX": 82956.67,
-    "BANKNIFTY": 62880.6,
-    "FINNIFTY": 28338.9,
-    "MIDCPNIFTY": 14344.5
+    "NIFTY": 25545.4,
+    "BANKNIFTY": 63264.8,
+    "FINNIFTY": 28455.65,
+    "MIDCPNIFTY": 14422.1,
+    "SENSEX": 83176.87
   },
   "last_shadow_exit_ts": {
-    "NIFTY": 1797482059.407962
+    "FINNIFTY": 1797567508.5412679,
+    "BANKNIFTY": 1797567692.994682
   },
   "last_shadow_bar_ts": {},
   "zone_whipsaw_history": {
-    "NIFTY": [
+    "NIFTY": [],
+    "BANKNIFTY": [
       [
-        1797482059.4079702,
-        25463.65,
+        1797567692.9946885,
+        63297.55,
         "SPOT_SL_HIT"
       ]
     ],
-    "SENSEX": [],
-    "BANKNIFTY": [],
     "FINNIFTY": [],
-    "MIDCPNIFTY": []
+    "MIDCPNIFTY": [],
+    "SENSEX": []
   },
   "huge_candle_state": {
-    "BANKNIFTY": {
-      "bar_ts": "2026-12-17 09:35:00+05:30",
-      "dir": "BULL",
-      "high": 63184.85,
-      "low": 62860.15,
-      "mid": 63022.5,
-      "rng": 324.7,
+    "SENSEX": {
+      "bar_ts": "2026-12-18 09:15:00+05:30",
+      "dir": "BEAR",
+      "high": 83758.87,
+      "low": 83202.81,
+      "mid": 83480.84,
+      "rng": 556.06,
       "seen_bars": [
-        "2026-12-17 09:35:00+05:30",
-        "2026-12-17 09:40:00+05:30",
-        "2026-12-17 09:45:00+05:30",
-        "2026-12-17 09:50:00+05:30",
-        "2026-12-17 09:55:00+05:30"
+        "2026-12-18 09:15:00+05:30",
+        "2026-12-18 09:20:00+05:30",
+        "2026-12-18 09:25:00+05:30",
+        "2026-12-18 09:30:00+05:30",
+        "2026-12-18 09:35:00+05:30",
+        "2026-12-18 09:40:00+05:30",
+        "2026-12-18 09:45:00+05:30"
       ]
     }
   },
   "retest_setup": {
-    "MIDCPNIFTY": {
+    "NIFTY": {
       "stage": "ARMED",
-      "side": "PE",
-      "setup_tag": "VWAP_RETEST_PE@14413",
-      "arm_ts": "2026-12-17 09:40:00+05:30",
-      "last_bar_ts": "2026-12-17 09:55:00+05:30",
-      "zone_lvl": 14413.35,
-      "trigger_px": 14387.25,
-      "retest_anchor": 14420.05,
-      "bars": 3
+      "side": "CE",
+      "setup_tag": "VWAP_RETEST_CE@25580",
+      "arm_ts": "2026-12-18 09:45:00+05:30",
+      "last_bar_ts": "2026-12-18 09:45:00+05:30",
+      "zone_lvl": 25579.65,
+      "trigger_px": 25625.15,
+      "retest_anchor": 25559.25,
+      "bars": 0
     },
     "FINNIFTY": {
       "stage": "ARMED",
-      "side": "PE",
-      "setup_tag": "VWAP_RETEST_PE@28424",
-      "arm_ts": "2026-12-17 09:50:00+05:30",
-      "last_bar_ts": "2026-12-17 09:55:00+05:30",
-      "zone_lvl": 28424.1,
-      "trigger_px": 28411.5,
-      "retest_anchor": 28451.25,
-      "bars": 1
+      "side": "CE",
+      "setup_tag": "VWAP_RETEST_CE@28497",
+      "arm_ts": "2026-12-18 09:45:00+05:30",
+      "last_bar_ts": "2026-12-18 09:45:00+05:30",
+      "zone_lvl": 28497.42,
+      "trigger_px": 28543.6,
+      "retest_anchor": 28460.45,
+      "bars": 0
+    },
+    "MIDCPNIFTY": {
+      "stage": "ARMED",
+      "side": "CE",
+      "setup_tag": "VWAP_RETEST_CE@14444",
+      "arm_ts": "2026-12-18 09:45:00+05:30",
+      "last_bar_ts": "2026-12-18 09:45:00+05:30",
+      "zone_lvl": 14443.64,
+      "trigger_px": 14449.9,
+      "retest_anchor": 14423.7,
+      "bars": 0
     },
     "SENSEX": {
       "stage": "ARMED",
-      "side": "PE",
-      "setup_tag": "VWAP_RETEST_PE@83111",
-      "arm_ts": "2026-12-17 09:50:00+05:30",
-      "last_bar_ts": "2026-12-17 09:55:00+05:30",
-      "zone_lvl": 83111.0,
-      "trigger_px": 82999.07,
-      "retest_anchor": 83120.49,
-      "bars": 1
-    },
-    "NIFTY": {
-      "stage": "ARMED",
-      "side": "PE",
-      "setup_tag": "VWAP_RETEST_PE@25517",
-      "arm_ts": "2026-12-17 09:50:00+05:30",
-      "last_bar_ts": "2026-12-17 09:55:00+05:30",
-      "zone_lvl": 25517.0,
-      "trigger_px": 25474.45,
-      "retest_anchor": 25511.45,
-      "bars": 1
-    },
-    "BANKNIFTY": {
-      "stage": "ARMED",
       "side": "CE",
-      "setup_tag": "VWAP_RETEST_CE@63000",
-      "arm_ts": "2026-12-17 09:55:00+05:30",
-      "last_bar_ts": "2026-12-17 09:55:00+05:30",
-      "zone_lvl": 63000.0,
-      "trigger_px": 63164.5,
-      "retest_anchor": 63066.35,
+      "setup_tag": "VWAP_RETEST_CE@83276",
+      "arm_ts": "2026-12-18 09:45:00+05:30",
+      "last_bar_ts": "2026-12-18 09:45:00+05:30",
+      "zone_lvl": 83275.55,
+      "trigger_px": 83413.52,
+      "retest_anchor": 83205.85,
       "bars": 0
     }
   }
