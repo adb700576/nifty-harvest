@@ -10,8 +10,6 @@ import threading
 import logging
 import requests
 import pandas as pd
-import numpy as np
-from collections import deque
 from datetime import datetime, timedelta, timezone
 
 try:
@@ -27,12 +25,6 @@ except ImportError:
     HAS_GSPREAD = False
 
 try:
-    from microstructure_engine import LiveMicrostructureEngine
-    HAS_MICRO_ENGINE = True
-except ImportError:
-    HAS_MICRO_ENGINE = False
-
-try:
     from liveindicator_trading import LiveIndicatorTradingEngine
     HAS_LIVE_INTEL = True
 except ImportError:
@@ -44,12 +36,18 @@ try:
 except ImportError:
     HAS_BITMASK_32 = False
 
+try:
+    from mcx_12bit_engine import MCX12BitEngine
+    HAS_MCX_12BIT = True
+except ImportError:
+    HAS_MCX_12BIT = False
+
 # ==============================================================================
-# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (PURE VWAP PA + 32-BIT)
+# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (32-BIT + MCX 12-BIT)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
-ENGINE_VERSION = "V6.0_PURE_VWAP_PA"
+ENGINE_VERSION = "V7.0_BITMASK_ONLY"
 GIT_COMMIT_SHA = os.getenv("GITHUB_SHA", "LOCAL")[:7]
 CODE_BUILD_TAG = f"{ENGINE_VERSION} ({GIT_COMMIT_SHA})"
 
@@ -59,55 +57,31 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
     handlers=[logging.StreamHandler(sys.stdout)],
 )
-log = logging.getLogger("V6_PURE_VWAP_ENGINE")
+log = logging.getLogger("V7_BITMASK_ENGINE")
 
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-GSHEET_WEBHOOK_URL = os.getenv("GSHEET_WEBHOOK_URL", "").strip()
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
 GSHEET_ID = os.getenv("GSHEET_ID", "17NC91VerU4oDJK2b78shPE3KML0P-VVR8sj7v4iu0AU").strip()
 PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
 
-# Strict 1-Lot Execution & Hard Per-Trade Risk Guard
-STRICT_LOTS = 1
-ENABLE_CIRCUIT_BREAKERS = os.getenv("ENABLE_CIRCUIT_BREAKERS", "false").strip().lower() == "true"
-MAX_SL_PER_SYMBOL_PER_DAY = 2
-DAILY_PORTFOLIO_LOSS_CAP = -5000.0
-MAX_TRADE_RISK_INR = 2500.0
-MAX_ATTEMPTS_PER_VWAP_CROSS = 2
-
 _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
 
-# Focused High-Momentum Trading Windows
-SESSION_MAX_RUNTIME_SEC = 13200
-INDEX_WINDOWS = (("09:15", "10:30"),)
-INDEX_EXIT_TIME = "10:45"
-
-MCX_WINDOWS = (("17:00", "20:00"),)
-MCX_EXIT_TIME = "20:15"
-
-REENTRY_COOLDOWN_SEC = 60
-WHIPSAW_MAX_VWAP_FLIPS = 3
-DEAD_MARKET_LOOKBACK_BARS = 6
-DEAD_MARKET_MAX_RANGE_PCT = 0.0025
-DEAD_BREAKOUT_MIN_ATR = 1.20
-REJECTION_MIN_ATR = 0.85
+# Session Windows
+SESSION_MAX_RUNTIME_SEC = 21600  # 6 hours continuous runtime
+INDEX_EXIT_TIME = "15:25"
+MCX_EXIT_TIME = "23:15"
 DASHBOARD_PULSE_SEC = 10.0
 
-# Pure Price-Action Buffers & Trailing Rules
-ENTRY_BUFFER_PCT = 0.0003
-OPTION_PROFIT_LOCK_PCT = 0.85
-ENTRY_GRACE_SEC = 120
-
 DEFAULT_ATM_DELTA = 0.50
-MIN_OPTION_PREMIUM = 25.0
 
 JOURNAL_FILE = "live_journal/trade_journal.csv"
 ACTIVE_STATE_FILE = "live_journal/active_positions.json"
 DASHBOARD_STATE_FILE = "live_journal/dashboard_state_classic.json"
 LOCK_FILE = "live_journal/engine.lock"
+UNRESOLVED_ORDERS_FILE = "live_journal/unresolved_orders.json"
 
 JOURNAL_FIELDNAMES = [
     "trade_no", "date", "entry_time", "exit_time", "symbol", "contract", "side",
@@ -156,11 +130,6 @@ def round_to_tick(price: float, tick_size: float) -> float:
     return round(round(price / ts) * ts, decimals)
 
 
-def calc_pct_buffer(price: float, tick_size: float = 0.05) -> float:
-    raw_buf = abs(float(price)) * ENTRY_BUFFER_PCT
-    return max(round_to_tick(raw_buf, tick_size), tick_size * 2)
-
-
 def _safe_float(val, default: float = 0.0) -> float:
     try:
         if val is None or str(val).strip() == "":
@@ -200,13 +169,24 @@ def ms_to_ist_hhmm(epoch_ms) -> str:
         return ""
 
 
-def map_setup_to_strategy(setup_str: str) -> str:
-    s = str(setup_str or "").upper()
-    if "32BIT" in s:
-        return "32BIT_DUAL_SHIFT"
-    if "15M_MCX" in s:
-        return "15M_MCX_VWAP"
-    return "5M_VWAP_PA"
+def upstox_headers():
+    return {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {UPSTOX_ACCESS_TOKEN}",
+        "Content-Type": "application/json",
+    }
+
+
+def check_live_exchange_status(exchange: str = "NSE") -> str:
+    try:
+        res = requests.get(
+            f"https://api.upstox.com/v2/market/status/{exchange}",
+            headers=upstox_headers(),
+            timeout=8,
+        ).json()
+        return str(res.get("data", {}).get("status", "")).upper()
+    except Exception:
+        return ""
 
 
 def inspect_special_session_schedule(now_ist: datetime) -> dict:
@@ -215,16 +195,15 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
         "is_holiday": False,
         "description": "",
         "nse_open": True,
-        "nse_start": INDEX_WINDOWS[0][0],
-        "nse_end": INDEX_WINDOWS[-1][1],
+        "nse_start": "09:15",
+        "nse_end": "15:15",
         "nse_exit": INDEX_EXIT_TIME,
         "mcx_open": True,
-        "mcx_start": MCX_WINDOWS[0][0],
-        "mcx_end": MCX_WINDOWS[-1][1],
+        "mcx_start": "09:15",
+        "mcx_end": "22:00",
         "mcx_exit": MCX_EXIT_TIME,
         "is_muhurat": False,
     }
-
     try:
         res = requests.get(
             f"https://api.upstox.com/v2/market/holidays/{d_str}",
@@ -250,7 +229,6 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
                 ex = str(o.get("exchange", "")).upper()
                 st_hhmm = ms_to_ist_hhmm(o.get("start_time"))
                 en_hhmm = ms_to_ist_hhmm(o.get("end_time"))
-
                 if ex in ("NSE", "NFO"):
                     info["nse_open"] = True
                     if st_hhmm and en_hhmm:
@@ -276,13 +254,12 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
         mcx_live = check_live_exchange_status("MCX")
         if mcx_live in ("NORMAL_OPEN", "OPEN", "PRE_OPEN"):
             info["mcx_open"] = True
-            info["mcx_start"] = MCX_WINDOWS[0][0]
-
+            info["mcx_start"] = "09:15"
     return info
 
 
 # ==============================================================================
-# ROBUST MULTI-FORMAT GOOGLE SHEETS + LOCAL JOURNAL SYNC
+# 2. GOOGLE SHEETS + LOCAL JOURNAL SYNC
 # ==============================================================================
 def _normalize_date_str(val) -> str:
     s = str(val or "").strip()
@@ -393,16 +370,6 @@ def _get_trades_worksheet():
     return ws
 
 
-def _get_active_worksheet():
-    book = _get_gsheet_book()
-    if book is None:
-        return None
-    try:
-        return book.worksheet("ActivePositions")
-    except gspread.WorksheetNotFound:
-        return book.add_worksheet(title="ActivePositions", rows=5, cols=5)
-
-
 def push_trade_to_google_sheet(trade_row: dict, action: str = "LOG_TRADE"):
     global _GSHEET_BOOK
     with _GSHEET_LOCK:
@@ -419,94 +386,12 @@ def push_trade_to_google_sheet(trade_row: dict, action: str = "LOG_TRADE"):
                         f"[{trade_row.get('code_version', CODE_BUILD_TAG)}] to BOT_TRADES."
                     )
                     return
-                elif action == "UPDATE_PEAK":
-                    values = ws.get_all_values()
-                    if len(values) > 1:
-                        t_date = _normalize_date_str(trade_row.get("date"))
-                        t_sym = str(trade_row.get("symbol", "")).strip().upper()
-                        t_etime = _normalize_time_str(trade_row.get("entry_time"))[:5]
-                        t_contract = str(trade_row.get("contract", "")).strip()
-                        peak_col = JOURNAL_FIELDNAMES.index("peak_price") + 1
-                        maxr_col = JOURNAL_FIELDNAMES.index("max_r") + 1
-                        for r_idx in range(len(values) - 1, 0, -1):
-                            rv = values[r_idx]
-                            if len(rv) < 6:
-                                continue
-                            if (
-                                _normalize_date_str(rv[1]) == t_date
-                                and str(rv[4]).strip().upper() == t_sym
-                                and _normalize_time_str(rv[2])[:5] == t_etime
-                                and str(rv[5]).strip() == t_contract
-                            ):
-                                ws.update_cell(r_idx + 1, peak_col, round(_safe_float(trade_row.get("peak_price")), 2))
-                                ws.update_cell(r_idx + 1, maxr_col, round(_safe_float(trade_row.get("max_r")), 2))
-                                break
-                    return
             except Exception as e:
                 _GSHEET_BOOK = None
                 if attempt == 0:
                     time.sleep(1.0)
                 else:
                     log.warning(f"[GSHEET] Sync warning ({action}): {e}")
-
-
-def sync_active_positions_to_google_sheet(positions_dict: dict):
-    global _GSHEET_BOOK
-    with _GSHEET_LOCK:
-        try:
-            ws = _get_active_worksheet()
-            if ws is None:
-                return
-            payload_str = json.dumps(positions_dict)
-            ts_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
-            ws.update(range_name="A1:C1", values=[[payload_str, ts_str, CODE_BUILD_TAG]])
-        except Exception as e:
-            _GSHEET_BOOK = None
-            log.warning(f"[GSHEET ACTIVE] Sync warning: {e}")
-
-
-def fetch_active_positions_from_google_sheet() -> dict:
-    global _GSHEET_BOOK
-    with _GSHEET_LOCK:
-        try:
-            ws = _get_active_worksheet()
-            if ws is None:
-                return {}
-            val = ws.acell("A1").value
-            if val and val.strip():
-                data = json.loads(val)
-                if isinstance(data, dict):
-                    return data
-        except Exception as e:
-            _GSHEET_BOOK = None
-            log.warning(f"[GSHEET ACTIVE] Restore warning: {e}")
-    return {}
-
-
-def update_journal_peak_in_csv(date_str: str, symbol: str, entry_time: str, contract: str, new_peak: float, new_max_r: float):
-    if not os.path.isfile(JOURNAL_FILE):
-        return
-    try:
-        rows = _read_journal_rows_safely(JOURNAL_FILE)
-        updated = False
-        for r in rows:
-            if (
-                _normalize_date_str(r.get("date")) == date_str
-                and str(r.get("symbol", "")).strip().upper() == symbol
-                and _normalize_time_str(r.get("entry_time"))[:5] == _normalize_time_str(entry_time)[:5]
-                and str(r.get("contract", "")).strip() == str(contract).strip()
-            ):
-                r["peak_price"] = round(new_peak, 2)
-                r["max_r"] = round(new_max_r, 2)
-                updated = True
-        if updated:
-            with open(JOURNAL_FILE, mode="w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=JOURNAL_FIELDNAMES)
-                writer.writeheader()
-                for r in rows:
-                    writer.writerow({k: r.get(k, "") for k in JOURNAL_FIELDNAMES})
-    except Exception as e:
-        log.warning(f"Journal peak update error: {e}")
 
 
 def restore_journal_from_google_sheet():
@@ -564,7 +449,6 @@ def restore_journal_from_google_sheet():
             d_str = _normalize_date_str(st.get("date"))
             if not d_str:
                 continue
-            t_no = _safe_int(st.get("trade_no"), 0)
             sym = str(st.get("symbol", "")).strip().upper()
             contract = str(st.get("contract", "")).strip()
             e_time = _normalize_time_str(st.get("entry_time"))
@@ -579,7 +463,7 @@ def restore_journal_from_google_sheet():
             ep_v = _safe_float(st.get("entry_price"), 0.0)
             xp_v = _safe_float(st.get("exit_price"), 0.0)
             clean_row = {
-                "trade_no": t_no, "date": d_str, "entry_time": e_time, "exit_time": x_time,
+                "trade_no": _safe_int(st.get("trade_no"), 0), "date": d_str, "entry_time": e_time, "exit_time": x_time,
                 "symbol": sym, "contract": contract,
                 "side": str(st.get("side", "")).strip(), "qty": qty_v, "pnl_units": units_v,
                 "entry_price": ep_v, "exit_price": xp_v,
@@ -607,21 +491,38 @@ def restore_journal_from_google_sheet():
                 writer.writeheader()
                 for r in existing_rows:
                     writer.writerow({k: r.get(k, "") for k in JOURNAL_FIELDNAMES})
-            log.info(f"[GSHEET RESTORE] Synced {len(existing_rows)} total trade(s) ({added_count} newly restored from BOT_TRADES) into {JOURNAL_FILE}.")
+            log.info(f"[GSHEET RESTORE] Synced {len(existing_rows)} total trade(s) ({added_count} newly restored).")
     except Exception as e:
         log.warning(f"[GSHEET RESTORE] Sync warning: {e}")
 
 
+def record_trade_journal(row: dict):
+    os.makedirs(os.path.dirname(JOURNAL_FILE), exist_ok=True)
+    existing_rows = _read_journal_rows_safely(JOURNAL_FILE)
+    existing_rows.append(row)
+    try:
+        with open(JOURNAL_FILE, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=JOURNAL_FIELDNAMES)
+            writer.writeheader()
+            for r in existing_rows:
+                writer.writerow({k: r.get(k, "") for k in JOURNAL_FIELDNAMES})
+        log.info(
+            f"[JOURNAL] Saved #{row['trade_no']} [{row['setup']} | {row.get('code_version', CODE_BUILD_TAG)}]: "
+            f"{row['contract']} | Net PnL ₹{row['pnl']:+.2f}"
+        )
+    except Exception as e:
+        log.error(f"Journal write error: {e}")
+    push_trade_to_google_sheet(row, action="LOG_TRADE")
+
+
 # ==============================================================================
-# 2. CLASSIC SINGLE PINNED TELEGRAM DASHBOARD
+# 3. TELEGRAM NOTIFICATIONS & PINNED DASHBOARD
 # ==============================================================================
 def notify(msg: str, silent: bool = False):
     clean_lines = [line.strip() for line in msg.splitlines() if line.strip()]
     log.info(f"[MIRROR] {' | '.join(clean_lines)}")
-
     if is_overnight_dead_hours(datetime.now(IST)) or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
-
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "HTML", "disable_notification": silent}
     for attempt in range(2):
@@ -664,8 +565,7 @@ def _safe_telegram_html(text: str, max_len: int = 3950) -> str:
     if len(text) <= max_len:
         return text
     lines = text.splitlines()
-    out = []
-    curr_len = 0
+    out, curr_len = [], 0
     for ln in lines:
         if curr_len + len(ln) + 1 > max_len - 50:
             out.append("\n<i>... (see full list in CSV / Google Sheet) ...</i>")
@@ -678,10 +578,9 @@ def _safe_telegram_html(text: str, max_len: int = 3950) -> str:
 def upsert_telegram_dashboard(text: str, message_id: int = None) -> int:
     if is_overnight_dead_hours(datetime.now(IST)) or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return message_id
-
     safe_text = _safe_telegram_html(text)
-
     if message_id:
+        edit_url = f"https://api.upstox.com"  # dummy unused
         edit_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText"
         payload = {"chat_id": TELEGRAM_CHAT_ID, "message_id": message_id, "text": safe_text, "parse_mode": "HTML"}
         try:
@@ -709,29 +608,11 @@ def upsert_telegram_dashboard(text: str, message_id: int = None) -> int:
     return message_id
 
 
-def upstox_headers():
-    return {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {UPSTOX_ACCESS_TOKEN}",
-        "Content-Type": "application/json",
-    }
-
-
-def check_live_exchange_status(exchange: str = "NSE") -> str:
-    try:
-        res = requests.get(
-            f"https://api.upstox.com/v2/market/status/{exchange}",
-            headers=upstox_headers(),
-            timeout=8,
-        ).json()
-        return str(res.get("data", {}).get("status", "")).upper()
-    except Exception:
-        return ""
-
-
+# ==============================================================================
+# 4. UPSTOX API HELPERS (CHARGES, CONTRACTS, CANDLES, QUOTES, OPTION CHAIN)
+# ==============================================================================
 def fetch_exact_trade_charges(instrument_key: str, buy_price: float, sell_price: float, qty: int, seg_type: str) -> dict:
     is_mcx = seg_type == "MCX_FUT"
-
     if buy_price > 0 and sell_price > 0 and qty > 0:
         if HAS_UPSTOX_SDK:
             try:
@@ -773,56 +654,28 @@ def fetch_exact_trade_charges(instrument_key: str, buy_price: float, sell_price:
             except Exception:
                 api_ok = False
                 break
-
         if api_ok and tot_sum > 0:
             tot = round(tot_sum, 2)
             brk = round(brk_sum, 2)
             return {"brokerage": brk, "taxes_other": round(tot - brk, 2), "total": tot}
 
-    buy_val = buy_price * qty
-    sell_val = sell_price * qty
+    buy_val, sell_val = buy_price * qty, sell_price * qty
     turnover = buy_val + sell_val
-
+    brokerage = 40.0
     if is_mcx:
-        brokerage = 40.0
         stt_ctt = sell_val * 0.0001
         txn_charges = turnover * 0.000021
         stamp_duty = buy_val * 0.00002
     else:
-        brokerage = 40.0
         stt_ctt = sell_val * 0.000625
         txn_charges = turnover * 0.0005
         stamp_duty = buy_val * 0.00003
-
     sebi_charges = turnover * 0.000001
     gst = (brokerage + txn_charges + sebi_charges) * 0.18
     taxes_other = round(stt_ctt + txn_charges + stamp_duty + sebi_charges + gst, 2)
     return {"brokerage": brokerage, "taxes_other": taxes_other, "total": round(brokerage + taxes_other, 2)}
 
 
-def record_trade_journal(row: dict):
-    os.makedirs(os.path.dirname(JOURNAL_FILE), exist_ok=True)
-    existing_rows = _read_journal_rows_safely(JOURNAL_FILE)
-    existing_rows.append(row)
-    try:
-        with open(JOURNAL_FILE, mode="w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=JOURNAL_FIELDNAMES)
-            writer.writeheader()
-            for r in existing_rows:
-                writer.writerow({k: r.get(k, "") for k in JOURNAL_FIELDNAMES})
-        log.info(
-            f"[JOURNAL] Saved #{row['trade_no']} [{row['setup']} | {row.get('code_version', CODE_BUILD_TAG)}]: "
-            f"{row['contract']} Peak ₹{row['peak_price']:.2f} (1:{row['max_r']:.1f}R) | Net PnL ₹{row['pnl']:+.2f}"
-        )
-    except Exception as e:
-        log.error(f"Journal write error: {e}")
-
-    push_trade_to_google_sheet(row, action="LOG_TRADE")
-
-
-# ==============================================================================
-# 3. UPSTOX API HELPERS (MCX MINI MASTER + FUTURES + OPTIONS)
-# ==============================================================================
 def load_upstox_mcx_master() -> list:
     global _MCX_BOD_CACHE
     if _MCX_BOD_CACHE is not None:
@@ -855,8 +708,7 @@ def get_active_future_contract(idx: str) -> dict:
     is_mcx = INDICES[idx]["type"] == "MCX_FUT"
     target_sym = MCX_MINI_SYMBOLS.get(idx, idx) if is_mcx else idx
     fallback_syms = [target_sym, idx] if target_sym != idx else [idx]
-    today_date = datetime.now(IST).date()
-    safe_min_expiry = (today_date + timedelta(days=3)).strftime("%Y-%m-%d")
+    safe_min_expiry = (datetime.now(IST).date() + timedelta(days=3)).strftime("%Y-%m-%d")
 
     all_candidates = []
     for sym_try in fallback_syms:
@@ -867,20 +719,12 @@ def get_active_future_contract(idx: str) -> dict:
                 asset_u = str(item.get("asset_symbol", "")).upper()
                 if asset_u == sym_try or name_u == sym_try or tsym_u.startswith(f"{sym_try} FUT") or tsym_u.startswith(f"{sym_try}2"):
                     all_candidates.append(item)
-
         if not all_candidates:
             exchange = "BSE" if idx == "SENSEX" else ("MCX" if is_mcx else "NSE")
             url = "https://api.upstox.com/v2/instruments/search"
             for expiry_kw in ("current_month", "next_month"):
                 try:
-                    params = {
-                        "query": sym_try,
-                        "exchanges": exchange,
-                        "segments": "FUT",
-                        "expiry": expiry_kw,
-                        "page_number": 1,
-                        "records": 30,
-                    }
+                    params = {"query": sym_try, "exchanges": exchange, "segments": "FUT", "expiry": expiry_kw, "page_number": 1, "records": 30}
                     items = requests.get(url, headers=upstox_headers(), params=params, timeout=10).json().get("data", [])
                     for it in items:
                         if str(it.get("instrument_type", "")).upper() != "FUT":
@@ -897,12 +741,7 @@ def get_active_future_contract(idx: str) -> dict:
     if not all_candidates:
         return {}
 
-    dedup = {}
-    for c in all_candidates:
-        ik = str(c.get("instrument_key", ""))
-        if ik:
-            dedup[ik] = c
-
+    dedup = {str(c.get("instrument_key", "")): c for c in all_candidates if c.get("instrument_key")}
     sorted_cands = sorted(dedup.values(), key=lambda x: _norm_contract_expiry(x.get("expiry")))
     liquid_cands = [c for c in sorted_cands if _norm_contract_expiry(c.get("expiry")) >= safe_min_expiry]
     top = liquid_cands[0] if liquid_cands else sorted_cands[0]
@@ -945,18 +784,15 @@ def get_dynamic_option_specs(spot_key: str) -> dict:
         ).json().get("data", [])
         if not contracts:
             return {"expiries": [], "lot_size": 1, "freeze_quantity": 1800, "tick_size": 0.05, "step": 50}
-
         today_str = datetime.now(IST).strftime("%Y-%m-%d")
         expiries = sorted({c.get("expiry") for c in contracts if c.get("expiry") and c.get("expiry") >= today_str})
         target_exp = expiries[1] if (expiries and expiries[0] == today_str and len(expiries) > 1) else (expiries[0] if expiries else contracts[0].get("expiry"))
         exp_contracts = [c for c in contracts if c.get("expiry") == target_exp] or contracts
-
         sample = exp_contracts[0]
         lot_size = int(sample.get("lot_size", 1))
         freeze_qty = int(sample.get("freeze_quantity", lot_size * 24))
         raw_tick = float(sample.get("tick_size", 0.05))
         tick_size = round(raw_tick / 100.0, 4) if raw_tick >= 5.0 else raw_tick
-
         strikes = sorted({float(c.get("strike_price", 0)) for c in exp_contracts if float(c.get("strike_price", 0)) > 0})
         diffs = [round(strikes[i + 1] - strikes[i], 2) for i in range(len(strikes) - 1) if (strikes[i + 1] - strikes[i]) > 0]
         step = int(min(diffs)) if diffs else 50
@@ -1050,382 +886,8 @@ def fetch_option_chain(spot_key: str, expiry_date: str) -> list:
 
 
 # ==============================================================================
-# 4. TECHNICAL INDICATORS & PURE PRICE-ACTION VWAP STRATEGY (5m INDEX & 15m MCX)
-# ==============================================================================
-def add_full_indicators(df: pd.DataFrame, with_1h_sentiment: bool = False, fut_vol_df: pd.DataFrame = None) -> pd.DataFrame:
-    if df.empty:
-        return df
-    x = df.copy()
-
-    if fut_vol_df is not None and not fut_vol_df.empty and (x["volume"] <= 0).all():
-        vol_map = fut_vol_df.set_index("timestamp")["volume"]
-        mapped_vol = x["timestamp"].map(vol_map).fillna(0.0)
-        if (mapped_vol > 0).any():
-            x["volume"] = mapped_vol
-
-    x["ema20"] = x["close"].ewm(span=20, adjust=False).mean()
-    x["ema50"] = x["close"].ewm(span=50, adjust=False).mean()
-
-    prev_close = x["close"].shift(1).fillna(x["open"])
-    tr = pd.concat([
-        x["high"] - x["low"],
-        (x["high"] - prev_close).abs(),
-        (x["low"] - prev_close).abs(),
-    ], axis=1).max(axis=1)
-    x["tr"] = tr
-    x["atr14"] = tr.rolling(14, min_periods=1).mean()
-
-    tp = (x["high"] + x["low"] + x["close"]) / 3.0
-    day_ser = x["timestamp"].dt.date
-    vol_safe = x["volume"].replace(0, 1.0)
-    x["vwap"] = (tp * vol_safe).groupby(day_ser).cumsum() / vol_safe.groupby(day_ser).cumsum()
-
-    vol_sma20 = x["volume"].rolling(20, min_periods=1).mean().replace(0, np.nan)
-    x["vol_ratio"] = (x["volume"] / vol_sma20).fillna(1.0)
-
-    c_range = (x["high"] - x["low"]).replace(0, 1e-6)
-    x["range"] = c_range
-    x["body"] = (x["close"] - x["open"]).abs()
-    x["body_ratio"] = x["body"] / c_range
-    x["upper_wick"] = x["high"] - x[["open", "close"]].max(axis=1)
-    x["lower_wick"] = x[["open", "close"]].min(axis=1) - x["low"]
-    x["upper_wick_ratio"] = x["upper_wick"] / c_range
-    x["lower_wick_ratio"] = x["lower_wick"] / c_range
-    x["sentiment"] = 0
-    return x
-
-
-def build_resampled_tf_df(df_1m: pd.DataFrame, tf_mins: int = 5, warmup_df: pd.DataFrame = None, with_1h_sentiment: bool = False) -> pd.DataFrame:
-    if df_1m.empty:
-        return pd.DataFrame()
-    tmp = df_1m.copy().set_index("timestamp")
-    df_tf = tmp.resample(f"{int(tf_mins)}min").agg({
-        "open": "first",
-        "high": "max",
-        "low": "min",
-        "close": "last",
-        "volume": "sum",
-    }).dropna().reset_index()
-    if df_tf.empty:
-        return df_tf
-
-    if warmup_df is not None and not warmup_df.empty:
-        combined = (
-            pd.concat([warmup_df[["timestamp", "open", "high", "low", "close", "volume"]], df_tf], ignore_index=True)
-            .drop_duplicates("timestamp")
-            .sort_values("timestamp")
-            .reset_index(drop=True)
-        )
-        combined = add_full_indicators(combined, with_1h_sentiment=False)
-        today_date = df_tf["timestamp"].iloc[-1].date()
-        return combined[combined["timestamp"].dt.date == today_date].reset_index(drop=True)
-
-    return add_full_indicators(df_tf, with_1h_sentiment=False)
-
-
-def inspect_market_regime(df_tf: pd.DataFrame) -> dict:
-    if df_tf.empty or len(df_tf) < (DEAD_MARKET_LOOKBACK_BARS + 2):
-        return {"is_chop": False, "is_dead": False, "label": "", "box_high": 0.0, "box_low": 0.0}
-
-    sub = df_tf.iloc[-(DEAD_MARKET_LOOKBACK_BARS + 1):-1]
-    above = (sub["close"] > sub["vwap"]).astype(int)
-    flips = int(above.diff().abs().fillna(0).sum())
-    if flips >= WHIPSAW_MAX_VWAP_FLIPS:
-        return {"is_chop": True, "is_dead": False, "label": f"CHOP({flips}x VWAP)", "box_high": 0.0, "box_low": 0.0}
-
-    box_high = float(sub["high"].max())
-    box_low = float(sub["low"].min())
-    ref_px = max(float(sub["close"].iloc[-1]), 1.0)
-    box_range_pct = (box_high - box_low) / ref_px
-    vwap_move_pct = abs(float(sub["vwap"].iloc[-1]) - float(sub["vwap"].iloc[0])) / ref_px
-
-    if box_range_pct < DEAD_MARKET_MAX_RANGE_PCT and vwap_move_pct < 0.0005:
-        return {
-            "is_chop": False,
-            "is_dead": True,
-            "label": "DEAD_BOX",
-            "box_high": box_high,
-            "box_low": box_low,
-        }
-
-    return {"is_chop": False, "is_dead": False, "label": "", "box_high": box_high, "box_low": box_low}
-
-
-class PureVwapPriceActionStrategy:
-    def __init__(self, is_mcx: bool = False):
-        self.is_mcx = is_mcx
-        self.armed_setup = {}
-        self.pending_entry = {}
-        self.last_eval_bar_ts = {}
-        self.cross_attempt_count = {}
-
-    def _is_bull_arm_candle(self, bar: pd.Series, buf: float) -> bool:
-        o, l, c, vwap = float(bar["open"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
-        body, uw, lw = float(bar["body"]), float(bar["upper_wick"]), float(bar["lower_wick"])
-        strong_body = (body > uw) and (body > lw)
-        hammer_wick = lw > uw
-        crossed_vwap = (min(o, l) <= vwap) and (c >= vwap + buf)
-        return (strong_body or hammer_wick) and crossed_vwap
-
-    def _is_bear_arm_candle(self, bar: pd.Series, buf: float) -> bool:
-        o, h, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["close"]), float(bar["vwap"])
-        body, uw, lw = float(bar["body"]), float(bar["upper_wick"]), float(bar["lower_wick"])
-        strong_body = (body > uw) and (body > lw)
-        shooting_wick = uw > lw
-        crossed_vwap = (max(o, h) >= vwap) and (c <= vwap - buf)
-        return (strong_body or shooting_wick) and crossed_vwap
-
-    def _is_hammer_bull_rejection(self, bar: pd.Series, buf: float) -> bool:
-        o, h, l, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
-        rng = float(bar.get("range", h - l))
-        atr = max(float(bar.get("atr14", rng)), 1e-6)
-        if rng < (REJECTION_MIN_ATR * atr):
-            return False
-
-        lw, uw = float(bar["lower_wick"]), float(bar["upper_wick"])
-        is_hammer_shape = (lw > uw) and (c >= (l + 0.55 * rng))
-        pullback_to_vwap = (l <= vwap * 1.0025) or (abs(c - vwap) / max(vwap, 1.0) <= 0.0025)
-        closes_above_vwap = c >= (vwap - buf)
-        return is_hammer_shape and pullback_to_vwap and closes_above_vwap
-
-    def _is_reverse_hammer_bear_rejection(self, bar: pd.Series, buf: float) -> bool:
-        o, h, l, c, vwap = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"]), float(bar["vwap"])
-        rng = float(bar.get("range", h - l))
-        atr = max(float(bar.get("atr14", rng)), 1e-6)
-        if rng < (REJECTION_MIN_ATR * atr):
-            return False
-
-        lw, uw = float(bar["lower_wick"]), float(bar["upper_wick"])
-        is_rev_hammer_shape = (uw > lw) and (c <= (h - 0.55 * rng))
-        pullback_to_vwap = (h >= vwap * 0.9975) or (abs(c - vwap) / max(vwap, 1.0) <= 0.0025)
-        closes_below_vwap = c <= (vwap + buf)
-        return is_rev_hammer_shape and pullback_to_vwap and closes_below_vwap
-
-    def _process_single_closed_bar(self, idx: str, closed_bar: pd.Series, regime: dict, tick_size: float = 0.05):
-        bar_ts = str(closed_bar["timestamp"])
-        bar_hhmm = closed_bar["timestamp"].strftime("%H:%M")
-        self.last_eval_bar_ts[idx] = bar_ts
-
-        close_px = float(closed_bar["close"])
-        high_px = float(closed_bar["high"])
-        low_px = float(closed_bar["low"])
-        vwap_px = float(closed_bar["vwap"])
-        rng_px = float(closed_bar.get("range", high_px - low_px))
-        atr_px = max(float(closed_bar.get("atr14", rng_px)), tick_size * 2)
-        bar_buf = calc_pct_buffer(close_px, tick_size)
-
-        arm = self.armed_setup.get(idx)
-        if arm is not None:
-            if arm["side"] == "CE" and close_px < (vwap_px - 2.0 * bar_buf):
-                self.armed_setup[idx] = None
-                self.pending_entry[idx] = None
-                arm = None
-            elif arm["side"] == "PE" and close_px > (vwap_px + 2.0 * bar_buf):
-                self.armed_setup[idx] = None
-                self.pending_entry[idx] = None
-                arm = None
-
-        just_armed = False
-        if self._is_bull_arm_candle(closed_bar, bar_buf) and (arm is None or arm["side"] == "PE"):
-            self.pending_entry[idx] = None
-            self.cross_attempt_count[idx] = 0
-            arm = {
-                "side": "CE",
-                "arm_time": bar_hhmm,
-                "arm_bar_ts": bar_ts,
-                "arm_low": low_px,
-            }
-            self.armed_setup[idx] = arm
-            just_armed = True
-        elif self._is_bear_arm_candle(closed_bar, bar_buf) and (arm is None or arm["side"] == "CE"):
-            self.pending_entry[idx] = None
-            self.cross_attempt_count[idx] = 0
-            arm = {
-                "side": "PE",
-                "arm_time": bar_hhmm,
-                "arm_bar_ts": bar_ts,
-                "arm_high": high_px,
-            }
-            self.armed_setup[idx] = arm
-            just_armed = True
-
-        if regime.get("is_dead"):
-            box_h = float(regime.get("box_high", 0.0))
-            box_l = float(regime.get("box_low", 0.0))
-            if rng_px >= (DEAD_BREAKOUT_MIN_ATR * atr_px):
-                if box_h > 0 and close_px > (box_h + bar_buf) and close_px > vwap_px:
-                    sp_entry = round_to_tick(high_px + bar_buf, tick_size)
-                    sp_sl = round_to_tick(min(low_px, vwap_px) - bar_buf, tick_size)
-                    sp_risk = round(sp_entry - sp_sl, 2)
-                    if sp_risk > 0:
-                        self.armed_setup[idx] = {"side": "CE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts, "arm_low": sp_sl}
-                        self.pending_entry[idx] = {
-                            "side": "CE", "arm_time": bar_hhmm, "candle_time": bar_hhmm,
-                            "spot_entry": sp_entry, "spot_sl": sp_sl, "spot_risk": sp_risk,
-                            "is_box_breakout": True,
-                        }
-                        return
-                elif box_l > 0 and close_px < (box_l - bar_buf) and close_px < vwap_px:
-                    sp_entry = round_to_tick(low_px - bar_buf, tick_size)
-                    sp_sl = round_to_tick(max(high_px, vwap_px) + bar_buf, tick_size)
-                    sp_risk = round(sp_sl - sp_entry, 2)
-                    if sp_risk > 0:
-                        self.armed_setup[idx] = {"side": "PE", "arm_time": bar_hhmm, "arm_bar_ts": bar_ts, "arm_high": sp_sl}
-                        self.pending_entry[idx] = {
-                            "side": "PE", "arm_time": bar_hhmm, "candle_time": bar_hhmm,
-                            "spot_entry": sp_entry, "spot_sl": sp_sl, "spot_risk": sp_risk,
-                            "is_box_breakout": True,
-                        }
-                        return
-            self.pending_entry[idx] = None
-            return
-
-        attempts_used = self.cross_attempt_count.get(idx, 0)
-        if arm is not None and not just_armed and arm["arm_bar_ts"] != bar_ts and attempts_used < MAX_ATTEMPTS_PER_VWAP_CROSS:
-            if arm["side"] == "CE" and self._is_hammer_bull_rejection(closed_bar, bar_buf):
-                sp_entry = round_to_tick(high_px + bar_buf, tick_size)
-                sp_sl = round_to_tick(low_px - bar_buf, tick_size)
-                sp_risk = round(sp_entry - sp_sl, 2)
-                if sp_risk > 0:
-                    self.pending_entry[idx] = {
-                        "side": "CE", "arm_time": arm["arm_time"], "candle_time": bar_hhmm,
-                        "spot_entry": sp_entry, "spot_sl": sp_sl, "spot_risk": sp_risk,
-                        "is_box_breakout": False,
-                    }
-            elif arm["side"] == "PE" and self._is_reverse_hammer_bear_rejection(closed_bar, bar_buf):
-                sp_entry = round_to_tick(low_px - bar_buf, tick_size)
-                sp_sl = round_to_tick(high_px + bar_buf, tick_size)
-                sp_risk = round(sp_sl - sp_entry, 2)
-                if sp_risk > 0:
-                    self.pending_entry[idx] = {
-                        "side": "PE", "arm_time": arm["arm_time"], "candle_time": bar_hhmm,
-                        "spot_entry": sp_entry, "spot_sl": sp_sl, "spot_risk": sp_risk,
-                        "is_box_breakout": False,
-                    }
-
-    def replay_today_completed_bars(self, idx: str, df_tf: pd.DataFrame, tick_size: float = 0.05):
-        if df_tf.empty or len(df_tf) < 2:
-            return
-        for b_idx in range(len(df_tf) - 1):
-            sub_df = df_tf.iloc[:b_idx + 2]
-            reg = inspect_market_regime(sub_df)
-            bar = df_tf.iloc[b_idx]
-            self._process_single_closed_bar(idx, bar, reg, tick_size)
-            pend = self.pending_entry.get(idx)
-            if pend is not None:
-                h_px, l_px = float(bar["high"]), float(bar["low"])
-                if pend["side"] == "CE" and (l_px <= pend["spot_sl"] or h_px >= pend["spot_entry"]):
-                    self.pending_entry[idx] = None
-                elif pend["side"] == "PE" and (h_px >= pend["spot_sl"] or l_px <= pend["spot_entry"]):
-                    self.pending_entry[idx] = None
-
-    def evaluate_tick_and_bars(
-        self,
-        idx: str,
-        live_px: float,
-        df_tf: pd.DataFrame,
-        regime: dict,
-        pcr_trend: str,
-        has_open_position: bool,
-        open_pos_side: str = None,
-        open_pos_entry_time: str = "",
-        tick_size: float = 0.05,
-    ) -> dict:
-        tf_lbl = "15M MCX" if self.is_mcx else "5M SPOT"
-        if df_tf.empty or len(df_tf) < 2:
-            return {"action": "NONE", "status": f"SCAN {tf_lbl}"}
-
-        pend = self.pending_entry.get(idx)
-        if pend is not None and not has_open_position:
-            if pend["side"] == "CE":
-                if live_px <= pend["spot_sl"]:
-                    self.pending_entry[idx] = None
-                    pend = None
-                elif live_px >= pend["spot_entry"]:
-                    if not self.is_mcx and pcr_trend == "FALLING":
-                        return {"action": "NONE", "status": f"WAIT PCR↑ CE@{pend['spot_entry']}"}
-                    self.pending_entry[idx] = None
-                    self.cross_attempt_count[idx] = self.cross_attempt_count.get(idx, 0) + 1
-                    setup_name = "15M_MCX_BUY" if self.is_mcx else "5M_VWAP_CE"
-                    return {
-                        "action": "ENTER", "side": "CE", "setup": setup_name,
-                        "arm_time": pend["arm_time"], "entry_candle_time": pend["candle_time"],
-                        "spot_entry": pend["spot_entry"], "spot_sl": pend["spot_sl"],
-                        "spot_risk": pend["spot_risk"],
-                        "status": f"ENTER {'BUY' if self.is_mcx else 'CE'}@{pend['spot_entry']}",
-                    }
-            elif pend["side"] == "PE":
-                if live_px >= pend["spot_sl"]:
-                    self.pending_entry[idx] = None
-                    pend = None
-                elif live_px <= pend["spot_entry"]:
-                    if not self.is_mcx and pcr_trend == "RISING":
-                        return {"action": "NONE", "status": f"WAIT PCR↓ PE@{pend['spot_entry']}"}
-                    self.pending_entry[idx] = None
-                    self.cross_attempt_count[idx] = self.cross_attempt_count.get(idx, 0) + 1
-                    setup_name = "15M_MCX_SELL" if self.is_mcx else "5M_VWAP_PE"
-                    return {
-                        "action": "ENTER", "side": "PE", "setup": setup_name,
-                        "arm_time": pend["arm_time"], "entry_candle_time": pend["candle_time"],
-                        "spot_entry": pend["spot_entry"], "spot_sl": pend["spot_sl"],
-                        "spot_risk": pend["spot_risk"],
-                        "status": f"ENTER {'SELL' if self.is_mcx else 'PE'}@{pend['spot_entry']}",
-                    }
-
-        closed_bar = df_tf.iloc[-2]
-        bar_ts = str(closed_bar["timestamp"])
-        bar_hhmm = closed_bar["timestamp"].strftime("%H:%M")
-
-        if regime.get("is_chop") and not has_open_position:
-            self.armed_setup[idx] = None
-            self.pending_entry[idx] = None
-            return {"action": "NONE", "status": regime.get("label", "VWAP_CHOP")}
-
-        if self.last_eval_bar_ts.get(idx) != bar_ts:
-            self._process_single_closed_bar(idx, closed_bar, regime, tick_size)
-            if has_open_position:
-                self.pending_entry[idx] = None
-
-            arm = self.armed_setup.get(idx)
-            if has_open_position and open_pos_side and arm is not None and arm["side"] != open_pos_side:
-                close_px = float(closed_bar["close"])
-                vwap_px = float(closed_bar["vwap"])
-                bar_buf = calc_pct_buffer(close_px, tick_size)
-                bar_after_entry = True
-                if open_pos_entry_time:
-                    bar_after_entry = bar_hhmm > _normalize_time_str(open_pos_entry_time)[:5]
-                decisive_opp_close = (
-                    (open_pos_side == "CE" and close_px <= vwap_px - (1.5 * bar_buf))
-                    or (open_pos_side == "PE" and close_px >= vwap_px + (1.5 * bar_buf))
-                )
-                if bar_after_entry and decisive_opp_close:
-                    opp_lbl = ("BUY" if arm["side"] == "CE" else "SELL") if self.is_mcx else arm["side"]
-                    return {
-                        "action": "EXIT_OPP_ARM",
-                        "opp_side": arm["side"],
-                        "arm_time": bar_hhmm,
-                        "status": f"OPP_VWAP {opp_lbl}@{bar_hhmm}",
-                    }
-
-        pend_now = self.pending_entry.get(idx)
-        arm_now = self.armed_setup.get(idx)
-        if pend_now:
-            s_lbl = ("BUY" if pend_now["side"] == "CE" else "SELL") if self.is_mcx else pend_now["side"]
-            st = f"PEND {s_lbl}@{pend_now['spot_entry']}"
-        elif regime.get("is_dead"):
-            st = "DEAD_BOX (WAIT BRK)"
-        elif arm_now:
-            s_lbl = ("BUY" if arm_now["side"] == "CE" else "SELL") if self.is_mcx else arm_now["side"]
-            st = f"ARM {s_lbl}@{arm_now['arm_time']}"
-        else:
-            st = f"SCAN {tf_lbl}"
-        return {"action": "NONE", "status": st}
-
-
-# ==============================================================================
 # 5. ORDER EXECUTION (FAIL-CLOSED FILL RECONCILIATION)
 # ==============================================================================
-UNRESOLVED_ORDERS_FILE = "live_journal/unresolved_orders.json"
 ORDER_POLL_INTERVAL_SEC = 0.75
 ORDER_POLL_ATTEMPTS = 12
 
@@ -1470,8 +932,7 @@ def _fetch_order_details(order_id: str) -> dict:
     return body["data"]
 
 
-def fetch_true_order_fill_price(order_id: str, fallback_ltp: float = 0.0,
-                                expected_qty: int = 0) -> dict:
+def fetch_true_order_fill_price(order_id: str, fallback_ltp: float = 0.0, expected_qty: int = 0) -> dict:
     if not order_id or str(order_id).startswith("PAPER_"):
         return {
             "status": "complete",
@@ -1480,9 +941,7 @@ def fetch_true_order_fill_price(order_id: str, fallback_ltp: float = 0.0,
             "pending_quantity": 0,
             "order_id": order_id,
         }
-
-    last_data = {}
-    last_error = None
+    last_data, last_error = {}, None
     for _ in range(ORDER_POLL_ATTEMPTS):
         time.sleep(ORDER_POLL_INTERVAL_SEC)
         try:
@@ -1491,65 +950,26 @@ def fetch_true_order_fill_price(order_id: str, fallback_ltp: float = 0.0,
             pending = _safe_int(last_data.get("pending_quantity"), 0)
             avg_px = _safe_float(last_data.get("average_price"), 0.0)
             broker_status = str(last_data.get("status", "")).strip().lower()
-
             if expected_qty > 0 and filled >= expected_qty and avg_px > 0:
-                return {
-                    "status": "complete",
-                    "fill_price": avg_px,
-                    "filled_quantity": filled,
-                    "pending_quantity": pending,
-                    "order_id": order_id,
-                    "broker_status": broker_status,
-                }
-
+                return {"status": "complete", "fill_price": avg_px, "filled_quantity": filled, "pending_quantity": pending, "order_id": order_id, "broker_status": broker_status}
             if broker_status in ("rejected", "cancelled", "canceled"):
-                return {
-                    "status": "rejected" if broker_status == "rejected" else "cancelled",
-                    "fill_price": avg_px,
-                    "filled_quantity": filled,
-                    "pending_quantity": pending,
-                    "order_id": order_id,
-                    "broker_status": broker_status,
-                }
+                return {"status": "rejected" if broker_status == "rejected" else "cancelled", "fill_price": avg_px, "filled_quantity": filled, "pending_quantity": pending, "order_id": order_id, "broker_status": broker_status}
         except Exception as exc:
             last_error = str(exc)
             log.warning("[ORDER] Status poll failed for %s: %s", order_id, exc)
-
-    return {
-        "status": "unresolved",
-        "fill_price": _safe_float(last_data.get("average_price"), 0.0),
-        "filled_quantity": _safe_int(last_data.get("filled_quantity"), 0),
-        "pending_quantity": _safe_int(last_data.get("pending_quantity"), 0),
-        "order_id": order_id,
-        "broker_status": str(last_data.get("status", "unknown")),
-        "error": last_error,
-    }
+    return {"status": "unresolved", "fill_price": _safe_float(last_data.get("average_price"), 0.0), "filled_quantity": _safe_int(last_data.get("filled_quantity"), 0), "pending_quantity": _safe_int(last_data.get("pending_quantity"), 0), "order_id": order_id, "broker_status": str(last_data.get("status", "unknown")), "error": last_error}
 
 
-def place_marketable_limit_order(instrument_key: str, qty: int, side: str,
-                                 ltp: float, tick_size: float = 0.05) -> dict:
+def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: float, tick_size: float = 0.05) -> dict:
     if int(qty) <= 0 or side not in ("BUY", "SELL") or float(ltp) <= 0:
         return {"status": "error", "message": "Invalid order quantity, side, or price"}
-
     if PAPER_MODE:
         log.info("[PAPER ORDER] %s %s x %s @ ₹%.2f", side, qty, instrument_key, ltp)
-        return {
-            "status": "success",
-            "fill_price": float(ltp),
-            "filled_quantity": int(qty),
-            "order_id": f"PAPER_{int(time.time() * 1000)}",
-        }
+        return {"status": "success", "fill_price": float(ltp), "filled_quantity": int(qty), "order_id": f"PAPER_{int(time.time() * 1000)}"}
 
     unresolved = _load_unresolved_orders()
     if unresolved:
-        return {
-            "status": "blocked",
-            "message": (
-                "Unresolved broker order(s) exist. Reconcile Upstox positions/orders "
-                "and clear live_journal/unresolved_orders.json only after verification."
-            ),
-            "unresolved_order_ids": list(unresolved.keys()),
-        }
+        return {"status": "blocked", "message": "Unresolved broker order(s) exist.", "unresolved_order_ids": list(unresolved.keys())}
 
     is_mcx = instrument_key.startswith("MCX_FO")
     buffer = (1.003 if side == "BUY" else 0.997) if is_mcx else (1.015 if side == "BUY" else 0.985)
@@ -1557,100 +977,47 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str,
 
     payload = {
         "quantity": int(qty), "product": "I", "validity": "DAY", "price": limit_price,
-        "tag": "V6_PURE_VWAP_PA", "instrument_token": instrument_key,
+        "tag": ENGINE_VERSION, "instrument_token": instrument_key,
         "order_type": "LIMIT", "transaction_type": side,
         "disclosed_quantity": 0, "trigger_price": 0, "is_amo": False,
     }
-
     try:
-        response = requests.post(
-            "https://api.upstox.com/v2/order/place",
-            headers=upstox_headers(),
-            json=payload,
-            timeout=10,
-        )
+        response = requests.post("https://api.upstox.com/v2/order/place", headers=upstox_headers(), json=payload, timeout=10)
         response.raise_for_status()
         body = response.json()
         if body.get("status") != "success":
             return {"status": "error", "message": str(body)}
-
         order_id = str(body.get("data", {}).get("order_id", "")).strip()
         if not order_id:
             return {"status": "unresolved", "message": "Broker response missing order_id"}
-
         result = fetch_true_order_fill_price(order_id, 0.0, int(qty))
         if result["status"] == "complete":
-            log.info(
-                "[LIVE ORDER FILLED] %s %s x %s | order=%s | fill=₹%.2f",
-                side, qty, instrument_key, order_id, result["fill_price"],
-            )
+            log.info("[LIVE ORDER FILLED] %s %s x %s | order=%s | fill=₹%.2f", side, qty, instrument_key, order_id, result["fill_price"])
             return {"status": "success", **result}
-
         cancel_error = None
         try:
-            cancel_response = requests.post(
-                "https://api.upstox.com/v2/order/cancel",
-                headers=upstox_headers(),
-                params={"order_id": order_id},
-                timeout=8,
-            )
+            cancel_response = requests.post("https://api.upstox.com/v2/order/cancel", headers=upstox_headers(), params={"order_id": order_id}, timeout=8)
             cancel_response.raise_for_status()
         except Exception as exc:
             cancel_error = str(exc)
-
-        _save_unresolved_order(order_id, {
-            "instrument_key": instrument_key,
-            "requested_quantity": int(qty),
-            "side": side,
-            "average_price": result.get("fill_price", 0.0),
-            "filled_quantity": result.get("filled_quantity", 0),
-            "pending_quantity": result.get("pending_quantity", 0),
-            "broker_status": result.get("broker_status", "unknown"),
-            "cancel_error": cancel_error,
-            "reason": "Order not confirmed fully filled; manual broker reconciliation required",
-        })
-        log.error(
-            "[ORDER SAFETY HALT] order=%s status=%s filled=%s requested=%s cancel_error=%s",
-            order_id, result.get("status"), result.get("filled_quantity"), qty, cancel_error,
-        )
-        return {
-            "status": "unresolved",
-            "message": "Order not fully confirmed. New live orders blocked pending reconciliation.",
-            **result,
-        }
-
+        _save_unresolved_order(order_id, {"instrument_key": instrument_key, "requested_quantity": int(qty), "side": side, "average_price": result.get("fill_price", 0.0), "filled_quantity": result.get("filled_quantity", 0), "pending_quantity": result.get("pending_quantity", 0), "broker_status": result.get("broker_status", "unknown"), "cancel_error": cancel_error})
+        return {"status": "unresolved", "message": "Order not fully confirmed.", **result}
     except requests.RequestException as exc:
-        log.exception("[ORDER SAFETY] Placement request failed; outcome may be unknown")
-        _save_unresolved_order(f"UNKNOWN_{int(time.time())}", {
-            "instrument_key": instrument_key,
-            "requested_quantity": int(qty),
-            "side": side,
-            "reason": "Order placement HTTP error; broker outcome unknown",
-            "error": str(exc),
-        })
+        _save_unresolved_order(f"UNKNOWN_{int(time.time())}", {"instrument_key": instrument_key, "requested_quantity": int(qty), "side": side, "error": str(exc)})
         return {"status": "unresolved", "message": str(exc)}
     except Exception as exc:
-        log.exception("[ORDER SAFETY] Unexpected order placement error")
         return {"status": "error", "message": str(exc)}
 
 
 # ==============================================================================
-# 6. UNIFIED V6 PURE PRICE-ACTION + 32-BIT DUAL-SHIFT ENGINE
+# 6. UNIFIED V7 ORCHESTRATOR (INDEX 32-BIT + MCX 12-BIT ONLY)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
         self.expiries = {}
         self.fut_contracts = {}
         self.mcx_warmup_15m = {}
-        self.replayed_today_symbols = set()
-        self.vwap_pa_5m = PureVwapPriceActionStrategy(is_mcx=False)
-        self.vwap_pa_15m = PureVwapPriceActionStrategy(is_mcx=True)
-        self.open_pcr = {idx: None for idx in INDICES}
-        self.pcr_history = {idx: deque(maxlen=6) for idx in INDICES}
-        self.prev_chain_oi = {}
-        self.latest_oi_delta = {}
 
-        self.micro = LiveMicrostructureEngine(access_token=UPSTOX_ACCESS_TOKEN, min_score=0) if HAS_MICRO_ENGINE else None
         self.live_intel = LiveIndicatorTradingEngine() if HAS_LIVE_INTEL else None
         self.bitmask_32 = (
             Composite32BitDualShiftEngine(
@@ -1661,43 +1028,23 @@ class IntradayV3Engine:
             )
             if HAS_BITMASK_32 else None
         )
-        self.daily_sl_counts = {idx: 0 for idx in INDICES}
+        self.mcx_12bit = MCX12BitEngine(paper_mode=PAPER_MODE) if HAS_MCX_12BIT else None
 
-        self.last_exit_ts = {}
-        self.last_exit_candle_ts = {}
-        self.active_positions = {}
-        self.post_exit_trackers = {}
         self.pos_lock = threading.Lock()
-
         self.closed_trades = []
         self.trade_counter = 0
         self.day_pnl = 0.0
-        self.last_summaries = {}
-        self.latest_dfs = {}
-        self.latest_tf_dfs = {}
-        self.latest_spot_ltp = {}
 
         self.dashboard_msg_id = load_saved_dashboard_id()
         self.dashboard_pulse = False
         self.dashboard_lock = threading.Lock()
 
-        self.engine_boot_ts = time.time()
-        self.streamer = None
-        self.ws_connected = False
-        self.subscribed_keys = set()
         self.bot_status_text = "BOT LIVE"
         self.stop_requested = False
         self.session_sched = {
-            "is_holiday": False,
-            "description": "",
-            "nse_open": True,
-            "nse_start": INDEX_WINDOWS[0][0],
-            "nse_end": INDEX_WINDOWS[-1][1],
-            "nse_exit": INDEX_EXIT_TIME,
-            "mcx_open": True,
-            "mcx_start": MCX_WINDOWS[0][0],
-            "mcx_end": MCX_WINDOWS[-1][1],
-            "mcx_exit": MCX_EXIT_TIME,
+            "is_holiday": False, "description": "",
+            "nse_open": True, "nse_start": "09:15", "nse_end": "15:15", "nse_exit": INDEX_EXIT_TIME,
+            "mcx_open": True, "mcx_start": "09:15", "mcx_end": "22:00", "mcx_exit": MCX_EXIT_TIME,
             "is_muhurat": False,
         }
 
@@ -1718,7 +1065,6 @@ class IntradayV3Engine:
         os.makedirs("live_journal", exist_ok=True)
         curr_run_id = os.getenv("GITHUB_RUN_ID", str(os.getpid()))
         curr_pid = os.getpid()
-
         if os.path.isfile(LOCK_FILE):
             try:
                 with open(LOCK_FILE, "r", encoding="utf-8") as f:
@@ -1728,13 +1074,12 @@ class IntradayV3Engine:
                 if old_pid > 0 and old_pid != curr_pid and (time.time() - old_ts) < 21600:
                     try:
                         os.kill(old_pid, 0)
-                        log.warning(f"[OVERLAP GUARD] Another engine instance (PID {old_pid}) is already running. Exiting cleanly.")
+                        log.warning(f"[OVERLAP GUARD] Engine PID {old_pid} already running. Exiting.")
                         return False
                     except OSError:
                         pass
             except Exception:
                 pass
-
         try:
             with open(LOCK_FILE, "w", encoding="utf-8") as f:
                 json.dump({"pid": curr_pid, "run_id": curr_run_id, "ts": time.time()}, f)
@@ -1749,265 +1094,6 @@ class IntradayV3Engine:
         except Exception:
             pass
 
-    def _is_circuit_breaker_tripped(self, idx: str) -> tuple:
-        if not ENABLE_CIRCUIT_BREAKERS:
-            return False, ""
-        if self.day_pnl <= DAILY_PORTFOLIO_LOSS_CAP:
-            return True, f"CB_DAY_CAP({self.day_pnl:+.0f})"
-        if self.daily_sl_counts.get(idx, 0) >= MAX_SL_PER_SYMBOL_PER_DAY:
-            return True, "CB_SL_DONE"
-        return False, ""
-
-    def _classify_sl_exit_reason(self, pos: dict) -> str:
-        stage = str(pos.get("trail_stage") or "")
-        if not stage:
-            return "SPOT_SL_HIT"
-        if stage.startswith("CANDLE-TRAIL"):
-            return "RALLY_TRAIL_SL"
-        if stage.startswith("1R+C2C"):
-            return "COST_TO_COST_SL"
-        return "TRAIL_SL_HIT"
-
-    def _update_rally_trailing_sl(self, pos: dict, opt_ltp: float, spot_ltp: float = None) -> bool:
-        changed = False
-        is_short = pos["tx_side"] == "SELL"
-        entry = float(pos["entry_price"])
-        r_unit = max(float(pos.get("r_unit", 1.0)), 1e-6)
-
-        prev_peak = float(pos.get("peak_price", entry))
-        if is_short:
-            new_peak = min(prev_peak, opt_ltp)
-            max_gain = entry - new_peak
-        else:
-            new_peak = max(prev_peak, opt_ltp)
-            max_gain = new_peak - entry
-
-        pos["peak_price"] = round(new_peak, 2)
-        pos["max_r"] = round(max(0.0, max_gain / r_unit), 2)
-
-        if spot_ltp is None or spot_ltp <= 0:
-            spot_ltp = float(pos.get("last_spot", 0.0))
-        if spot_ltp <= 0:
-            return False
-
-        pos["last_spot"] = spot_ltp
-        is_ce_dir = pos["side"] == "CE"
-        is_mcx_pos = pos["type"] == "MCX_FUT"
-        tick_sz = float(pos.get("tick_size", 0.05))
-        sp_entry = float(pos.get("spot_entry", 0.0))
-        sp_risk = max(float(pos.get("spot_risk", 1.0)), tick_sz)
-        sp_sl = float(pos.get("spot_sl", 0.0))
-        if sp_entry <= 0:
-            return False
-
-        sp_gain = (spot_ltp - sp_entry) if is_ce_dir else (sp_entry - spot_ltp)
-        sp_r_now = sp_gain / sp_risk
-        sp_max_r = max(float(pos.get("sp_max_r", 0.0)), round(sp_r_now, 2))
-        pos["sp_max_r"] = sp_max_r
-
-        if is_mcx_pos:
-            est_ch = float(pos.get("est_charges", 45.0))
-            p_units = max(float(pos.get("pnl_units", 1)), 1.0)
-            charges_pts = est_ch / p_units
-            slippage_pts = max(4.0 * tick_sz, sp_entry * 0.00025)
-            c2c_buf = round_to_tick(charges_pts + slippage_pts, tick_sz)
-        else:
-            est_ch = float(pos.get("est_charges", 65.0))
-            q_units = max(float(pos.get("qty", 1)), 1.0)
-            req_opt_pts = (est_ch / q_units) + 4.0
-            spot_pts_from_opt = req_opt_pts / DEFAULT_ATM_DELTA
-            c2c_buf = round_to_tick(max(10.0, sp_entry * 0.0003, spot_pts_from_opt), tick_sz)
-
-        c2c_sl = round_to_tick((sp_entry + c2c_buf) if is_ce_dir else (sp_entry - c2c_buf), tick_sz)
-        spot_safely_past_c2c = (
-            (spot_ltp > c2c_sl + (2.0 * tick_sz)) if is_ce_dir else (spot_ltp < c2c_sl - (2.0 * tick_sz))
-        )
-
-        if (sp_r_now >= 1.0 or sp_max_r >= 1.0) and spot_safely_past_c2c:
-            better_sl = (sp_sl < c2c_sl) if is_ce_dir else (sp_sl > c2c_sl)
-            if better_sl:
-                pos["spot_sl"] = c2c_sl
-                pos["trail_stage"] = "1R+C2C"
-                sp_sl = c2c_sl
-                changed = True
-
-        df_tf = self.latest_tf_dfs.get(pos["symbol"])
-        if sp_max_r >= 1.5 and df_tf is not None and len(df_tf) >= 2:
-            prev_closed_bar = df_tf.iloc[-2]
-            bar_buf = calc_pct_buffer(spot_ltp, tick_sz)
-            if is_ce_dir:
-                candle_trail_sl = round_to_tick(float(prev_closed_bar["low"]) - bar_buf, tick_sz)
-                new_sl = max(c2c_sl, candle_trail_sl)
-                if new_sl > sp_sl and spot_ltp > new_sl + (2.0 * tick_sz):
-                    pos["spot_sl"] = new_sl
-                    pos["trail_stage"] = f"CANDLE-TRAIL(1:{sp_max_r:.1f}R)"
-                    changed = True
-            else:
-                candle_trail_sl = round_to_tick(float(prev_closed_bar["high"]) + bar_buf, tick_sz)
-                new_sl = min(c2c_sl, candle_trail_sl)
-                if new_sl < sp_sl and spot_ltp < new_sl - (2.0 * tick_sz):
-                    pos["spot_sl"] = new_sl
-                    pos["trail_stage"] = f"CANDLE-TRAIL(1:{sp_max_r:.1f}R)"
-                    changed = True
-
-        return changed
-
-    def _update_post_exit_peaks(self, quotes: dict):
-        if not quotes:
-            return
-        with self.pos_lock:
-            trackers_snap = list(self.post_exit_trackers.items())
-
-        for sym, trk in trackers_snap:
-            ik = trk.get("instrument_key")
-            if not ik:
-                continue
-            q = quotes.get(ik) or quotes.get(ik.replace(":", "|")) or {}
-            ltp = float(q.get("last_price", 0.0))
-            if ltp <= 0:
-                continue
-
-            is_short = trk["tx_side"] == "SELL"
-            entry = float(trk["entry_price"])
-            r_unit = max(float(trk.get("r_unit", 1.0)), 1e-6)
-            prev_peak = float(trk["peak_price"])
-
-            improved = (ltp < prev_peak) if is_short else (ltp > prev_peak)
-            if improved:
-                new_peak = round(ltp, 2)
-                max_gain = (entry - new_peak) if is_short else (new_peak - entry)
-                new_max_r = round(max(0.0, max_gain / r_unit), 2)
-                trk["peak_price"] = new_peak
-                trk["max_r"] = new_max_r
-
-                for ct in self.closed_trades:
-                    if ct["trade_no"] == trk["trade_no"] and ct["symbol"] == sym:
-                        ct["peak_price"] = new_peak
-                        ct["max_r"] = new_max_r
-                        update_journal_peak_in_csv(
-                            ct["date"], sym, ct["entry_time"], ct["contract"], new_peak, new_max_r
-                        )
-                        push_trade_to_google_sheet(ct, action="UPDATE_PEAK")
-                        break
-
-    def save_active_positions_state(self):
-        os.makedirs(os.path.dirname(ACTIVE_STATE_FILE), exist_ok=True)
-        serializable = {}
-        with self.pos_lock:
-            for pos_key, pos in self.active_positions.items():
-                serializable[pos_key] = dict(pos)
-        try:
-            with open(ACTIVE_STATE_FILE, mode="w", encoding="utf-8") as f:
-                json.dump(serializable, f, indent=2)
-        except Exception as e:
-            log.warning(f"Active positions save error: {e}")
-        sync_active_positions_to_google_sheet(serializable)
-
-    def _check_historical_1m_breach_while_offline(self, pos: dict, today_str: str) -> tuple:
-        sp_key = pos.get("spot_key", "")
-        entry_t_str = _normalize_time_str(pos.get("entry_time", ""))
-        if not sp_key or not entry_t_str:
-            return None, None
-        try:
-            df_1m = fetch_intraday_candles(sp_key, 1)
-            if df_1m.empty:
-                return None, None
-            entry_dt = datetime.strptime(f"{today_str} {entry_t_str[:8]}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
-            sub = df_1m[df_1m["timestamp"] >= entry_dt]
-            if sub.empty:
-                return None, None
-
-            is_ce_dir = pos["side"] == "CE"
-            sp_entry = float(pos.get("spot_entry", 0.0))
-            sp_risk = float(pos.get("spot_risk", 0.0))
-            sp_sl = float(pos.get("spot_sl", 0.0))
-            trailed = bool(pos.get("trail_stage"))
-
-            for _, bar in sub.iterrows():
-                bh = float(bar["high"])
-                bl = float(bar["low"])
-                if not trailed and sp_entry > 0 and sp_risk > 0:
-                    if (is_ce_dir and bh >= sp_entry + sp_risk) or (not is_ce_dir and bl <= sp_entry - sp_risk):
-                        sp_sl = sp_entry
-                        trailed = True
-                        pos["spot_sl"] = sp_entry
-                        pos["trail_stage"] = "1R+C2C"
-
-                if sp_sl > 0 and ((is_ce_dir and bl <= sp_sl) or (not is_ce_dir and bh >= sp_sl)):
-                    return self._classify_sl_exit_reason(pos), sp_sl
-        except Exception:
-            pass
-        return None, None
-
-    def load_active_positions_state(self):
-        data = {}
-        if os.path.isfile(ACTIVE_STATE_FILE):
-            try:
-                with open(ACTIVE_STATE_FILE, mode="r", encoding="utf-8") as f:
-                    data = json.load(f) or {}
-            except Exception as e:
-                log.warning(f"Local active positions read error: {e}")
-
-        cloud_data = fetch_active_positions_from_google_sheet()
-        if cloud_data:
-            for k, v in cloud_data.items():
-                if k not in data:
-                    data[k] = v
-
-        if not data:
-            return
-
-        try:
-            now_ist = datetime.now(IST)
-            today_str = now_ist.strftime("%Y-%m-%d")
-            inst_keys = [pos["instrument_key"] for pos in data.values() if pos.get("instrument_key")]
-            spot_keys = [pos["spot_key"] for pos in data.values() if pos.get("spot_key")]
-            live_quotes = fetch_ltp_quote(list(dict.fromkeys(inst_keys + spot_keys)))
-            immediate_exits = []
-
-            with self.pos_lock:
-                for pos_key, pos in data.items():
-                    if pos.get("type") == "EQUITY_CASH":
-                        continue
-
-                    inst_key = pos["instrument_key"]
-                    sp_key = pos.get("spot_key", "")
-                    entry = float(pos["entry_price"])
-
-                    curr_ltp = float(live_quotes.get(inst_key, {}).get("last_price", pos.get("last_ltp", entry)))
-                    curr_spot = float(live_quotes.get(sp_key, {}).get("last_price", pos.get("last_spot", pos.get("spot_entry", 0.0))))
-                    pos["last_ltp"] = curr_ltp
-                    pos.setdefault("code_version", CODE_BUILD_TAG)
-                    self._update_rally_trailing_sl(pos, curr_ltp, curr_spot)
-
-                    self.active_positions[pos_key] = pos
-                    self.trade_counter = max(self.trade_counter, int(pos.get("trade_no", 0)), len(self.closed_trades))
-
-                    hist_reason, hist_px = self._check_historical_1m_breach_while_offline(pos, today_str)
-                    if hist_reason:
-                        exit_px = hist_px if pos["type"] == "MCX_FUT" else curr_ltp
-                        immediate_exits.append((pos_key, exit_px, hist_reason))
-                        continue
-
-                    is_ce_dir = pos["side"] == "CE"
-                    sp_sl = float(pos.get("spot_sl", 0.0))
-                    if pos["type"] == "INDEX_OPT" and curr_ltp >= entry * (1.0 + OPTION_PROFIT_LOCK_PCT):
-                        immediate_exits.append((pos_key, curr_ltp, "OPT_+85%_LOCK"))
-                    elif curr_spot > 0 and sp_sl > 0 and ((is_ce_dir and curr_spot <= sp_sl) or (not is_ce_dir and curr_spot >= sp_sl)):
-                        immediate_exits.append((pos_key, curr_ltp, self._classify_sl_exit_reason(pos)))
-
-            for pos in list(self.active_positions.values()):
-                self.subscribe_tick_instrument(pos["instrument_key"])
-                if pos.get("spot_key"):
-                    self.subscribe_tick_instrument(pos["spot_key"])
-
-            for pos_key, exit_ltp, reason in immediate_exits:
-                self.close_position_now(pos_key, exit_ltp, reason, now_ist)
-
-            self.save_active_positions_state()
-        except Exception as e:
-            log.warning(f"Active positions restore error: {e}")
-
     def load_today_state_from_journal(self):
         restore_journal_from_google_sheet()
         today_str = datetime.now(IST).strftime("%Y-%m-%d")
@@ -2016,194 +1102,39 @@ class IntradayV3Engine:
         try:
             self.closed_trades = []
             self.day_pnl = 0.0
-            self.daily_sl_counts = {idx: 0 for idx in INDICES}
             seen_today = set()
             for r in _read_journal_rows_safely(JOURNAL_FILE):
-                # Shadow (APEX 16) ट्रेड्स मुख्य बॉटच्या P&L मध्ये मिक्स होऊ नयेत म्हणून वगळा:
                 setup_str = str(r.get("setup", "")).strip().upper()
                 tno_str = str(r.get("trade_no", "")).strip().upper()
                 if setup_str.startswith("SHADOW_") or tno_str.startswith("SH"):
                     continue
-
                 d_str = _normalize_date_str(r.get("date"))
                 if d_str == today_str:
                     sym = str(r.get("symbol", "")).strip().upper()
                     e_time = _normalize_time_str(r.get("entry_time"))
-                    x_time = _normalize_time_str(r.get("exit_time"))
                     contract = str(r.get("contract", "")).strip()
                     dedup_k = (sym, e_time[:5], contract)
                     if dedup_k in seen_today:
                         continue
                     seen_today.add(dedup_k)
-
                     pnl_val = _safe_float(r.get("pnl"), 0.0)
                     t_no = _safe_int(r.get("trade_no"), len(self.closed_trades) + 1)
-                    qty_v = _safe_int(r.get("qty"), 0)
-                    units_v = _safe_int(r.get("pnl_units"), qty_v)
-                    ep_v = _safe_float(r.get("entry_price"), 0.0)
-                    xp_v = _safe_float(r.get("exit_price"), 0.0)
-                    ex_reason = str(r.get("exit_reason", "")).strip()
                     self.closed_trades.append({
-                        "trade_no": t_no, "date": d_str, "entry_time": e_time,
-                        "exit_time": x_time, "symbol": sym,
-                        "contract": contract, "side": str(r.get("side", "")).strip(),
-                        "qty": qty_v, "pnl_units": units_v,
-                        "entry_price": ep_v, "exit_price": xp_v,
-                        "peak_price": _safe_float(r.get("peak_price"), max(ep_v, xp_v)),
-                        "max_r": _safe_float(r.get("max_r"), 0.0),
-                        "points": _safe_float(r.get("points"), 0.0),
-                        "sl": _safe_float(r.get("sl"), 0.0), "target": _safe_float(r.get("target"), 0.0),
-                        "exit_reason": ex_reason, "gross_pnl": _safe_float(r.get("gross_pnl"), 0.0),
-                        "brokerage": _safe_float(r.get("brokerage"), 0.0), "taxes_other": _safe_float(r.get("taxes_other"), 0.0),
-                        "charges": _safe_float(r.get("charges"), 0.0), "pnl": pnl_val,
-                        "day_pnl": _safe_float(r.get("day_pnl"), 0.0), "setup": r.get("setup", ""),
-                        "code_version": str(r.get("code_version", "")).strip() or CODE_BUILD_TAG,
+                        **r, "trade_no": t_no, "date": d_str, "entry_time": e_time,
+                        "exit_time": _normalize_time_str(r.get("exit_time")), "symbol": sym,
+                        "contract": contract, "pnl": pnl_val,
+                        "entry_price": _safe_float(r.get("entry_price")),
+                        "exit_price": _safe_float(r.get("exit_price")),
+                        "points": _safe_float(r.get("points")),
+                        "gross_pnl": _safe_float(r.get("gross_pnl")),
+                        "qty": _safe_int(r.get("qty")), "pnl_units": _safe_int(r.get("pnl_units")),
                     })
                     self.day_pnl = round(self.day_pnl + pnl_val, 2)
                     self.trade_counter = max(self.trade_counter, t_no)
-                    if sym in self.daily_sl_counts and ex_reason == "SPOT_SL_HIT":
-                        self.daily_sl_counts[sym] += 1
-
-            self.closed_trades.sort(key=lambda x: (_normalize_time_str(x["entry_time"]), x["trade_no"]))
-            for idx_n, tr in enumerate(self.closed_trades, start=1):
-                tr["trade_no"] = idx_n
-            self.trade_counter = max(self.trade_counter, len(self.closed_trades))
-
             if self.closed_trades:
-                for t in self.closed_trades:
-                    try:
-                        ex_dt = datetime.strptime(f"{today_str} {t['exit_time']}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
-                        strat_k = map_setup_to_strategy(t.get("setup", ""))
-                        pk = f"{t['symbol']}__{strat_k}"
-                        self.last_exit_ts[pk] = max(self.last_exit_ts.get(pk, 0.0), ex_dt.timestamp())
-                    except Exception:
-                        pass
-                log.info(f"[STATE LOADED] {len(self.closed_trades)} today's trade(s) loaded | Net PnL: ₹{self.day_pnl:+.2f}")
+                log.info(f"[STATE LOADED] {len(self.closed_trades)} trade(s) today | Net PnL: ₹{self.day_pnl:+.2f}")
         except Exception as e:
             log.warning(f"Today state load warning: {e}")
-
-    def init_websocket_streamer(self):
-        if not HAS_UPSTOX_SDK or self.streamer is not None:
-            return
-        try:
-            configuration = upstox_client.Configuration()
-            configuration.access_token = UPSTOX_ACCESS_TOKEN
-            api_client = upstox_client.ApiClient(configuration)
-            self.streamer = upstox_client.MarketDataStreamerV3(api_client)
-            self.streamer.auto_reconnect(True, 5, 20)
-
-            def on_open(*args):
-                self.ws_connected = True
-                with self.pos_lock:
-                    opt_keys = [p["instrument_key"] for p in self.active_positions.values()]
-                    sp_keys = [p["spot_key"] for p in self.active_positions.values() if p.get("spot_key")]
-                    active_keys = list(dict.fromkeys(opt_keys + sp_keys))
-                if active_keys:
-                    self.streamer.subscribe(active_keys, "ltpc")
-                    self.subscribed_keys.update(active_keys)
-
-            def on_message(message):
-                try:
-                    data = json.loads(message) if isinstance(message, str) else message
-                    for inst_key, feed_obj in data.get("feeds", {}).items():
-                        full_feed = feed_obj.get("fullFeed", {})
-                        ltpc = (
-                            feed_obj.get("ltpc")
-                            or full_feed.get("marketFF", {}).get("ltpc")
-                            or full_feed.get("indexFF", {}).get("ltpc")
-                            or feed_obj.get("firstLevelWithGreeks", {}).get("ltpc")
-                        )
-                        if ltpc and "ltp" in ltpc and float(ltpc["ltp"]) > 0:
-                            self.on_tick_price(inst_key, float(ltpc["ltp"]))
-                except Exception:
-                    pass
-
-            def on_close(*args):
-                self.ws_connected = False
-
-            self.streamer.on("open", on_open)
-            self.streamer.on("message", on_message)
-            self.streamer.on("close", on_close)
-            threading.Thread(target=self.streamer.connect, daemon=True).start()
-        except Exception:
-            pass
-
-    def subscribe_tick_instrument(self, instrument_key: str):
-        if not HAS_UPSTOX_SDK or not instrument_key:
-            return
-        self.subscribed_keys.add(instrument_key)
-        if not self.streamer:
-            self.init_websocket_streamer()
-        elif self.ws_connected:
-            try:
-                self.streamer.subscribe([instrument_key], "ltpc")
-            except Exception:
-                pass
-
-    def unsubscribe_tick_instrument_if_unused(self, instrument_key: str):
-        if not instrument_key:
-            return
-        with self.pos_lock:
-            still_used = any(
-                p["instrument_key"] == instrument_key or p.get("spot_key") == instrument_key
-                for p in self.active_positions.values()
-            )
-            no_active = len(self.active_positions) == 0
-
-        if not still_used:
-            self.subscribed_keys.discard(instrument_key)
-            if self.streamer and self.ws_connected:
-                try:
-                    self.streamer.unsubscribe([instrument_key])
-                except Exception:
-                    pass
-
-        if no_active and self.streamer:
-            try:
-                self.streamer.disconnect()
-            except Exception:
-                pass
-            self.streamer = None
-            self.ws_connected = False
-
-    def on_tick_price(self, instrument_key: str, ltp: float):
-        norm_key = instrument_key.replace(":", "|")
-        exits_to_run = []
-        needs_save = False
-
-        with self.pos_lock:
-            for pos_key, pos in self.active_positions.items():
-                opt_match = pos["instrument_key"].replace(":", "|") == norm_key
-                spot_match = pos.get("spot_key", "").replace(":", "|") == norm_key
-
-                if opt_match:
-                    pos["last_ltp"] = ltp
-                    if self._update_rally_trailing_sl(pos, ltp, None):
-                        needs_save = True
-                    if pos["type"] == "INDEX_OPT" and ltp >= float(pos["entry_price"]) * (1.0 + OPTION_PROFIT_LOCK_PCT):
-                        exits_to_run.append((pos_key, ltp, "OPT_+85%_LOCK"))
-
-                if spot_match:
-                    if self._update_rally_trailing_sl(pos, pos.get("last_ltp", pos["entry_price"]), ltp):
-                        needs_save = True
-                    is_ce_dir = pos["side"] == "CE"
-                    sp_sl = float(pos.get("spot_sl", 0.0))
-                    exit_opt_ltp = float(pos.get("last_ltp", pos["entry_price"]))
-
-                    if sp_sl > 0 and ((is_ce_dir and ltp <= sp_sl) or (not is_ce_dir and ltp >= sp_sl)):
-                        exits_to_run.append((pos_key, exit_opt_ltp, self._classify_sl_exit_reason(pos)))
-
-        if needs_save and not exits_to_run:
-            self.save_active_positions_state()
-
-        for pos_key, exit_ltp, reason in exits_to_run:
-            with self.pos_lock:
-                p_ref = self.active_positions.get(pos_key)
-            if p_ref:
-                q_fresh = fetch_ltp_quote([p_ref["instrument_key"]]).get(p_ref["instrument_key"], {})
-                if q_fresh.get("last_price"):
-                    exit_ltp = float(q_fresh["last_price"])
-            self.close_position_now(pos_key, exit_ltp, reason, datetime.now(IST))
 
     def init_contracts(self):
         for idx, cfg in INDICES.items():
@@ -2228,239 +1159,33 @@ class IntradayV3Engine:
                 cfg["tick_size"] = opt_specs["tick_size"]
                 cfg["step"] = opt_specs["step"]
 
-    def get_smart_expiry(self, idx: str, now_ist: datetime) -> tuple:
-        valid_exps = self.expiries.get(idx, [])
-        if not valid_exps:
-            return "", False
-        nearest = valid_exps[0]
-        is_today_exp = nearest == now_ist.strftime("%Y-%m-%d")
-        if is_today_exp and len(valid_exps) > 1:
-            return valid_exps[1], False
-        return nearest, is_today_exp
-
-    def is_within_trade_window(self, idx: str, now_ist: datetime) -> bool:
-        hhmm = now_ist.strftime("%H:%M")
-        if INDICES[idx]["type"] == "MCX_FUT":
-            if not self.session_sched.get("mcx_open", True):
-                return False
-            if self.session_sched.get("is_muhurat"):
-                return self.session_sched["mcx_start"] <= hhmm <= self.session_sched["mcx_end"]
-            return any(st <= hhmm <= en for st, en in MCX_WINDOWS)
-
-        if not self.session_sched.get("nse_open", True):
-            return False
-        if self.session_sched.get("is_muhurat"):
-            return self.session_sched["nse_start"] <= hhmm <= self.session_sched["nse_end"]
-        return any(st <= hhmm <= en for st, en in INDEX_WINDOWS)
-
-    def analyze_pcr_trend(self, idx: str, chain: list) -> tuple:
-        if not chain:
-            return 1.0, "FLAT"
-        total_pe_oi = sum(float(r.get("put_options", {}).get("market_data", {}).get("oi", 0)) for r in chain)
-        total_ce_oi = sum(float(r.get("call_options", {}).get("market_data", {}).get("oi", 0)) for r in chain)
-        pcr = round(total_pe_oi / total_ce_oi, 3) if total_ce_oi > 0 else 1.0
-        if self.open_pcr[idx] is None:
-            self.open_pcr[idx] = pcr
-
-        hist = self.pcr_history[idx]
-        pcr_2d = round(pcr, 2)
-        if not hist or hist[-1] != pcr_2d:
-            hist.append(pcr_2d)
-
-        prev = self.prev_chain_oi.get(idx)
-        pcr_delta = round(pcr - prev["pcr"], 4) if prev is not None else 0.0
-        self.latest_oi_delta[idx] = {
-            "pcr_delta": pcr_delta,
-            "ce_chg": total_ce_oi - prev["ce_oi"] if prev else 0.0,
-            "pe_chg": total_pe_oi - prev["pe_oi"] if prev else 0.0,
-        }
-        self.prev_chain_oi[idx] = {"pcr": pcr, "ce_oi": total_ce_oi, "pe_oi": total_pe_oi}
-
-        if len(hist) >= 2:
-            diff = round(hist[-1] - hist[-2], 3)
-            if diff > 0 or pcr_delta > 0.002:
-                return pcr_2d, "RISING"
-            if diff < 0 or pcr_delta < -0.002:
-                return pcr_2d, "FALLING"
-        return pcr_2d, "FLAT"
-
-    def get_performance_summary_lines(self, now_ist: datetime, live_mtm: float) -> list:
-        today_str = now_ist.strftime("%Y-%m-%d")
-        curr_year, curr_week, _ = now_ist.isocalendar()
-        curr_month_prefix = now_ist.strftime("%Y-%m")
-
-        past_rows = []
-        for r in _read_journal_rows_safely(JOURNAL_FILE):
-            try:
-                # Shadow (APEX 16) ट्रेड्स Weekly/Monthly/Yearly समरीमध्ये मिक्स होऊ नयेत म्हणून वगळा:
-                setup_str = str(r.get("setup", "")).strip().upper()
-                tno_str = str(r.get("trade_no", "")).strip().upper()
-                if setup_str.startswith("SHADOW_") or tno_str.startswith("SH"):
-                    continue
-
-                d_str = _normalize_date_str(r.get("date"))
-                if not d_str or d_str == today_str:
-                    continue
-                d_obj = datetime.strptime(d_str, "%Y-%m-%d")
-                y_iso, w_iso, _ = d_obj.isocalendar()
-                past_rows.append({"date": d_str, "year": y_iso, "week": w_iso, "pnl": _safe_float(r.get("pnl"), 0.0)})
-            except Exception:
-                continue
-
-        today_fo = [t for t in self.closed_trades if t.get("symbol") in INDICES]
-        d_tot = len(today_fo)
-        d_wins = sum(1 for x in today_fo if x["pnl"] > 0)
-        d_wr = int(round((d_wins / d_tot) * 100.0)) if d_tot > 0 else 0
-        d_net = round(sum(x["pnl"] for x in today_fo), 2)
-
-        def combine_period(sub):
-            tot = len(sub) + d_tot
-            wins = sum(1 for x in sub if x["pnl"] > 0) + d_wins
-            wr = int(round((wins / tot) * 100.0)) if tot > 0 else 0
-            net = round(sum(x["pnl"] for x in sub) + d_net + live_mtm, 2)
-            return tot, wr, net
-
-        w_tot, w_wr, w_live = combine_period([r for r in past_rows if r["year"] == curr_year and r["week"] == curr_week])
-        m_tot, m_wr, m_live = combine_period([r for r in past_rows if r["date"].startswith(curr_month_prefix)])
-        y_tot, y_wr, y_live = combine_period([r for r in past_rows if r["year"] == curr_year])
-        d_live = round(d_net + live_mtm, 2)
-
-        return [
-            f"• <b>Daily:</b> <b>₹{d_live:+,.2f}</b> ({d_tot}T | {d_wr}% Win)",
-            f"• <b>Weekly:</b> <b>₹{w_live:+,.2f}</b> ({w_tot}T | {w_wr}% Win)",
-            f"• <b>Monthly:</b> <b>₹{m_live:+,.2f}</b> ({m_tot}T | {m_wr}% Win)",
-            f"• <b>Yearly:</b> <b>₹{y_live:+,.2f}</b> ({y_tot}T | {y_wr}% Win)",
-        ]
-
     def render_live_dashboard(self, hhmm: str):
         with self.dashboard_lock:
-            now_ist = datetime.now(IST)
             self.dashboard_pulse = not self.dashboard_pulse
             if "CLOSED" in self.bot_status_text or "STOPPED" in self.bot_status_text:
                 status_header = f"🔴 <b>{self.bot_status_text}</b>"
-            elif "STANDBY" in self.bot_status_text:
-                status_header = f"🟠 <b>{self.bot_status_text}</b>"
             else:
-                pulse_dot = "🟢" if self.dashboard_pulse else "⚪"
-                status_header = f"{pulse_dot} <b>BOT LIVE</b>"
+                dot = "🟢" if self.dashboard_pulse else "⚪"
+                status_header = f"{dot} <b>BOT LIVE</b>"
 
             mode_prefix = "PAPER" if PAPER_MODE else "LIVE"
-            mode_badge = f"<code>{mode_prefix} • {ENGINE_VERSION}</code>"
-
-            with self.pos_lock:
-                active_snap = sorted(self.active_positions.values(), key=lambda x: x["trade_no"])
-
-            live_mtm = 0.0
-            idx_live_mtm = 0.0
-            mcx_live_mtm = 0.0
-            for pos in active_snap:
-                ltp = pos.get("last_ltp", pos["entry_price"])
-                is_short = pos["tx_side"] == "SELL"
-                est_c = float(pos.get("est_charges", 45.0 if pos["type"] == "MCX_FUT" else 65.0))
-                eff_u = int(pos.get("pnl_units", pos["qty"]))
-                pts = round((pos["entry_price"] - ltp) if is_short else (ltp - pos["entry_price"]), 2)
-                pos_mtm = round((pts * eff_u) - est_c, 2)
-                live_mtm += pos_mtm
-                if pos["type"] == "MCX_FUT":
-                    mcx_live_mtm += pos_mtm
-                else:
-                    idx_live_mtm += pos_mtm
-            live_mtm = round(live_mtm, 2)
-
             fo_closed = [t for t in self.closed_trades if t.get("symbol") in INDICES]
-            idx_closed = [t for t in fo_closed if INDICES.get(t.get("symbol"), {}).get("type") == "INDEX_OPT"]
-            mcx_closed = [t for t in fo_closed if INDICES.get(t.get("symbol"), {}).get("type") == "MCX_FUT"]
-
-            realized_pnl = round(sum(float(t["pnl"]) for t in fo_closed), 2)
-            total_net_pnl = round(realized_pnl + live_mtm, 2)
-            wins = sum(1 for x in fo_closed if x["pnl"] > 0)
-            losses = sum(1 for x in fo_closed if x["pnl"] <= 0)
-            wr_pct = int(round((wins / len(fo_closed)) * 100.0)) if fo_closed else 0
-            day_icon = "🟢" if total_net_pnl >= 0 else "🔴"
-
-            idx_net = round(sum(float(t["pnl"]) for t in idx_closed) + idx_live_mtm, 2)
-            idx_wins = sum(1 for x in idx_closed if x["pnl"] > 0)
-            idx_wr = int(round((idx_wins / len(idx_closed)) * 100.0)) if idx_closed else 0
-            idx_icon = "🟢" if idx_net >= 0 else "🔴"
-
-            mcx_net = round(sum(float(t["pnl"]) for t in mcx_closed) + mcx_live_mtm, 2)
-            mcx_wins = sum(1 for x in mcx_closed if x["pnl"] > 0)
-            mcx_wr = int(round((mcx_wins / len(mcx_closed)) * 100.0)) if mcx_closed else 0
-            mcx_icon = "🟢" if mcx_net >= 0 else "🔴"
+            realized = round(sum(float(t["pnl"]) for t in fo_closed), 2)
+            wins = sum(1 for x in fo_closed if float(x["pnl"]) > 0)
+            wr = int(round((wins / len(fo_closed)) * 100.0)) if fo_closed else 0
 
             lines = [
-                f"{status_header}  |  <code>{hhmm} IST</code>  |  {mode_badge}",
+                f"{status_header}  |  <code>{hhmm} IST</code>  |  <code>{mode_prefix} • {ENGINE_VERSION}</code>",
                 f"────────────────────────────",
-                f"💼 <b>Day Net P&amp;L:</b> {day_icon} <b>₹{total_net_pnl:+,.2f}</b>",
-                f"• Realized: <b>₹{realized_pnl:+,.2f}</b>  |  Live MTM: <b>₹{live_mtm:+,.2f}</b>",
-                f"• Trades: <b>{len(fo_closed)}</b> ({wins}W / {losses}L)  |  Win Rate: <b>{wr_pct}%</b>",
-                f"• 📈 <b>Index P&amp;L:</b> {idx_icon} <b>₹{idx_net:+,.2f}</b> ({len(idx_closed)}T | {idx_wr}% Win)",
-                f"• 🛢️ <b>MCX P&amp;L:</b> {mcx_icon} <b>₹{mcx_net:+,.2f}</b> ({len(mcx_closed)}T | {mcx_wr}% Win)",
+                f"💼 <b>Day Realized P&amp;L:</b> <b>₹{realized:+,.2f}</b> ({len(fo_closed)}T | {wr}% Win)",
+                f"🧬 <b>Index 32-Bit:</b> {'ACTIVE' if self.bitmask_32 else 'OFF'} (10:00 AM &amp; 13:00 PM)",
+                f"🛢️ <b>MCX 12-Bit:</b> {'ACTIVE' if self.mcx_12bit else 'OFF'} (09:15-22:00 | EOD 23:15)",
             ]
-
-            if active_snap:
-                lines.extend(["", f"🔥 <b>OPEN POSITIONS ({len(active_snap)})</b>"])
-                for pos in active_snap:
-                    ltp = pos.get("last_ltp", pos["entry_price"])
-                    peak_px = float(pos.get("peak_price", ltp))
-                    max_r = float(pos.get("max_r", 0.0))
-                    is_short = pos["tx_side"] == "SELL"
-                    est_c = float(pos.get("est_charges", 45.0 if pos["type"] == "MCX_FUT" else 65.0))
-                    eff_u = int(pos.get("pnl_units", pos["qty"]))
-                    pts_diff = round((pos["entry_price"] - ltp) if is_short else (ltp - pos["entry_price"]), 2)
-                    pnl = round((pts_diff * eff_u) - est_c, 2)
-                    trail_tag = f" | 🛡️<code>{pos['trail_stage']}</code>" if pos.get("trail_stage") else ""
-                    p_icon = "🟢" if pnl >= 0 else "🔴"
-                    sp_now = float(pos.get("last_spot", pos.get("spot_entry", 0.0)))
-                    sp_entry = float(pos.get("spot_entry", 0.0))
-                    sp_risk = float(pos.get("spot_risk", 0.0))
-                    sp_1r = round(sp_entry + sp_risk, 2) if pos["side"] == "CE" else round(sp_entry - sp_risk, 2)
-                    sp_sl = float(pos.get("spot_sl", 0.0))
-                    lines.extend([
-                        f"• <b>#{pos['trade_no']} {pos['symbol']}</b> <code>{pos['strike']} {pos['display_side']}</code> (<code>1 Lot = {pos['qty']} Qty</code>){trail_tag}",
-                        f"  In: <b>₹{pos['entry_price']:.2f}</b> ({pos['entry_time'][:5]}) → LTP: <b>₹{ltp:.2f}</b> | Peak: <b>₹{peak_px:.2f}</b> (<code>1:{max_r:.1f}R</code>) | Net: {p_icon} <b>₹{pnl:+,.2f}</b>",
-                        f"  Ref: <code>{sp_now:.2f}</code> | SL: <code>{sp_sl:.2f}</code> | 1R: <code>{sp_1r:.2f}</code> | Mode: <code>RALLY_TRAIL</code>",
-                    ])
-
-            lines.extend(["", f"📒 <b>TODAY'S CLOSED TRADES</b>"])
             if fo_closed:
+                lines.extend(["", "📒 <b>TODAY'S CLOSED TRADES</b>"])
                 for t in sorted(fo_closed, key=lambda x: x["trade_no"]):
-                    icon = "✅" if t["pnl"] >= 0 else "❌"
-                    eff_u = int(t.get("pnl_units") or t["qty"])
-                    pk_p = float(t.get("peak_price", max(t["entry_price"], t["exit_price"])))
-                    mx_r = float(t.get("max_r", 0.0))
-                    ver_short = str(t.get("code_version", "")).split(" ")[0]
-                    lines.extend([
-                        f"• <b>#{t['trade_no']} {t['symbol']}</b> <code>{t['contract']} {t['side']}</code>  {icon} Net <b>₹{t['pnl']:+,.2f}</b>",
-                        f"  {t['entry_time'][:5]}→{t['exit_time'][:5]} | In: ₹{t['entry_price']:.2f} → Exit: ₹{t['exit_price']:.2f} | Peak: ₹{pk_p:.2f} (<code>1:{mx_r:.1f}R</code>)",
-                        f"  PnL: {t['points']:.2f} pt × {eff_u} = ₹{t['gross_pnl']:+,.0f} | <i>{t['exit_reason']}</i> [<code>{ver_short}</code>]",
-                    ])
-            else:
-                lines.append("<i>No closed trades yet today.</i>")
-
-            lines.extend(["", f"📡 <b>INDICES PURE PA (5m VWAP • 09:15-10:30 • HAMMER/REV-HAMMER + PCR)</b>"])
-            for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
-                s = self.last_summaries.get(idx)
-                if s:
-                    pcr_arrow = "↑" if s.get("pcr_trend") == "RISING" else ("↓" if s.get("pcr_trend") == "FALLING" else "→")
-                    lines.append(
-                        f"• <b>{s['idx']}:</b> <code>{s['spot']}</code> (VWAP <code>{s['vwap']}</code>) | PCR <b>{s['pcr']:.2f}{pcr_arrow}</b> | <code>{s['short_status']}</code>"
-                    )
-
-            lines.extend(["", f"🛢️ <b>MCX MINI PURE PA (15m VWAP • 17:00-20:00 • HAMMER/REV-HAMMER)</b>"])
-            for idx in ("CRUDEOIL", "NATURALGAS", "GOLD", "SILVER", "COPPER"):
-                s = self.last_summaries.get(idx)
-                if s:
-                    lines.append(
-                        f"• <b>{s['idx']}:</b> <code>{s['spot']}</code> (VWAP <code>{s['vwap']}</code>) | ATR {s['atr']:.1f} | <code>{s['short_status']}</code>"
-                    )
-
-            lines.extend(["", f"📊 <b>PERFORMANCE SUMMARY (NET ₹)</b>"])
-            lines.extend(self.get_performance_summary_lines(now_ist, live_mtm))
-
-            # --- APEX 16 SHADOW SUMMARY LINE (2ND PINNED MSG REFERENCE) ---
-            if self.live_intel is not None:
-                lines.extend(self.live_intel.get_telegram_dashboard_lines())
+                    icon = "✅" if float(t["pnl"]) >= 0 else "❌"
+                    lines.append(f"• <b>#{t['trade_no']} {t['symbol']}</b> <code>{t['contract']} {t['side']}</code> {icon} <b>₹{float(t['pnl']):+,.2f}</b> (<i>{t['exit_reason']}</i>)")
 
             new_msg_id = upsert_telegram_dashboard("\n".join(lines), self.dashboard_msg_id)
             if new_msg_id and new_msg_id != self.dashboard_msg_id:
@@ -2468,559 +1193,27 @@ class IntradayV3Engine:
                 save_dashboard_id(new_msg_id)
 
     def start_heartbeat_thread(self):
-        def _pulse_loop():
+        def _pulse():
             while not self.stop_requested:
                 time.sleep(DASHBOARD_PULSE_SEC)
-                if self.stop_requested or not self.dashboard_msg_id:
-                    continue
-                if "CLOSED" in self.bot_status_text or "STOPPED" in self.bot_status_text:
+                if self.stop_requested or "CLOSED" in self.bot_status_text or "STOPPED" in self.bot_status_text:
                     break
                 try:
-                    with self.pos_lock:
-                        opt_keys = [p["instrument_key"] for p in self.active_positions.values()]
-                        trk_keys = [t["instrument_key"] for t in self.post_exit_trackers.values() if t.get("instrument_key")]
-                    spot_keys = [cfg["spot_key"] for cfg in INDICES.values() if cfg.get("spot_key")]
-                    all_live_keys = list(dict.fromkeys(opt_keys + trk_keys + spot_keys))
-
-                    quotes = fetch_ltp_quote(all_live_keys)
-                    needs_save = False
-                    if quotes:
-                        for idx, cfg in INDICES.items():
-                            sk = cfg.get("spot_key")
-                            if sk and quotes.get(sk, {}).get("last_price"):
-                                ltp_val = float(quotes[sk]["last_price"])
-                                self.latest_spot_ltp[idx] = ltp_val
-                                if idx in self.last_summaries:
-                                    self.last_summaries[idx]["spot"] = round(ltp_val, 2) if ltp_val < 1000 else int(round(ltp_val))
-
-                        with self.pos_lock:
-                            for pos in self.active_positions.values():
-                                q_opt = quotes.get(pos["instrument_key"], {})
-                                if q_opt.get("last_price"):
-                                    pos["last_ltp"] = float(q_opt["last_price"])
-                                sp_val = self.latest_spot_ltp.get(pos["symbol"])
-                                if self._update_rally_trailing_sl(pos, pos["last_ltp"], sp_val):
-                                    needs_save = True
-
-                        self._update_post_exit_peaks(quotes)
-
-                    if needs_save:
-                        self.save_active_positions_state()
-
                     self.render_live_dashboard(datetime.now(IST).strftime("%H:%M"))
                 except Exception:
                     pass
-
-        threading.Thread(target=_pulse_loop, daemon=True).start()
-
-    def close_position_now(self, pos_key: str, ltp: float, exit_reason: str, now_ist: datetime):
-        with self.pos_lock:
-            pos = self.active_positions.get(pos_key)
-            if not pos or pos.get("status") == "EXIT_PENDING":
-                return
-            pos["status"] = "EXIT_PENDING"
-            pos["exit_reason_pending"] = str(exit_reason)
-            pos["exit_requested_at"] = now_ist.isoformat()
-            pos_snapshot = dict(pos)
-        self.save_active_positions_state()
-
-        pos = pos_snapshot
-        self._update_rally_trailing_sl(pos, ltp, pos.get("last_spot"))
-        idx = pos["symbol"]
-        self.last_exit_ts[pos_key] = time.time()
-
-        if exit_reason == "SPOT_SL_HIT" and idx in self.daily_sl_counts:
-            self.daily_sl_counts[idx] += 1
-
-        if exit_reason in ("OPP_VWAP_EXIT", "EOD_EXIT_1045", "MCX_EOD_EXIT_2015"):
-            if pos["type"] == "MCX_FUT":
-                self.vwap_pa_15m.armed_setup[idx] = None
-                self.vwap_pa_15m.pending_entry[idx] = None
-            else:
-                self.vwap_pa_5m.armed_setup[idx] = None
-                self.vwap_pa_5m.pending_entry[idx] = None
-
-        df_curr = self.latest_dfs.get(idx)
-        if df_curr is not None and not df_curr.empty:
-            self.last_exit_candle_ts[pos_key] = str(df_curr["timestamp"].iloc[-1])
-
-        is_short = pos["tx_side"] == "SELL"
-        close_side = "BUY" if is_short else "SELL"
-        order_res = place_marketable_limit_order(
-            pos["instrument_key"], pos["qty"], close_side, ltp,
-            pos.get("tick_size", 0.05),
-        )
-        if order_res.get("status") != "success":
-            with self.pos_lock:
-                current = self.active_positions.get(pos_key)
-                if current:
-                    current["status"] = "EXIT_PENDING"
-                    current["exit_order_status"] = order_res.get("status", "unknown")
-                    current["exit_order_message"] = str(order_res.get("message", ""))[:500]
-            self.save_active_positions_state()
-            log.error(
-                "[EXIT NOT CONFIRMED] %s remains EXIT_PENDING; reason=%s response=%s",
-                pos_key, exit_reason, order_res,
-            )
-            notify(
-                f"\n⚠️ <b>EXIT NOT CONFIRMED • {pos['symbol']}</b>\n"
-                f"Position <code>{pos_key}</code> retained as <b>EXIT_PENDING</b>. "
-                "Broker reconciliation required; no completed trade recorded."
-            )
-            return
-
-        fill_exit = float(order_res["fill_price"])
-        filled_qty = int(order_res.get("filled_quantity", 0))
-        if filled_qty != int(pos["qty"]):
-            with self.pos_lock:
-                current = self.active_positions.get(pos_key)
-                if current:
-                    current["status"] = "EXIT_PENDING"
-            self.save_active_positions_state()
-            log.critical(
-                "[EXIT QUANTITY MISMATCH] %s requested=%s filled=%s; manual reconciliation required",
-                pos_key, pos["qty"], filled_qty,
-            )
-            return
-
-        with self.pos_lock:
-            current = self.active_positions.get(pos_key)
-            if not current or current.get("status") != "EXIT_PENDING":
-                log.critical("[EXIT STATE ERROR] %s changed during broker execution", pos_key)
-                return
-            self.active_positions.pop(pos_key, None)
-        self.unsubscribe_tick_instrument_if_unused(pos["instrument_key"])
-        if pos.get("spot_key"):
-            self.unsubscribe_tick_instrument_if_unused(pos["spot_key"])
-        self.save_active_positions_state()
-
-        eff_units = float(pos.get("pnl_units", pos["qty"]))
-        pts = round((pos["entry_price"] - fill_exit) if is_short else (fill_exit - pos["entry_price"]), 2)
-        gross_pnl = round(pts * eff_units, 2)
-
-        buy_px = fill_exit if is_short else pos["entry_price"]
-        sell_px = pos["entry_price"] if is_short else fill_exit
-        ch_info = fetch_exact_trade_charges(pos["instrument_key"], buy_px, sell_px, int(eff_units), pos["type"])
-        net_pnl = round(gross_pnl - ch_info["total"], 2)
-
-        self.day_pnl = round(self.day_pnl + net_pnl, 2)
-        peak_px = float(pos.get("peak_price", max(pos["entry_price"], fill_exit)))
-        max_r = float(pos.get("max_r", 0.0))
-
-        with self.pos_lock:
-            self.post_exit_trackers[idx] = {
-                "trade_no": pos["trade_no"],
-                "symbol": idx,
-                "instrument_key": pos["instrument_key"],
-                "tx_side": pos["tx_side"],
-                "entry_price": float(pos["entry_price"]),
-                "r_unit": float(pos.get("r_unit", 1.0)),
-                "peak_price": peak_px,
-                "max_r": max_r,
-            }
-
-        trade_ver = pos.get("code_version", CODE_BUILD_TAG)
-        exit_time_str = now_ist.strftime("%H:%M:%S")
-        journal_entry = {
-            "trade_no": pos["trade_no"], "date": now_ist.strftime("%Y-%m-%d"),
-            "entry_time": _normalize_time_str(pos.get("entry_time", "")), "exit_time": exit_time_str,
-            "symbol": idx, "contract": str(pos["strike"]), "side": pos["display_side"],
-            "qty": pos["qty"], "pnl_units": int(eff_units),
-            "entry_price": pos["entry_price"], "exit_price": fill_exit,
-            "peak_price": peak_px, "max_r": max_r,
-            "points": pts, "sl": pos["spot_sl"], "target": 0.0, "exit_reason": exit_reason,
-            "gross_pnl": gross_pnl, "brokerage": ch_info["brokerage"],
-            "taxes_other": ch_info["taxes_other"], "charges": ch_info["total"],
-            "pnl": net_pnl, "day_pnl": self.day_pnl, "setup": pos["setup_name"],
-            "code_version": trade_ver,
-        }
-        self.closed_trades.append(journal_entry)
-        record_trade_journal(journal_entry)
-        icon = "✅" if net_pnl >= 0 else "❌"
-        notify(
-            f"\n{icon} <b>EXIT #{pos['trade_no']} • {idx}</b> ({pos['setup_name']})\n"
-            f"📊 <b>Exit:</b> ₹{fill_exit:.2f} | <b>Peak:</b> ₹{peak_px:.2f} (<code>1:{max_r:.1f}R</code>) | <b>Net P&amp;L:</b> <b>₹{net_pnl:+,.2f}</b> | <i>{exit_reason}</i>\n"
-            f"🏷️ <b>Build:</b> <code>{trade_ver}</code>\n"
-        )
-        self.render_live_dashboard(now_ist.strftime("%H:%M"))
-
-    def can_trigger_strategy(self, idx: str, strat_key: str, curr_candle_ts: str) -> bool:
-        cb_blocked, _ = self._is_circuit_breaker_tripped(idx)
-        if cb_blocked:
-            return False
-        pos_key = f"{idx}__{strat_key}"
-        with self.pos_lock:
-            if pos_key in self.active_positions:
-                return False
-        sec_since = time.time() - self.last_exit_ts.get(pos_key, 0.0)
-        if sec_since < REENTRY_COOLDOWN_SEC:
-            return False
-        if curr_candle_ts and curr_candle_ts == self.last_exit_candle_ts.get(pos_key, ""):
-            return False
-        return True
-
-    def evaluate_instrument(self, idx: str, cfg: dict, now_ist: datetime):
-        is_mcx = cfg["type"] == "MCX_FUT"
-        tf_mins = int(cfg.get("tf_mins", 15 if is_mcx else 5))
-
-        base_key = cfg.get("spot_key", "")
-        raw_df = fetch_intraday_candles(base_key, 1) if base_key else pd.DataFrame()
-        if raw_df.empty:
-            return None
-
-        df_1m = add_full_indicators(raw_df, with_1h_sentiment=False, fut_vol_df=None)
-        self.latest_dfs[idx] = df_1m
-
-        curr_1m = df_1m.iloc[-1]
-        spot_now = float(curr_1m["close"])
-        self.latest_spot_ltp[idx] = spot_now
-        vwap_1m = float(curr_1m["vwap"])
-        atr14_1m = max(float(curr_1m["atr14"]), cfg.get("tick_size", 0.05) * 2)
-        vol_ratio_1m = float(curr_1m["vol_ratio"])
-
-        apex_live_score = 50
-        if self.micro is not None:
-            try:
-                self.micro.on_tick(idx, spot_now, volume=float(curr_1m["volume"]), oi=float(curr_1m["oi"]), ts_sec=now_ist.timestamp())
-                v_probe = self.micro.evaluate_signal(idx, "CE", spot_now, atr14_1m)
-                apex_live_score = int(v_probe.get("score", 50))
-            except Exception:
-                apex_live_score = 50
-
-        chain, active_expiry = [], ""
-        pcr, pcr_trend = 0.0, "FLAT"
-        if not is_mcx:
-            active_expiry, _ = self.get_smart_expiry(idx, now_ist)
-            chain = fetch_option_chain(cfg["spot_key"], active_expiry)
-            pcr, pcr_trend = self.analyze_pcr_trend(idx, chain)
-            if self.live_intel is not None:
-                self.live_intel.evaluate_and_track(
-                    idx=idx,
-                    spot=spot_now,
-                    vwap=vwap_1m,
-                    atr_1m=atr14_1m,
-                    vol_ratio=vol_ratio_1m,
-                    df_1m=df_1m,
-                    chain=chain,
-                    lot_size=int(cfg.get("lot_size", 1)),
-                    step=int(cfg.get("step", 50)),
-                    apex_score=apex_live_score,
-                    now_ist=now_ist,
-                )
-
-        warmup_df = self.mcx_warmup_15m.get(idx) if is_mcx else None
-        df_tf = build_resampled_tf_df(df_1m, tf_mins=tf_mins, warmup_df=warmup_df, with_1h_sentiment=False)
-        self.latest_tf_dfs[idx] = df_tf
-
-        pa_engine = self.vwap_pa_15m if is_mcx else self.vwap_pa_5m
-        if idx not in self.replayed_today_symbols and not df_tf.empty:
-            self.replayed_today_symbols.add(idx)
-            pa_engine.replay_today_completed_bars(idx, df_tf, cfg.get("tick_size", 0.05))
-
-        regime = inspect_market_regime(df_tf)
-
-        in_window = self.is_within_trade_window(idx, now_ist)
-        if not in_window:
-            pa_engine.armed_setup[idx] = None
-            pa_engine.pending_entry[idx] = None
-            with self.pos_lock:
-                open_cnt = sum(1 for p in self.active_positions.values() if p["symbol"] == idx)
-            slot_txt = "17:00-20:00" if is_mcx else "09:15-10:30"
-            st_lbl = f"ACTIVE({open_cnt}) | SLOT {slot_txt}" if open_cnt > 0 else f"SLOT {slot_txt}"
-            return {
-                "idx": idx, "is_mcx": is_mcx,
-                "spot": round(spot_now, 2) if spot_now < 1000 else int(round(spot_now)),
-                "vwap": round(vwap_1m, 2) if vwap_1m < 1000 else int(round(vwap_1m)),
-                "pcr": pcr, "pcr_trend": pcr_trend, "vol_ratio": vol_ratio_1m, "atr": round(atr14_1m, 1),
-                "short_status": st_lbl,
-            }
-
-        strat_key = "15M_MCX_VWAP" if is_mcx else "5M_VWAP_PA"
-        pos_key = f"{idx}__{strat_key}"
-        with self.pos_lock:
-            open_pos_ref = self.active_positions.get(pos_key)
-            has_open_pos = open_pos_ref is not None
-            open_pos_side = open_pos_ref["side"] if open_pos_ref else None
-            open_pos_entry_t = open_pos_ref.get("entry_time", "") if open_pos_ref else ""
-
-        sig = pa_engine.evaluate_tick_and_bars(
-            idx=idx,
-            live_px=spot_now,
-            df_tf=df_tf,
-            regime=regime,
-            pcr_trend=pcr_trend,
-            has_open_position=has_open_pos,
-            open_pos_side=open_pos_side,
-            open_pos_entry_time=open_pos_entry_t,
-            tick_size=cfg.get("tick_size", 0.05),
-        )
-
-        if sig["action"] == "EXIT_OPP_ARM" and has_open_pos:
-            with self.pos_lock:
-                p_curr = self.active_positions.get(pos_key)
-            if p_curr:
-                q_fresh = fetch_ltp_quote([p_curr["instrument_key"]]).get(p_curr["instrument_key"], {})
-                exit_px = float(q_fresh.get("last_price") or p_curr.get("last_ltp") or p_curr["entry_price"])
-                self.close_position_now(pos_key, exit_px, "OPP_VWAP_EXIT", now_ist)
-
-        elif sig["action"] == "ENTER":
-            bar_ts = str(df_tf.iloc[-2]["timestamp"]) if len(df_tf) >= 2 else ""
-            if self.can_trigger_strategy(idx, strat_key, bar_ts):
-                self.dispatch_vwap_entry(
-                    idx=idx, cfg=cfg, strat_key=strat_key, sig=sig,
-                    spot_price=spot_now, chain=chain, now_ist=now_ist, atr_now=atr14_1m,
-                )
-
-        with self.pos_lock:
-            sym_active = [p["strategy_key"] for p in self.active_positions.values() if p["symbol"] == idx]
-
-        cb_blocked, cb_lbl = self._is_circuit_breaker_tripped(idx)
-        if sym_active:
-            short_status = f"ACTIVE [{tf_mins}M]"
-        elif cb_blocked:
-            short_status = cb_lbl
-        elif regime.get("is_chop"):
-            short_status = regime.get("label", "VWAP_CHOP")
-        else:
-            short_status = sig.get("status", f"SCAN {tf_mins}M VWAP")
-
-        return {
-            "idx": idx, "is_mcx": is_mcx,
-            "spot": round(spot_now, 2) if spot_now < 1000 else int(round(spot_now)),
-            "vwap": round(vwap_1m, 2) if vwap_1m < 1000 else int(round(vwap_1m)),
-            "pcr": pcr, "pcr_trend": pcr_trend, "vol_ratio": vol_ratio_1m, "atr": round(atr14_1m, 1),
-            "short_status": short_status,
-        }
-
-    def dispatch_vwap_entry(self, idx, cfg, strat_key, sig, spot_price, chain, now_ist, atr_now: float = 10.0):
-        pos_key = f"{idx}__{strat_key}"
-        with self.pos_lock:
-            if pos_key in self.active_positions:
-                return
-
-        side = sig["side"]
-        spot_entry = float(sig["spot_entry"])
-        spot_sl = float(sig["spot_sl"])
-        spot_risk = max(float(sig["spot_risk"]), 1.0)
-        setup_lbl = sig["setup"]
-
-        apex_score = 50
-        if self.micro is not None:
-            try:
-                verdict = self.micro.evaluate_signal(idx, side, spot_price, atr_now)
-                apex_score = int(verdict.get("score", 50))
-            except Exception:
-                apex_score = 50
-
-        if cfg["type"] == "MCX_FUT":
-            tx_side = "BUY" if side == "CE" else "SELL"
-            inst_key = cfg["spot_key"]
-            mini_lot_size = int(cfg["lot_size"])
-            pnl_mult = int(cfg.get("pnl_multiplier", mini_lot_size))
-            tick_sz = cfg.get("tick_size", 0.05)
-
-            ltp = float(fetch_ltp_quote([inst_key]).get(inst_key, {}).get("last_price", spot_price))
-            qty = min(STRICT_LOTS * mini_lot_size, cfg["freeze_qty"])
-            total_est_ch = fetch_exact_trade_charges(inst_key, ltp, ltp, pnl_mult, "MCX_FUT").get("total", 45.0)
-            est_max_loss = round((spot_risk * pnl_mult) + total_est_ch, 2)
-
-            if est_max_loss > MAX_TRADE_RISK_INR:
-                log.info(f"[{idx}] Skipped oversized MCX SL (Est Risk ₹{est_max_loss:,.2f} > ₹{MAX_TRADE_RISK_INR:,.0f})")
-                return
-
-            order_res = place_marketable_limit_order(inst_key, qty, tx_side, ltp, tick_sz)
-            if order_res.get("status") == "success":
-                fill = float(order_res["fill_price"])
-                sym = self.fut_contracts.get(idx, {}).get("trading_symbol", f"{idx} FUT")
-                self.trade_counter = max(self.trade_counter, len(self.closed_trades)) + 1
-                t_no = self.trade_counter
-                with self.pos_lock:
-                    self.post_exit_trackers.pop(idx, None)
-                    self.active_positions[pos_key] = {
-                        "trade_no": t_no, "symbol": idx, "strategy_key": strat_key,
-                        "type": "MCX_FUT", "instrument_key": inst_key, "spot_key": inst_key,
-                        "strike": sym, "side": side, "tx_side": tx_side, "display_side": tx_side,
-                        "lots": STRICT_LOTS, "lot_size": mini_lot_size, "qty": qty, "pnl_units": pnl_mult,
-                        "tick_size": tick_sz, "entry_price": fill, "r_unit": spot_risk,
-                        "peak_price": fill, "max_r": 0.0, "sp_max_r": 0.0, "fuel_score": 65,
-                        "apex_score": apex_score, "code_version": CODE_BUILD_TAG,
-                        "est_charges": total_est_ch, "last_ltp": fill, "last_spot": spot_price,
-                        "spot_entry": spot_entry, "spot_sl": spot_sl, "spot_target": 0.0, "spot_risk": spot_risk,
-                        "sl": spot_sl, "target": 0.0,
-                        "trail_stage": None, "setup_name": setup_lbl,
-                        "entry_time": now_ist.strftime("%H:%M:%S"),
-                    }
-                self.subscribe_tick_instrument(inst_key)
-                self.save_active_positions_state()
-                notify(
-                    f"\n🎯 <b>NEW 15M MCX PURE PA ENTRY #{t_no} • {idx}</b>\n"
-                    f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Rej <code>{sig['entry_candle_time']}</code>)\n"
-                    f"📊 <b>Contract:</b> <code>{sym} {tx_side}</code> (<code>1 Mini Lot = {qty}</code>) @ <b>₹{fill:.2f}</b> | Fut SL: <code>{spot_sl:.2f}</code>\n"
-                    f"🛡️ <b>Est Risk:</b> <b>₹-{est_max_loss:,.2f}</b> | 🎯 <b>Exit:</b> <code>1R C2C + 15m Candle Trail</code> | 🏷️ <code>{CODE_BUILD_TAG}</code>\n"
-                )
-                self.render_live_dashboard(now_ist.strftime("%H:%M"))
-        else:
-            if not chain:
-                return
-            step = cfg.get("step", 50)
-            tick_sz = cfg.get("tick_size", 0.05)
-            opt_field = "call_options" if side == "CE" else "put_options"
-            target_strike = int(round(spot_entry / step) * step)
-            chosen = next((row.get(opt_field, {}) for row in chain if row.get("strike_price") == target_strike), None)
-            if not chosen:
-                valid_rows = [row for row in chain if row.get(opt_field, {}).get("instrument_key")]
-                if not valid_rows:
-                    return
-                nearest_row = min(valid_rows, key=lambda r: abs(float(r.get("strike_price", 0)) - spot_entry))
-                target_strike = nearest_row.get("strike_price", target_strike)
-                chosen = nearest_row.get(opt_field, {})
-
-            inst_key = chosen.get("instrument_key")
-            if not inst_key:
-                return
-
-            mkt = chosen.get("market_data", {})
-            greeks = chosen.get("option_greeks", {})
-            ltp = float(mkt.get("ltp", 0))
-            if ltp <= 0:
-                ltp = float(fetch_ltp_quote([inst_key]).get(inst_key, {}).get("last_price", 0.0))
-            if ltp <= 0:
-                return
-
-            raw_delta = abs(float(greeks.get("delta", 0.0)))
-            delta = min(0.75, max(0.35, raw_delta)) if raw_delta > 0 else DEFAULT_ATM_DELTA
-            est_opt_r = max(round_to_tick(spot_risk * delta, tick_sz), tick_sz * 4)
-
-            if ltp < MIN_OPTION_PREMIUM:
-                log.info(f"[{idx}] Skipped low option premium ({target_strike} {side} @ ₹{ltp:.2f} < ₹{MIN_OPTION_PREMIUM})")
-                return
-
-            base_lot = int(cfg["lot_size"])
-            qty = min(STRICT_LOTS * base_lot, cfg["freeze_qty"])
-            total_est_ch = fetch_exact_trade_charges(inst_key, ltp, ltp, qty, "INDEX_OPT").get("total", 65.0)
-            est_max_loss = round((est_opt_r * qty) + total_est_ch, 2)
-
-            if est_max_loss > MAX_TRADE_RISK_INR:
-                log.info(f"[{idx}] Skipped oversized Index SL (Est Risk ₹{est_max_loss:,.2f} > ₹{MAX_TRADE_RISK_INR:,.0f})")
-                return
-
-            order_res = place_marketable_limit_order(inst_key, qty, "BUY", ltp, tick_sz)
-            if order_res.get("status") == "success":
-                fill = float(order_res["fill_price"])
-                self.trade_counter = max(self.trade_counter, len(self.closed_trades)) + 1
-                t_no = self.trade_counter
-                with self.pos_lock:
-                    self.post_exit_trackers.pop(idx, None)
-                    self.active_positions[pos_key] = {
-                        "trade_no": t_no, "symbol": idx, "strategy_key": strat_key,
-                        "type": "INDEX_OPT", "instrument_key": inst_key, "spot_key": cfg["spot_key"],
-                        "strike": target_strike, "side": side, "tx_side": "BUY",
-                        "display_side": side, "lots": STRICT_LOTS, "lot_size": base_lot,
-                        "qty": qty, "pnl_units": qty, "tick_size": tick_sz,
-                        "entry_price": fill, "r_unit": est_opt_r,
-                        "peak_price": fill, "max_r": 0.0, "sp_max_r": 0.0, "fuel_score": 65,
-                        "apex_score": apex_score, "code_version": CODE_BUILD_TAG,
-                        "est_charges": total_est_ch, "last_ltp": fill, "last_spot": spot_price,
-                        "spot_entry": spot_entry, "spot_sl": spot_sl, "spot_target": 0.0, "spot_risk": spot_risk,
-                        "sl": spot_sl, "target": 0.0,
-                        "trail_stage": None, "setup_name": setup_lbl,
-                        "entry_time": now_ist.strftime("%H:%M:%S"),
-                    }
-                self.subscribe_tick_instrument(inst_key)
-                self.subscribe_tick_instrument(cfg["spot_key"])
-                self.save_active_positions_state()
-                notify(
-                    f"\n🎯 <b>NEW 5M INDEX PURE PA ENTRY #{t_no} • {idx}</b>\n"
-                    f"📌 <b>Setup:</b> <code>{setup_lbl}</code> (Arm <code>{sig['arm_time']}</code> → Rej <code>{sig['entry_candle_time']}</code>)\n"
-                    f"📊 <b>ATM Option:</b> <code>{target_strike} {side}</code> @ <b>₹{fill:.2f}</b> (<code>1 Lot = {qty} Qty</code>)\n"
-                    f"📍 <b>Spot Trigger:</b> <code>{spot_entry:.2f}</code> | <b>Spot SL:</b> <code>{spot_sl:.2f}</code>\n"
-                    f"🛡️ <b>Est Risk:</b> <b>₹-{est_max_loss:,.2f}</b> | 🎯 <b>Exit:</b> <code>1R C2C + 5m Candle Trail</code> | 🏷️ <code>{CODE_BUILD_TAG}</code>\n"
-                )
-                self.render_live_dashboard(now_ist.strftime("%H:%M"))
-
-    def manage_open_positions(self, now_ist: datetime):
-        with self.pos_lock:
-            if not self.active_positions:
-                return
-            pos_items = list(self.active_positions.items())
-
-        hhmm = now_ist.strftime("%H:%M")
-        nse_exit_t = self.session_sched.get("nse_exit", INDEX_EXIT_TIME)
-        mcx_exit_t = self.session_sched.get("mcx_exit", MCX_EXIT_TIME)
-        opt_keys = [p["instrument_key"] for _, p in pos_items]
-        sp_keys = [p["spot_key"] for _, p in pos_items if p.get("spot_key")]
-        quotes = fetch_ltp_quote(list(dict.fromkeys(opt_keys + sp_keys)))
-        needs_save = False
-
-        for pos_key, pos in pos_items:
-            if pos.get("status") == "EXIT_PENDING":
-                continue
-            ltp = float(quotes.get(pos["instrument_key"], {}).get("last_price", pos.get("last_ltp", pos["entry_price"])))
-            sp_key = pos.get("spot_key", "")
-            curr_spot = float(quotes.get(sp_key, {}).get("last_price", self.latest_spot_ltp.get(pos["symbol"], pos.get("last_spot", 0.0))))
-
-            working_pos = dict(pos)
-            working_pos["last_ltp"] = ltp
-            trail_changed = self._update_rally_trailing_sl(working_pos, ltp, curr_spot)
-            with self.pos_lock:
-                live_pos = self.active_positions.get(pos_key)
-                if not live_pos or live_pos.get("status") == "EXIT_PENDING":
-                    continue
-                live_pos.update(working_pos)
-                pos = dict(live_pos)
-            if trail_changed:
-                needs_save = True
-
-            is_ce_dir = pos["side"] == "CE"
-            sp_sl = float(pos.get("spot_sl", 0.0))
-
-            exit_reason = None
-            if pos["type"] == "INDEX_OPT" and hhmm >= nse_exit_t:
-                exit_reason = "MUHURAT_EOD_EXIT" if self.session_sched.get("is_muhurat") else "EOD_EXIT_1045"
-            elif pos["type"] == "MCX_FUT" and hhmm >= mcx_exit_t:
-                exit_reason = "MCX_EOD_EXIT_2015"
-            elif pos["type"] == "INDEX_OPT" and ltp >= float(pos["entry_price"]) * (1.0 + OPTION_PROFIT_LOCK_PCT):
-                exit_reason = "OPT_+85%_LOCK"
-            elif curr_spot > 0 and sp_sl > 0 and ((is_ce_dir and curr_spot <= sp_sl) or (not is_ce_dir and curr_spot >= sp_sl)):
-                exit_reason = self._classify_sl_exit_reason(pos)
-
-            if exit_reason:
-                self.close_position_now(pos_key, ltp, exit_reason, now_ist)
-                needs_save = False
-
-        if needs_save:
-            self.save_active_positions_state()
+        threading.Thread(target=_pulse, daemon=True).start()
 
     def shutdown_cleanly(self, now_ist: datetime, reason_label: str):
-        if reason_label == "MANUAL STOP":
-            with self.pos_lock:
-                open_items = list(self.active_positions.items())
-            if open_items:
-                quotes = fetch_ltp_quote(list({p["instrument_key"] for _, p in open_items}))
-                for pos_key, pos in open_items:
-                    exit_ltp = float(quotes.get(pos["instrument_key"], {}).get("last_price", pos.get("last_ltp", pos["entry_price"])))
-                    self.close_position_now(pos_key, exit_ltp, "MANUAL_STOP_EXIT", now_ist)
-
-        self.save_active_positions_state()
         self.bot_status_text = "MARKET CLOSED"
-        if self.streamer:
-            try:
-                self.streamer.disconnect()
-            except Exception:
-                pass
-            self.streamer = None
-            self.ws_connected = False
-
         self.render_live_dashboard(now_ist.strftime("%H:%M"))
         if self.bitmask_32 is not None:
             self.bitmask_32.upsert_32bit_pinned_dashboard(now_ist)
-
         if reason_label != "SESSION HANDOVER":
             notify(
                 f"\n🔴 <b>SESSION CLOSED ({reason_label})</b>  |  <code>{now_ist.strftime('%H:%M')} IST</code>\n"
-                f"────────────────────────────\n"
                 f"💼 <b>Day Net P&amp;L:</b> <b>₹{self.day_pnl:+,.2f}</b>  |  <b>Trades:</b> {len(self.closed_trades)}\n"
-                f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code>\n"
+                f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code>"
             )
         self.release_single_instance_lock()
 
@@ -3028,70 +1221,34 @@ class IntradayV3Engine:
         if not UPSTOX_ACCESS_TOKEN:
             log.error("UPSTOX_ACCESS_TOKEN missing! Exiting.")
             sys.exit(1)
-
         if not self.acquire_single_instance_lock():
             return
 
         now_ist = datetime.now(IST)
         if is_overnight_dead_hours(now_ist):
-            log.info(f"Outside market hours ({now_ist.strftime('%H:%M')} IST). Standing down cleanly.")
+            log.info(f"Outside market hours ({now_ist.strftime('%H:%M')} IST). Exiting cleanly.")
             self.release_single_instance_lock()
             return
-
         if now_ist.weekday() >= 5:
-            wk_label = "SATURDAY (WEEKEND)" if now_ist.weekday() == 5 else "SUNDAY (WEEKEND)"
-            self.bot_status_text = f"MARKET CLOSED ({wk_label})"
-            notify(
-                f"🔴 <b>MARKET CLOSED • {wk_label}</b>\n"
-                f"────────────────────────────\n"
-                f"📅 <b>Date:</b> <code>{now_ist.strftime('%d-%b-%Y (%A)')}</code>\n"
-                f"💤 <i>No live trading session today. Engine standing down cleanly.</i>"
-            )
+            notify(f"🔴 <b>MARKET CLOSED • WEEKEND</b>\n📅 <code>{now_ist.strftime('%d-%b-%Y (%A)')}</code>")
             self.release_single_instance_lock()
             return
 
-        today_clean = now_ist.strftime("%Y-%m-%d")
         self.session_sched = inspect_special_session_schedule(now_ist)
-        nifty_live_df = fetch_intraday_candles(INDICES["NIFTY"]["spot_key"], 5)
-        nse_has_live_candles = not nifty_live_df.empty and str(nifty_live_df["timestamp"].iloc[-1])[:10] == today_clean
-
-        if self.session_sched["is_holiday"] and not nse_has_live_candles:
-            if not self.session_sched["nse_open"] and not self.session_sched["mcx_open"]:
-                hol_txt = self.session_sched["description"] or "EXCHANGE HOLIDAY"
-                self.bot_status_text = f"MARKET CLOSED ({hol_txt})"
-                notify(
-                    f"🔴 <b>MARKET CLOSED • {hol_txt}</b>\n"
-                    f"────────────────────────────\n"
-                    f"📅 <b>Date:</b> <code>{now_ist.strftime('%d-%b-%Y (%A)')}</code>\n"
-                    f"💤 <i>Both NSE/BSE and MCX closed today. Standing down cleanly.</i>"
-                )
-                self.release_single_instance_lock()
-                return
-        elif nse_has_live_candles:
-            self.session_sched["is_holiday"] = False
-            self.session_sched["nse_open"] = True
-            self.session_sched["mcx_open"] = True
-            self.session_sched["mcx_start"] = MCX_WINDOWS[0][0]
-
         signal.signal(signal.SIGTERM, lambda s, f: setattr(self, "stop_requested", True))
         signal.signal(signal.SIGINT, lambda s, f: setattr(self, "stop_requested", True))
 
         self.load_today_state_from_journal()
         self.init_contracts()
-        self.load_active_positions_state()
         self.bot_status_text = "BOT LIVE"
         session_start_ts = time.time()
-        self.engine_boot_ts = session_start_ts
-        holiday_checked_0922 = False
 
-        cb_txt = "ON" if ENABLE_CIRCUIT_BREAKERS else "OFF (FREE-HAND)"
         notify(
-            f"🌅 <b>{ENGINE_VERSION} + 32-BIT DUAL-SHIFT • ONLINE</b>\n"
+            f"🌅 <b>{ENGINE_VERSION} • ONLINE</b>\n"
             f"────────────────────────────\n"
-            f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Sizing:</b> <code>1 Lot</code> | <b>Max Risk/Trade:</b> <code>₹{MAX_TRADE_RISK_INR:,.0f}</code> | <b>CB:</b> <code>{cb_txt}</code>\n"
-            f"🔑 <b>Token:</b> Active  |  ⚡ <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"⏰ <b>Index Pure PA (5m):</b> <code>09:15-10:30 IST</code> | <b>32-Bit Engine:</b> <code>10:00 AM &amp; 13:00 PM</code>\n"
-            f"🛢️ <b>MCX Mini Pure PA (15m):</b> <code>17:00-20:00 IST</code>"
+            f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
+            f"🧬 <b>Index 32-Bit Engine:</b> <code>10:00 AM &amp; 13:00 PM IST</code>\n"
+            f"🛢️ <b>MCX 12-Bit Engine:</b> <code>09:15-22:00 IST (EOD 23:15)</code>"
         )
         self.dashboard_msg_id = load_saved_dashboard_id()
         self.start_heartbeat_thread()
@@ -3101,34 +1258,13 @@ class IntradayV3Engine:
             hhmm = now_ist.strftime("%H:%M")
 
             if self.stop_requested:
-                stop_type = "SESSION HANDOVER" if is_scheduled_handover_window(now_ist) else "MANUAL STOP"
-                self.shutdown_cleanly(now_ist, stop_type)
+                self.shutdown_cleanly(now_ist, "SESSION HANDOVER" if is_scheduled_handover_window(now_ist) else "MANUAL STOP")
                 break
-
             if (time.time() - session_start_ts) >= SESSION_MAX_RUNTIME_SEC:
                 self.shutdown_cleanly(now_ist, "SESSION HANDOVER")
                 break
 
-            if not holiday_checked_0922 and self.session_sched["nse_open"] and not self.session_sched["is_muhurat"] and "09:22" <= hhmm <= "09:35":
-                holiday_checked_0922 = True
-                nifty_check_df = fetch_intraday_candles(INDICES["NIFTY"]["spot_key"], 5)
-                today_s = now_ist.strftime("%Y-%m-%d")
-                has_today_candle = not nifty_check_df.empty and str(nifty_check_df["timestamp"].iloc[-1])[:10] == today_s
-                nse_live_now = check_live_exchange_status("NSE")
-                if not has_today_candle and nse_live_now in ("CLOSED", "CLOSING", ""):
-                    self.session_sched["is_holiday"] = True
-                    self.session_sched["nse_open"] = False
-                    self.session_sched["mcx_open"] = True
-                    self.session_sched["mcx_start"] = MCX_WINDOWS[0][0]
-                    notify(
-                        f"🟡 <b>NSE/BSE HOLIDAY ({today_s}) • MCX ARMED</b>\n"
-                        f"────────────────────────────\n"
-                        f"🛢️ <i>Index disabled; MCX Mini commodity trading active (17:00-20:00 IST).</i>"
-                    )
-
-            self.manage_open_positions(now_ist)
-
-            # Call Side-Car 32-Bit Dual-Shift Engine (10:00 AM & 13:00 PM + Separate Pinned Dashboard)
+            # 1. Index 32-Bit Dual-Shift Engine
             if self.bitmask_32 is not None and self.session_sched.get("nse_open", True):
                 try:
                     self.bitmask_32.run_cycle(
@@ -3148,40 +1284,32 @@ class IntradayV3Engine:
                         register_closed_trade_fn=self._register_closed_trade_from_side_engine,
                     )
                 except Exception as bm_err:
-                    log.warning(f"[32BIT SIDE-ENGINE] Cycle warning: {bm_err}")
+                    log.warning(f"[32BIT ENGINE] Cycle warning: {bm_err}")
 
-            if hhmm >= "20:30":
+            # 2. MCX 12-Bit Balanced Engine (09:15-22:00 IST | 10 Rules)
+            if self.mcx_12bit is not None and self.session_sched.get("mcx_open", True):
+                try:
+                    self.mcx_12bit.run_cycle(
+                        now_ist=now_ist,
+                        indices_cfg=INDICES,
+                        fut_contracts=self.fut_contracts,
+                        warmup_15m_map=self.mcx_warmup_15m,
+                        fetch_intraday_fn=fetch_intraday_candles,
+                        fetch_quotes_fn=fetch_ltp_quote,
+                        place_order_fn=place_marketable_limit_order,
+                        fetch_charges_fn=fetch_exact_trade_charges,
+                        record_journal_fn=record_trade_journal,
+                        notify_fn=notify,
+                        get_next_trade_no_fn=self._next_trade_no_for_side_engine,
+                        add_day_pnl_fn=self._add_day_pnl_for_side_engine,
+                        register_closed_trade_fn=self._register_closed_trade_from_side_engine,
+                    )
+                except Exception as m12_err:
+                    log.warning(f"[MCX 12-BIT ENGINE] Cycle warning: {m12_err}")
+
+            if hhmm >= "23:20":
                 self.shutdown_cleanly(now_ist, "EOD CLOSED")
                 break
-
-            if not self.session_sched["nse_open"] and hhmm < self.session_sched.get("mcx_start", "17:00"):
-                self.bot_status_text = f"STANDBY (MCX OPENS {self.session_sched.get('mcx_start', '17:00')})"
-            elif self.session_sched["is_muhurat"] and hhmm < self.session_sched.get("nse_start", "18:00") and hhmm < self.session_sched.get("mcx_start", "17:00"):
-                self.bot_status_text = f"STANDBY (MUHURAT {self.session_sched.get('nse_start', '18:00')})"
-            else:
-                self.bot_status_text = "BOT LIVE"
-
-            for idx, cfg in INDICES.items():
-                is_mcx = cfg["type"] == "MCX_FUT"
-                if not is_mcx:
-                    nse_closed_now = (not self.session_sched["nse_open"]) or (hhmm > self.session_sched.get("nse_exit", INDEX_EXIT_TIME))
-                    if nse_closed_now:
-                        if idx not in self.last_summaries:
-                            spot_df = fetch_intraday_candles(cfg["spot_key"], 5)
-                            if not spot_df.empty:
-                                close_v = int(round(float(spot_df["close"].iloc[-1])))
-                                self.last_summaries[idx] = {
-                                    "idx": idx, "is_mcx": False, "spot": close_v, "vwap": close_v,
-                                    "pcr": 0.0, "pcr_trend": "FLAT", "vol_ratio": 0.0, "atr": 0.0,
-                                    "short_status": "HOLIDAY" if not self.session_sched["nse_open"] else "WINDOW_DONE",
-                                }
-                        continue
-                res = self.evaluate_instrument(idx, cfg, now_ist)
-                if res:
-                    self.last_summaries[idx] = res
-
-            if not self.dashboard_msg_id:
-                self.render_live_dashboard(hhmm)
 
             time.sleep(8)
 
