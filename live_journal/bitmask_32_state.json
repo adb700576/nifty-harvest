@@ -6,10 +6,45 @@
     "BANKNIFTY": "2026-12-18"
   },
   "s2_triggered_dates": {
-    "NIFTY": "2026-12-17",
-    "SENSEX": "2026-12-17",
-    "BANKNIFTY": "2026-12-17"
+    "NIFTY": "2026-12-18",
+    "SENSEX": "2026-12-18",
+    "BANKNIFTY": "2026-12-18"
   },
-  "active_baskets": {},
+  "active_baskets": {
+    "SENSEX__SHIFT2_1PM__20261218": {
+      "trade_no": 2,
+      "symbol": "SENSEX",
+      "shift": "SHIFT2_1PM",
+      "rule_tag": "R5_SELL_0010",
+      "strat_name": "Bull Put Spread",
+      "mask_32": "0000000100000000_1111000100000110",
+      "expiry": "2026-12-24",
+      "lots": 2,
+      "entry_date": "2026-12-18",
+      "entry_time": "12:58:03",
+      "tick_size": 0.05,
+      "legs": [
+        {
+          "instrument_key": "BSE_FO|824353",
+          "strike": 83200,
+          "opt_type": "PE",
+          "tx_side": "BUY",
+          "qty": 40,
+          "entry_price": 310.0,
+          "last_ltp": 310.0
+        },
+        {
+          "instrument_key": "BSE_FO|826040",
+          "strike": 83500,
+          "opt_type": "PE",
+          "tx_side": "SELL",
+          "qty": 40,
+          "entry_price": 416.0,
+          "last_ltp": 416.0
+        }
+      ],
+      "last_net_mtm": 0.0
+    }
+  },
   "closed_today": []
 }
