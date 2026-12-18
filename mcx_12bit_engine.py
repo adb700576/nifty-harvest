@@ -1,8 +1,8 @@
 # ==============================================================================
-# MCX 12-BIT BALANCED SIDE-CAR ENGINE (GO-LIVE: 01 JAN 2027)
+# MCX 12-BIT BALANCED SIDE-CAR ENGINE (DYNAMIC % SCALING - FUTURE PROOF)
 # Strategy : 1 Best BUY + 1 Best SELL per Commodity (10 Rules Total)
 # Logic    : 8-Bit Technicals + PDH/PDL + Futures OI Buildup + Vol Surge + Pivot
-# Risk     : SL -₹1,800 | TP +₹3,000 | +₹1,500 Peak -> C2C (₹0) | +₹2,500 Trail
+# Risk     : Dynamic % on Notional Value (SL -0.20% | C2C +0.15% -> 0 | TP +0.35%)
 # ==============================================================================
 import math
 import logging
@@ -16,14 +16,14 @@ MCX_ENTRY_START = "09:15"
 MCX_ENTRY_END   = "22:00"
 MCX_EOD_EXIT    = "23:15"
 
-SL_INR          = -1800.0
-TP_INR          =  3000.0
-C2C_TRIGGER_INR =  1500.0
-TRAIL_START_INR =  2500.0
-TRAIL_STEP_INR  =   500.0
+# Dynamic % Risk Management (Auto-scales for GOLD, CRUDEOIL, SILVER, COPPER, NG)
+SL_PCT          = 0.0020   # -0.20% Stop Loss
+TP_PCT          = 0.0035   # +0.35% Target Profit
+C2C_PCT         = 0.0015   # +0.15% Peak -> Move SL to Cost-to-Cost (₹0)
+TRAIL_START_PCT = 0.0025   # +0.25% Peak -> Start Trailing
+TRAIL_STEP_PCT  = 0.0005   # +0.05% Trailing Step
 
 # 10 Validated 2026 MCX 12-Bit Balanced Rules (Net P&L: ₹+3,23,505 | 171 Trades)
-# Note: Keys match live_engine.py INDICES dict keys ("CRUDEOIL", "GOLD", etc.)
 MCX_12BIT_RULES = {
     "COPPER": {
         "rules": [
@@ -72,6 +72,17 @@ class MCX12BitEngine:
             self.last_date_str = d_str
             self.traded_today.clear()
             self.last_eval_bar_ts.clear()
+
+    @staticmethod
+    def compute_dynamic_levels(entry_price: float, pnl_units: float):
+        """Notional Contract Value च्या टक्केवारीनुसार SL, C2C, Trail आणि TP ₹ मोजते."""
+        notional = float(entry_price) * float(pnl_units)
+        sl_inr          = -round(notional * SL_PCT, 2)
+        tp_inr          =  round(notional * TP_PCT, 2)
+        c2c_trigger_inr =  round(notional * C2C_PCT, 2)
+        trail_start_inr =  round(notional * TRAIL_START_PCT, 2)
+        trail_step_inr  =  max(round(notional * TRAIL_STEP_PCT, 2), 100.0)
+        return sl_inr, tp_inr, c2c_trigger_inr, trail_start_inr, trail_step_inr
 
     @staticmethod
     def compute_12bit_features(df_15m: pd.DataFrame) -> pd.DataFrame:
@@ -181,21 +192,28 @@ class MCX12BitEngine:
             est_ch = float(pos.get("est_charges", 90.0))
             net_now = round((pts * mult) - est_ch, 2)
 
+            sl_inr = pos["sl_inr"]
+            tp_inr = pos["tp_inr"]
+            c2c_trigger_inr = pos["c2c_trigger_inr"]
+            trail_start_inr = pos["trail_start_inr"]
+            trail_step_inr = pos["trail_step_inr"]
+
             if net_now > pos["peak_pnl"]:
                 pos["peak_pnl"] = net_now
-            if pos["peak_pnl"] >= C2C_TRIGGER_INR:
+            if pos["peak_pnl"] >= c2c_trigger_inr:
                 pos["trail_sl"] = max(pos["trail_sl"], 0.0)
-            if pos["peak_pnl"] >= TRAIL_START_INR:
-                steps = math.floor((pos["peak_pnl"] - TRAIL_START_INR) / TRAIL_STEP_INR)
-                pos["trail_sl"] = max(pos["trail_sl"], 2000.0 + steps * TRAIL_STEP_INR)
+            if pos["peak_pnl"] >= trail_start_inr:
+                steps = math.floor((pos["peak_pnl"] - trail_start_inr) / trail_step_inr)
+                base_lock = max(round(trail_start_inr - trail_step_inr, 2), 0.0)
+                pos["trail_sl"] = max(pos["trail_sl"], base_lock + steps * trail_step_inr)
 
             exit_reason = None
             if hhmm >= MCX_EOD_EXIT:
                 exit_reason = "MCX_12B_EOD_2315"
-            elif net_now >= TP_INR:
-                exit_reason = "MCX_12B_TP_3000"
+            elif net_now >= tp_inr:
+                exit_reason = f"MCX_12B_TP_{int(TP_PCT*10000)}BPS"
             elif net_now <= pos["trail_sl"]:
-                exit_reason = "MCX_12B_C2C_SL" if pos["trail_sl"] >= 0 else "MCX_12B_SL_1800"
+                exit_reason = "MCX_12B_C2C_SL" if pos["trail_sl"] >= 0 else f"MCX_12B_SL_{int(SL_PCT*10000)}BPS"
 
             if not exit_reason:
                 continue
@@ -215,18 +233,19 @@ class MCX12BitEngine:
             net_f = round(gross - ch["total"], 2)
             day_pnl = add_day_pnl_fn(net_f)
 
+            risk_denom = abs(sl_inr) if abs(sl_inr) > 0 else 1800.0
             row = {
                 "trade_no": pos["trade_no"], "date": now_ist.strftime("%Y-%m-%d"),
                 "entry_time": pos["entry_time"], "exit_time": now_ist.strftime("%H:%M:%S"),
                 "symbol": pos["symbol"], "contract": pos["contract"], "side": pos["side"],
                 "qty": pos["qty"], "pnl_units": int(mult),
                 "entry_price": pos["entry_price"], "exit_price": fill_exit,
-                "peak_price": pos["peak_pnl"], "max_r": round(pos["peak_pnl"] / 1800.0, 2),
-                "points": pts_f, "sl": pos["trail_sl"], "target": TP_INR,
+                "peak_price": pos["peak_pnl"], "max_r": round(pos["peak_pnl"] / risk_denom, 2),
+                "points": pts_f, "sl": pos["trail_sl"], "target": tp_inr,
                 "exit_reason": exit_reason, "gross_pnl": gross,
                 "brokerage": ch["brokerage"], "taxes_other": ch["taxes_other"],
                 "charges": ch["total"], "pnl": net_f, "day_pnl": day_pnl,
-                "setup": f"MCX_12B_{pos['ind_12']}", "code_version": "MCX_12BIT_V1",
+                "setup": f"MCX_12B_{pos['ind_12']}", "code_version": "MCX_12BIT_V2_PCT",
             }
             register_closed_trade_fn(row)
             record_journal_fn(row)
@@ -313,18 +332,24 @@ class MCX12BitEngine:
                 tsym = fut_contracts.get(sym, {}).get("trading_symbol", f"{sym} FUT")
                 est_ch = fetch_charges_fn(ik, fill, fill, pnl_units, "MCX_FUT").get("total", 90.0)
 
+                sl_inr, tp_inr, c2c_trigger_inr, trail_start_inr, trail_step_inr = self.compute_dynamic_levels(fill, pnl_units)
+
                 self.traded_today.add(day_key)
                 self.active_positions[pos_key] = {
                     "trade_no": t_no, "symbol": sym, "contract": tsym,
                     "instrument_key": ik, "side": side, "ind_12": ind_12,
                     "qty": qty, "pnl_units": pnl_units, "tick_size": tick_sz,
                     "entry_price": fill, "last_ltp": fill, "est_charges": est_ch,
-                    "peak_pnl": 0.0, "trail_sl": SL_INR,
+                    "peak_pnl": 0.0, "trail_sl": sl_inr,
+                    "sl_inr": sl_inr, "tp_inr": tp_inr,
+                    "c2c_trigger_inr": c2c_trigger_inr,
+                    "trail_start_inr": trail_start_inr,
+                    "trail_step_inr": trail_step_inr,
                     "entry_time": now_ist.strftime("%H:%M:%S"),
                 }
                 notify_fn(
                     f"\n🛢️ <b>MCX 12-BIT ENTRY #{t_no} • {sym}</b>\n"
                     f"📌 <b>Contract:</b> <code>{tsym} {side}</code> @ <b>₹{fill:.2f}</b> (<code>1 Lot = {qty}</code>)\n"
                     f"🔢 <b>12-Bit:</b> <code>{ind_12}</code> | <b>ATR_Exp:</b> <code>{atr_exp}</code>\n"
-                    f"🛡️ <b>SL:</b> ₹-1,800 | <b>C2C:</b> +₹1,500 → ₹0 | <b>TP:</b> +₹3,000"
+                    f"🛡️ <b>SL ({SL_PCT*100:.2f}%):</b> ₹{sl_inr:,.0f} | <b>C2C ({C2C_PCT*100:.2f}%):</b> +₹{c2c_trigger_inr:,.0f} → ₹0 | <b>TP ({TP_PCT*100:.2f}%):</b> +₹{tp_inr:,.0f}"
                 )
