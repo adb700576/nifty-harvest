@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-18T23:16:59.641891+05:30",
-  "session_date": "2026-12-18",
+  "generated_at": "2026-12-19T09:09:35.655810+05:30",
+  "session_date": "2026-12-19",
   "stats": {
     "total_trades": 209,
     "wins": 138,
@@ -129,11 +129,11 @@
       "close": 7538.0,
       "chg_pct": 0.79,
       "range_pts": 162.0,
-      "atr14": 12.79,
-      "range_in_atr": 12.67,
-      "end_vwap": 7490.22,
-      "vwap_gap_in_atr": 3.74,
-      "oi_change": 511.0
+      "atr14": 12.07,
+      "range_in_atr": 13.42,
+      "end_vwap": 7493.37,
+      "vwap_gap_in_atr": 3.7,
+      "oi_change": 366.0
     },
     "NATURALGAS": {
       "date": "2026-12-18",
@@ -141,14 +141,14 @@
       "open": 334.8,
       "high": 336.5,
       "low": 326.2,
-      "close": 333.1,
-      "chg_pct": -0.51,
+      "close": 330.6,
+      "chg_pct": -1.25,
       "range_pts": 10.3,
-      "atr14": 0.95,
-      "range_in_atr": 10.84,
-      "end_vwap": 331.49,
-      "vwap_gap_in_atr": 1.7,
-      "oi_change": -1560.0
+      "atr14": 0.96,
+      "range_in_atr": 10.76,
+      "end_vwap": 331.45,
+      "vwap_gap_in_atr": 0.89,
+      "oi_change": -2510.0
     },
     "GOLD": {
       "date": "2026-12-18",
@@ -156,45 +156,45 @@
       "open": 12660.0,
       "high": 12669.0,
       "low": 12508.0,
-      "close": 12583.0,
-      "chg_pct": -0.61,
+      "close": 12586.0,
+      "chg_pct": -0.58,
       "range_pts": 161.0,
-      "atr14": 10.71,
-      "range_in_atr": 15.03,
-      "end_vwap": 12560.16,
-      "vwap_gap_in_atr": 2.13,
-      "oi_change": 3146.0
+      "atr14": 13.43,
+      "range_in_atr": 11.99,
+      "end_vwap": 12561.49,
+      "vwap_gap_in_atr": 1.83,
+      "oi_change": -2717.0
     },
     "SILVER": {
       "date": "2026-12-18",
       "contract": "SILVER100 FUT 31 DEC 26",
       "open": 1485.0,
-      "high": 1485.0,
+      "high": 1486.0,
       "low": 1461.0,
-      "close": 1480.0,
-      "chg_pct": -0.34,
-      "range_pts": 24.0,
-      "atr14": 2.21,
-      "range_in_atr": 10.84,
-      "end_vwap": 1472.0,
-      "vwap_gap_in_atr": 3.61,
-      "oi_change": 429.0
+      "close": 1484.0,
+      "chg_pct": -0.07,
+      "range_pts": 25.0,
+      "atr14": 2.36,
+      "range_in_atr": 10.61,
+      "end_vwap": 1472.85,
+      "vwap_gap_in_atr": 4.73,
+      "oi_change": 97.0
     },
     "COPPER": {
       "date": "2026-12-18",
       "contract": "COPPER FUT 31 DEC 26",
       "open": 1142.65,
-      "high": 1144.0,
+      "high": 1145.8,
       "low": 1135.5,
-      "close": 1143.7,
-      "chg_pct": 0.09,
-      "range_pts": 8.5,
-      "atr14": 0.65,
-      "range_in_atr": 13.08,
-      "end_vwap": 1140.34,
-      "vwap_gap_in_atr": 5.17,
-      "oi_change": -392.0
+      "close": 1145.8,
+      "chg_pct": 0.28,
+      "range_pts": 10.3,
+      "atr14": 0.69,
+      "range_in_atr": 14.94,
+      "end_vwap": 1140.56,
+      "vwap_gap_in_atr": 7.6,
+      "oi_change": -508.0
     }
   },
-  "telegram_message": "🏛️ <b>V3 QUANT DESK • MORNING HOMEWORK BRIEFING</b>\n📅 <code>18-Dec-2026 23:16 IST</code>\n────────────────────────────\n🎓 <b>Agent Skill:</b> <code>Level 2/5 • Pattern Calibration (209/50 Trades)</code>\n📈 <b>All-Time Record:</b> <code>209T</code> | WR <b>66.0%</b> | PF <b>0.87</b> | Net <b>₹-14,554.30</b>\n────────────────────────────\n\n1️⃣ <b>मार्केट व Missed Rally ऑडिट (10 Scripts OHLC/VWAP/ATR):</b>\n• <b>MIDCPNIFTY:</b> <code>215.45 pts</code> (16.78× ATR) तेजी (Bullish) | VWAP अंतर: <code>9.96× ATR</code>\n• <b>BANKNIFTY:</b> <code>808.0 pts</code> (15.64× ATR) तेजी (Bullish) | VWAP अंतर: <code>3.29× ATR</code>\n• <b>NIFTY:</b> <code>276.3 pts</code> (15.12× ATR) तेजी (Bullish) | VWAP अंतर: <code>0.21× ATR</code>\n\n2️⃣ <b>कालचे पॅरामीटर ट्यूनिंग (<code>strategy_params.json</code>):</b>\n• Gear: <code>G1</code> | Index Fuel: <code>48.0</code> | MCX Evening Fuel: <code>44.0</code>\n• धडा: <i>SHIELD TRIGGERED -> Gear 1->1 | Risk & Fuel tightened (Day ₹-4387)</i>\n\n3️⃣ <b>कोड सुधारणा शिफारस (Code Desk Recommendation):</b>\n• <code>live_engine.py</code> मधील <b>Gann/VWAP Base Guard (<code>&lt;= 2.5 × ATR</code>)</b> आणि <b>SILVER Anti-Trap (<code>2.60 × ATR</code>)</b> पुढील २०–३० ट्रेड्ससाठी स्थिर ठेवा जेणेकरून अचूक Win Rate मोजता येईल."
+  "telegram_message": "🏛️ <b>V3 QUANT DESK • MORNING HOMEWORK BRIEFING</b>\n📅 <code>19-Dec-2026 09:09 IST</code>\n────────────────────────────\n🎓 <b>Agent Skill:</b> <code>Level 2/5 • Pattern Calibration (209/50 Trades)</code>\n📈 <b>All-Time Record:</b> <code>209T</code> | WR <b>66.0%</b> | PF <b>0.87</b> | Net <b>₹-14,554.30</b>\n────────────────────────────\n\n1️⃣ <b>मार्केट व Missed Rally ऑडिट (10 Scripts OHLC/VWAP/ATR):</b>\n• <b>MIDCPNIFTY:</b> <code>215.45 pts</code> (16.78× ATR) तेजी (Bullish) | VWAP अंतर: <code>9.96× ATR</code>\n• <b>BANKNIFTY:</b> <code>808.0 pts</code> (15.64× ATR) तेजी (Bullish) | VWAP अंतर: <code>3.29× ATR</code>\n• <b>NIFTY:</b> <code>276.3 pts</code> (15.12× ATR) तेजी (Bullish) | VWAP अंतर: <code>0.21× ATR</code>\n\n2️⃣ <b>कालचे पॅरामीटर ट्यूनिंग (<code>strategy_params.json</code>):</b>\n• Gear: <code>G1</code> | Index Fuel: <code>48.0</code> | MCX Evening Fuel: <code>44.0</code>\n• धडा: <i>SHIELD TRIGGERED -> Gear 1->1 | Risk & Fuel tightened (Day ₹-4387)</i>\n\n3️⃣ <b>कोड सुधारणा शिफारस (Code Desk Recommendation):</b>\n• <code>live_engine.py</code> मधील <b>Gann/VWAP Base Guard (<code>&lt;= 2.5 × ATR</code>)</b> आणि <b>SILVER Anti-Trap (<code>2.60 × ATR</code>)</b> पुढील २०–३० ट्रेड्ससाठी स्थिर ठेवा जेणेकरून अचूक Win Rate मोजता येईल."
 }
