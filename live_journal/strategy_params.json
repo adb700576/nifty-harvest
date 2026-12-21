@@ -1,6 +1,6 @@
 {
-  "brain_version": "v2026.12.18.2316",
-  "target_session_date": "2026-12-21",
+  "brain_version": "v2026.12.21.2324",
+  "target_session_date": "2026-12-22",
   "is_expiry_day": false,
   "driver_gear": 1,
   "capital_per_trade": 25000.0,
@@ -39,7 +39,7 @@
       "cooldown": true
     },
     "GOLD": {
-      "min_fuel": 50.0,
+      "min_fuel": 52.0,
       "cooldown": true
     },
     "NATURALGAS": {
@@ -75,7 +75,7 @@
       "cooldown": false
     }
   },
-  "last_lesson": "SHIELD TRIGGERED -> Gear 1->1 | Risk & Fuel tightened (Day \u20b9-4387)",
+  "last_lesson": "SHIELD TRIGGERED -> Gear 1->1 | Risk & Fuel tightened (Day \u20b9-4551) | GOLD Cooldown (Fuel 52.0+)",
   "sl_buffer_mult": 0.12,
   "last_tuned": "2026-11-21 16:52 IST",
   "event_mode": false,
