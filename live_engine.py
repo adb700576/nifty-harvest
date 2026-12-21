@@ -1155,29 +1155,58 @@ class IntradayV3Engine:
         with self.dashboard_lock:
             self.dashboard_pulse = not self.dashboard_pulse
             if "CLOSED" in self.bot_status_text or "STOPPED" in self.bot_status_text:
-                status_header = f"🔴 <b>{self.bot_status_text}</b>"
+                dot = "🔴"
             else:
                 dot = "🟢" if self.dashboard_pulse else "⚪"
-                status_header = f"{dot} <b>BOT LIVE</b>"
 
             mode_prefix = "PAPER" if PAPER_MODE else "LIVE"
             fo_closed = [t for t in self.closed_trades if t.get("symbol") in INDICES]
             realized = round(sum(float(t["pnl"]) for t in fo_closed), 2)
             wins = sum(1 for x in fo_closed if float(x["pnl"]) > 0)
-            wr = int(round((wins / len(fo_closed)) * 100.0)) if fo_closed else 0
+
+            # --- चालू ट्रेड्स (Running Positions) गोळा करा ---
+            open_lines = []
+            # 1) MCX 12-Bit Open Positions
+            if self.mcx_12bit is not None:
+                mcx_pos = getattr(self.mcx_12bit, "active_positions", {}) or {}
+                if isinstance(mcx_pos, dict):
+                    for sym, p in mcx_pos.items():
+                        if not isinstance(p, dict):
+                            continue
+                        side = p.get("side", "")
+                        ep = _safe_float(p.get("entry_price") or p.get("entry_px"), 0.0)
+                        tno = p.get("trade_no", "")
+                        open_lines.append(f"• <b>#{tno} {sym}</b> {side} @ <code>₹{ep:,.2f}</code> (MCX)")
+
+            # 2) Index 32-Bit Open Positions
+            if self.bitmask_32 is not None:
+                idx_pos = getattr(self.bitmask_32, "active_positions", {}) or {}
+                if isinstance(idx_pos, dict):
+                    for sym, p in idx_pos.items():
+                        if not isinstance(p, dict):
+                            continue
+                        side = p.get("side", "")
+                        ep = _safe_float(p.get("entry_price") or p.get("entry_px"), 0.0)
+                        tno = p.get("trade_no", "")
+                        open_lines.append(f"• <b>#{tno} {sym}</b> {side} @ <code>₹{ep:,.2f}</code> (32B)")
 
             lines = [
-                f"{status_header}  |  <code>{hhmm} IST</code>  |  <code>{mode_prefix} • {ENGINE_VERSION}</code>",
-                f"────────────────────────────",
-                f"💼 <b>Day Realized P&amp;L:</b> <b>₹{realized:+,.2f}</b> ({len(fo_closed)}T | {wr}% Win)",
-                f"🧬 <b>Index 32-Bit:</b> {'ACTIVE' if self.bitmask_32 else 'OFF'} (10:00 AM &amp; 13:00 PM)",
-                f"🛢️ <b>MCX 12-Bit:</b> {'ACTIVE' if self.mcx_12bit else 'OFF'} (09:15-22:00 | EOD 23:15)",
+                f"{dot} <b>{mode_prefix}</b> | <code>{hhmm} IST</code> | <b>Net: ₹{realized:+,.2f}</b> ({wins}/{len(fo_closed)}W)",
+                f"────────────────────────",
             ]
+
+            if open_lines:
+                lines.append("🟡 <b>RUNNING TRADES</b>")
+                lines.extend(open_lines)
+            else:
+                lines.append("🟡 <b>RUNNING:</b> <i>None</i>")
+
             if fo_closed:
-                lines.extend(["", "📒 <b>TODAY'S CLOSED TRADES</b>"])
+                lines.append("")
+                lines.append("📒 <b>CLOSED TODAY</b>")
                 for t in sorted(fo_closed, key=lambda x: x["trade_no"]):
                     icon = "✅" if float(t["pnl"]) >= 0 else "❌"
-                    lines.append(f"• <b>#{t['trade_no']} {t['symbol']}</b> <code>{t['contract']} {t['side']}</code> {icon} <b>₹{float(t['pnl']):+,.2f}</b> (<i>{t['exit_reason']}</i>)")
+                    lines.append(f"• #{t['trade_no']} <b>{t['symbol']}</b> {icon} <b>₹{float(t['pnl']):+,.2f}</b>")
 
             new_msg_id = upsert_telegram_dashboard("\n".join(lines), self.dashboard_msg_id)
             if new_msg_id and new_msg_id != self.dashboard_msg_id:
@@ -1245,9 +1274,16 @@ class IntradayV3Engine:
         self.dashboard_msg_id = load_saved_dashboard_id()
         self.start_heartbeat_thread()
 
+        last_snap_log_hhmm = ""
+
         while True:
             now_ist = datetime.now(IST)
             hhmm = now_ist.strftime("%H:%M")
+
+            # 10:00 AM आणि 13:00 PM स्नॅपशॉट तपासल्याचा स्पष्ट लॉग
+            if hhmm in ("09:59", "10:00", "10:01", "12:59", "13:00", "13:01") and hhmm != last_snap_log_hhmm:
+                last_snap_log_hhmm = hhmm
+                log.info(f"[SNAPSHOT CHECK] {hhmm} IST | Running Index 32-Bit Engine (Closed today: {len(self.closed_trades)})")
 
             if self.stop_requested:
                 self.shutdown_cleanly(now_ist, "SESSION HANDOVER" if is_scheduled_handover_window(now_ist) else "MANUAL STOP")
