@@ -1,9 +1,12 @@
 # ==============================================================================
-# MCX 12-BIT BALANCED SIDE-CAR ENGINE (DYNAMIC % SCALING - FUTURE PROOF)
+# MCX 12-BIT BALANCED SIDE-CAR ENGINE (DYNAMIC % SCALING + RESTART SAFE)
 # Strategy : 1 Best BUY + 1 Best SELL per Commodity (10 Rules Total)
 # Logic    : 8-Bit Technicals + PDH/PDL + Futures OI Buildup + Vol Surge + Pivot
 # Risk     : Dynamic % on Notional Value (SL -0.20% | C2C +0.15% -> 0 | TP +0.35%)
+# Safety   : Persistent JSON State + Duplicate Symbol Lock + 60m Post-Exit Cooldown
 # ==============================================================================
+import os
+import json
 import math
 import logging
 from datetime import datetime
@@ -15,6 +18,9 @@ log = logging.getLogger("MCX_12BIT_SIDECAR")
 MCX_ENTRY_START = "09:15"
 MCX_ENTRY_END   = "22:00"
 MCX_EOD_EXIT    = "23:15"
+
+STATE_FILE      = "live_journal/mcx_12bit_state.json"
+COOLDOWN_SEC    = 3600     # 60 minutes cooldown after closing a trade on same symbol
 
 # Dynamic % Risk Management (Auto-scales for GOLD, CRUDEOIL, SILVER, COPPER, NG)
 SL_PCT          = 0.0020   # -0.20% Stop Loss
@@ -64,7 +70,46 @@ class MCX12BitEngine:
         self.active_positions = {}      # key: f"{sym}__{side}__{ind_12}"
         self.traded_today = set()       # key: f"{date}_{sym}_{side}_{ind_12}"
         self.last_eval_bar_ts = {}      # key: sym -> last closed 15m bar ts
+        self.last_exit_ts = {}          # key: sym -> epoch timestamp of last exit
         self.last_date_str = ""
+        self._load_state()
+
+    def _save_state(self):
+        try:
+            os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+            payload = {
+                "last_date_str": self.last_date_str,
+                "active_positions": self.active_positions,
+                "traded_today": list(self.traded_today),
+                "last_eval_bar_ts": self.last_eval_bar_ts,
+                "last_exit_ts": self.last_exit_ts,
+            }
+            tmp_path = STATE_FILE + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp_path, STATE_FILE)
+        except Exception as e:
+            log.warning(f"[MCX 12B STATE] Save warning: {e}")
+
+    def _load_state(self):
+        if not os.path.isfile(STATE_FILE):
+            return
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+            self.last_date_str = str(data.get("last_date_str", ""))
+            self.active_positions = data.get("active_positions", {}) or {}
+            self.traded_today = set(data.get("traded_today", []) or [])
+            self.last_eval_bar_ts = data.get("last_eval_bar_ts", {}) or {}
+            self.last_exit_ts = data.get("last_exit_ts", {}) or {}
+            log.info(
+                f"[MCX 12B STATE LOADED] Active: {len(self.active_positions)} | "
+                f"TradedToday: {len(self.traded_today)} | Date: {self.last_date_str}"
+            )
+        except Exception as e:
+            log.warning(f"[MCX 12B STATE] Load warning: {e}")
 
     def _reset_if_new_day(self, now_ist: datetime):
         d_str = now_ist.strftime("%Y-%m-%d")
@@ -72,6 +117,8 @@ class MCX12BitEngine:
             self.last_date_str = d_str
             self.traded_today.clear()
             self.last_eval_bar_ts.clear()
+            self.last_exit_ts.clear()
+            self._save_state()
 
     @staticmethod
     def compute_dynamic_levels(entry_price: float, pnl_units: float):
@@ -225,6 +272,9 @@ class MCX12BitEngine:
 
             fill_exit = float(res["fill_price"])
             self.active_positions.pop(pos_key, None)
+            self.last_exit_ts[pos["symbol"]] = now_ist.timestamp()
+            self._save_state()
+
             pts_f = round((fill_exit - pos["entry_price"]) if is_buy else (pos["entry_price"] - fill_exit), 2)
             gross = round(pts_f * mult, 2)
             buy_px = pos["entry_price"] if is_buy else fill_exit
@@ -272,7 +322,17 @@ class MCX12BitEngine:
             return
 
         today_str = now_ist.strftime("%Y-%m-%d")
+        now_ts = now_ist.timestamp()
+        active_symbols = {p.get("symbol") for p in self.active_positions.values()}
+
         for sym, rule_cfg in MCX_12BIT_RULES.items():
+            # 1) एकाच सिंबॉलवर आधीच पोझिशन सुरू असेल तर नवीन एन्ट्री ब्लॉक करा
+            if sym in active_symbols:
+                continue
+            # 2) ट्रेड बंद झाल्यावर 60 मिनिटांचा कूलडाऊन
+            if (now_ts - float(self.last_exit_ts.get(sym, 0.0))) < COOLDOWN_SEC:
+                continue
+
             cfg = indices_cfg.get(sym)
             if not cfg or not cfg.get("spot_key"):
                 continue
@@ -301,6 +361,7 @@ class MCX12BitEngine:
             if self.last_eval_bar_ts.get(sym) == bar_ts:
                 continue
             self.last_eval_bar_ts[sym] = bar_ts
+            self._save_state()
 
             ind_12 = str(closed_bar["ind_12"])
             atr_exp = bool(closed_bar["atr_exp"])
@@ -347,9 +408,11 @@ class MCX12BitEngine:
                     "trail_step_inr": trail_step_inr,
                     "entry_time": now_ist.strftime("%H:%M:%S"),
                 }
+                self._save_state()
                 notify_fn(
                     f"\n🛢️ <b>MCX 12-BIT ENTRY #{t_no} • {sym}</b>\n"
                     f"📌 <b>Contract:</b> <code>{tsym} {side}</code> @ <b>₹{fill:.2f}</b> (<code>1 Lot = {qty}</code>)\n"
                     f"🔢 <b>12-Bit:</b> <code>{ind_12}</code> | <b>ATR_Exp:</b> <code>{atr_exp}</code>\n"
                     f"🛡️ <b>SL ({SL_PCT*100:.2f}%):</b> ₹{sl_inr:,.0f} | <b>C2C ({C2C_PCT*100:.2f}%):</b> +₹{c2c_trigger_inr:,.0f} → ₹0 | <b>TP ({TP_PCT*100:.2f}%):</b> +₹{tp_inr:,.0f}"
                 )
+                break
