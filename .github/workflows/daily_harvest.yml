@@ -4,17 +4,19 @@ on:
   schedule:
     # Session 1: 08:45 AM IST -> Runs till ~12:05 PM IST (32-Bit Shift 1 + MCX W1)
     - cron: '15 3 * * 1-5'
-    # Session 2: 12:35 PM IST -> Runs till ~15:55 PM IST (32-Bit Shift 2 + MCX W2)
-    - cron: '5 7 * * 1-5'
-    # Session 3: 04:50 PM IST -> Runs till ~20:10 PM IST (MCX W3 Part 1)
-    - cron: '20 11 * * 1-5'
-    # Session 4: 08:15 PM IST -> Runs till ~23:35 PM IST (MCX W3 Part 2 + EOD 23:15 + Nightly Report)
-    - cron: '45 14 * * 1-5'
+    # Session 2: 12:00 PM IST -> जुने बंद होण्यापूर्वी 5 मिनिटे आधी सुरू! (32-Bit Shift 2 + MCX W2)
+    - cron: '30 6 * * 1-5'
+    # Session 3: 03:15 PM IST -> जुने बंद होण्यापूर्वी सुरू! (MCX W3 Part 1)
+    - cron: '45 9 * * 1-5'
+    # Session 4: 06:30 PM IST -> जुने बंद होण्यापूर्वी सुरू! (MCX W3 Part 2 + EOD 23:15 + Nightly Report)
+    - cron: '0 13 * * 1-5'
+    # Session 5 (Extra Safety): 09:45 PM IST -> EOD 23:15 व Nightly Report साठी खात्रीशीर सेशन
+    - cron: '15 16 * * 1-5'
   workflow_dispatch:
 
 concurrency:
   group: v3-trading-engine-singleton
-  cancel-in-progress: true   # नवीन सेशन आल्यास जुना अडकलेला रन आपोआप थांबेल (Pending रांग लागणार नाही)
+  cancel-in-progress: true   # नवीन सेशन आल्यास जुना रन आपोआप थांबेल (झिरो गॅप!)
 
 permissions:
   contents: write
@@ -22,7 +24,7 @@ permissions:
 jobs:
   harvest:
     runs-on: ubuntu-latest
-    timeout-minutes: 200     # कमाल 3 तास 20 मिनिटे (पुढच्या सेशनपूर्वी सुरक्षितरीत्या बंद होईल)
+    timeout-minutes: 200     # कमाल 3 तास 20 मिनिटे
     steps:
       - name: Check Market Hours Gate (Block 23:56 - 08:25 IST Sleep Window)
         id: time_gate
