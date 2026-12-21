@@ -6,9 +6,9 @@
     "BANKNIFTY": "2026-12-21"
   },
   "s2_triggered_dates": {
-    "NIFTY": "2026-12-18",
-    "SENSEX": "2026-12-18",
-    "BANKNIFTY": "2026-12-18"
+    "NIFTY": "2026-12-21",
+    "SENSEX": "2026-12-21",
+    "BANKNIFTY": "2026-12-21"
   },
   "active_baskets": {},
   "closed_today": [
