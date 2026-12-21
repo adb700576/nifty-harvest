@@ -1,29 +1,6 @@
 {
   "last_date_str": "2026-12-21",
-  "active_positions": {
-    "CRUDEOIL__SELL__100110001111": {
-      "trade_no": 5,
-      "symbol": "CRUDEOIL",
-      "contract": "CRUDEOILM FUT 19 JAN 27",
-      "instrument_key": "MCX_FO|580378",
-      "side": "SELL",
-      "ind_12": "100110001111",
-      "qty": 10,
-      "pnl_units": 10,
-      "tick_size": 1.0,
-      "entry_price": 7609.0,
-      "last_ltp": 7592.0,
-      "est_charges": 83.89,
-      "peak_pnl": 166.11,
-      "trail_sl": 0.0,
-      "sl_inr": -152.18,
-      "tp_inr": 266.31,
-      "c2c_trigger_inr": 114.14,
-      "trail_start_inr": 190.22,
-      "trail_step_inr": 100.0,
-      "entry_time": "19:46:20"
-    }
-  },
+  "active_positions": {},
   "traded_today": [
     "2026-12-21_CRUDEOIL_SELL_100110001111",
     "2026-12-21_GOLD_SELL_001011110000"
@@ -36,6 +13,7 @@
     "SILVER": "2026-12-21 20:00:00+05:30"
   },
   "last_exit_ts": {
-    "GOLD": 1797858379.569325
+    "GOLD": 1797858379.569325,
+    "CRUDEOIL": 1797865254.039651
   }
 }
