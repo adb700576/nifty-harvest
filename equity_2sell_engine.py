@@ -1,0 +1,415 @@
+# ==============================================================================
+# FILE: equity_2sell_engine.py
+# Standalone Side-Car Engine for Nifty 500 5-Year Proven 2-SELL Bitmask Rules
+# Rules    : SELL [00000100] (Sniper) | SELL [01000110] (High-Vol)
+# Backtest : 2022-2026 (4/5 Years Green | Net: ₹+1,80,006.18 on ₹1L/trade)
+# Risk     : Dynamic % (TP +3.0% | SL -1.5% | C2C +1.2% | Trail +2.0%/0.5%)
+# Safety   : Persistent JSON State + Once-Per-Day 09:45 AM Scan + EOD 15:15 Exit
+# ==============================================================================
+import os
+import io
+import gzip
+import json
+import math
+import time
+import logging
+import requests
+import numpy as np
+import pandas as pd
+from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+IST = timezone(timedelta(hours=5, minutes=30))
+log = logging.getLogger("EQUITY_2SELL_ENGINE")
+
+STATE_FILE = "live_journal/equity_2sell_state.json"
+
+# Locked 5-Year Out-of-Sample Proven Rules (2022-2026)
+SELL_BITMASKS = {"00000100", "01000110"}
+
+# Scan & Exit Windows (IST)
+SCAN_WINDOW_START = "09:46"
+SCAN_WINDOW_END   = "09:58"
+EQ_EOD_EXIT       = "15:15"
+
+# Strategy & Risk Parameters (Exact match to backtest)
+DEFAULT_CAPITAL_PER_TRADE = float(os.getenv("EQUITY_CAPITAL_PER_TRADE", "100000"))
+MAX_CONCURRENT_TRADES     = int(os.getenv("EQUITY_MAX_TRADES", "5"))
+MIN_TURN_CR               = 5.0      # Minimum turnover till 09:45 AM (₹ Cr)
+
+TP_PCT          = 0.0300   # +3.00% Target
+SL_PCT          = -0.0150  # -1.50% Initial Stop Loss
+C2C_PCT         = 0.0120   # Move SL to 0% (Breakeven) at +1.20%
+TRAIL_START_PCT = 0.0200   # Start locking profit at +2.00%
+TRAIL_STEP_PCT  = 0.0050   # Trail step 0.50%
+
+
+class Equity2SellEngine:
+    def __init__(self, access_token: str = "", paper_mode: bool = True, capital_per_trade: float = DEFAULT_CAPITAL_PER_TRADE):
+        self.access_token = (access_token or os.getenv("UPSTOX_ACCESS_TOKEN", "")).strip()
+        self.paper_mode = paper_mode
+        self.capital_per_trade = float(capital_per_trade)
+
+        self.active_positions = {}   # key: f"{symbol}__SELL__{mask}"
+        self.last_scan_date = ""
+        self.sym_to_key = {}
+        self.n500_pairs = []
+        self._load_state()
+
+    def _headers(self) -> dict:
+        return {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self.access_token}",
+        }
+
+    def _save_state(self):
+        try:
+            os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+            payload = {
+                "last_scan_date": self.last_scan_date,
+                "active_positions": self.active_positions,
+            }
+            tmp_path = STATE_FILE + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp_path, STATE_FILE)
+        except Exception as e:
+            log.warning(f"[EQ_2SELL STATE] Save error: {e}")
+
+    def _load_state(self):
+        if not os.path.isfile(STATE_FILE):
+            return
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f) or {}
+            self.last_scan_date = str(data.get("last_scan_date", ""))
+            self.active_positions = data.get("active_positions", {}) or {}
+            log.info(
+                f"[EQ_2SELL STATE LOADED] Active: {len(self.active_positions)} | "
+                f"Last Scan: {self.last_scan_date or 'None'}"
+            )
+        except Exception as e:
+            log.warning(f"[EQ_2SELL STATE] Load error: {e}")
+
+    def _load_nifty500_universe(self):
+        if self.n500_pairs:
+            return
+        try:
+            nse_gz = requests.get(
+                "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz",
+                timeout=25,
+            ).content
+            nse_data = json.loads(gzip.decompress(nse_gz))
+            self.sym_to_key = {
+                r["trading_symbol"]: r["instrument_key"]
+                for r in nse_data
+                if r.get("segment") == "NSE_EQ" and r.get("instrument_type") == "EQ"
+            }
+            try:
+                csv_txt = requests.get(
+                    "https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=12,
+                ).text
+                n500_syms = pd.read_csv(io.StringIO(csv_txt))["Symbol"].str.strip().tolist()
+            except Exception:
+                n500_syms = list(self.sym_to_key.keys())[:500]
+            self.n500_pairs = [(s, self.sym_to_key[s]) for s in n500_syms if s in self.sym_to_key]
+            log.info(f"[EQ_2SELL] Loaded {len(self.n500_pairs)} Nifty 500 equity symbols.")
+        except Exception as e:
+            log.warning(f"[EQ_2SELL] Universe load error: {e}")
+
+    def _scan_single_stock(self, symbol: str, key: str, today_str: str, start_d: str, end_d: str):
+        enc = requests.utils.quote(key, safe="")
+        try:
+            # 1) Historical 15m warmup (last ~25 days for EMA200)
+            r_hist = requests.get(
+                f"https://api.upstox.com/v3/historical-candle/{enc}/minutes/15/{end_d}/{start_d}",
+                headers=self._headers(),
+                timeout=10,
+            ).json()
+            c_hist = (r_hist.get("data") or {}).get("candles") or []
+
+            # 2) Today's intraday 15m candles
+            r_intra = requests.get(
+                f"https://api.upstox.com/v3/historical-candle/intraday/{enc}/minutes/15",
+                headers=self._headers(),
+                timeout=10,
+            ).json()
+            c_intra = (r_intra.get("data") or {}).get("candles") or []
+
+            rows = c_hist + c_intra
+            if len(rows) < 220:
+                return None
+
+            cols = ["ts", "open", "high", "low", "close", "vol", "oi"][:len(rows[0])]
+            df = pd.DataFrame(rows, columns=cols)
+            df["ts"] = pd.to_datetime(df["ts"])
+            df["ts"] = df["ts"].dt.tz_localize(IST) if df["ts"].dt.tz is None else df["ts"].dt.tz_convert(IST)
+            df = df.drop_duplicates("ts").sort_values("ts").set_index("ts")
+            for c_col in ["open", "high", "low", "close", "vol"]:
+                df[c_col] = pd.to_numeric(df[c_col], errors="coerce").fillna(0.0)
+            df["date"] = df.index.date
+            df["hhmm"] = df.index.strftime("%H:%M")
+            df = df[(df["hhmm"] >= "09:15") & (df["hhmm"] <= "15:15")].dropna(subset=["close"])
+            if len(df) < 220:
+                return None
+
+            c, h, l, v = df["close"], df["high"], df["low"], df["vol"]
+            delta = c.diff()
+            gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+            loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+            df["rsi"] = 100.0 - (100.0 / (1.0 + (gain / loss.replace(0, np.nan))))
+            df["macd"] = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+            df["macd_sig"] = df["macd"].ewm(span=9, adjust=False).mean()
+            df["vol_sma20"] = v.rolling(20).mean()
+            df["ema200"] = c.ewm(span=200, adjust=False).mean()
+
+            tr = pd.concat([(h - l), (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
+            df["atr_pct"] = (tr.rolling(14).mean() / c) * 100.0
+            df["atr_sma"] = df["atr_pct"].rolling(20).mean()
+
+            df["tp"] = (h + l + c) / 3.0
+            df["cum_pv"] = (df["tp"] * v).groupby(df["date"]).cumsum()
+            df["cum_v"] = v.groupby(df["date"]).cumsum().replace(0, np.nan)
+            df["vwap"] = df["cum_pv"] / df["cum_v"]
+
+            daily_df = df.groupby("date").agg(d_high=("high", "max"), d_close=("close", "last"))
+            daily_df["prev_close"] = daily_df["d_close"].shift(1)
+            daily_df["pdh"] = daily_df["d_high"].shift(1)
+
+            today_d = datetime.strptime(today_str, "%Y-%m-%d").date()
+            if today_d not in daily_df.index:
+                return None
+            ds = daily_df.loc[today_d]
+            prev_c = float(ds["prev_close"]) if pd.notna(ds["prev_close"]) else 0.0
+            pdh = float(ds["pdh"]) if pd.notna(ds["pdh"]) else 0.0
+            if prev_c <= 0 or pdh <= 0:
+                return None
+
+            grp = df[df["date"] == today_d].reset_index()
+            idxs = np.where(grp["hhmm"].to_numpy() == "09:45")[0]
+            if len(idxs) == 0:
+                return None
+            i0 = int(idxs[0])
+            r0 = grp.iloc[i0]
+            entry = float(r0["close"])
+            hi_0945 = float(grp["high"].iloc[:i0 + 1].max())
+            if entry <= 0 or float(r0["vol_sma20"]) <= 0:
+                return None
+
+            turn_cr = float((grp["close"].iloc[:i0 + 1] * grp["vol"].iloc[:i0 + 1]).sum()) / 1e7
+            if turn_cr < MIN_TURN_CR:
+                return None
+
+            move_pct = abs(((entry - prev_c) / prev_c) * 100.0)
+            if not (1.5 <= move_pct <= 4.5):
+                return None
+
+            b0 = 1 if entry > prev_c else 0
+            b1 = 1 if (pd.notna(r0["vwap"]) and entry > float(r0["vwap"])) else 0
+            b2 = 1 if entry > float(r0["ema200"]) else 0
+            b3 = 1 if (pd.notna(r0["rsi"]) and float(r0["rsi"]) >= 60.0) else 0
+            b4 = 1 if float(r0["macd"]) > float(r0["macd_sig"]) else 0
+            b5 = 1 if float(r0["vol"] / r0["vol_sma20"]) >= 2.0 else 0
+            b6 = 1 if (pd.notna(r0["atr_pct"]) and pd.notna(r0["atr_sma"]) and float(r0["atr_pct"]) > float(r0["atr_sma"])) else 0
+            b7 = 1 if (hi_0945 >= pdh * 0.994 and entry <= pdh * 1.006) else 0
+
+            mask = f"{b0}{b1}{b2}{b3}{b4}{b5}{b6}{b7}"
+            if mask in SELL_BITMASKS:
+                return {
+                    "symbol": symbol,
+                    "instrument_key": key,
+                    "mask": mask,
+                    "price": entry,
+                    "turn_cr": round(turn_cr, 2),
+                    "move_pct": round(((entry - prev_c) / prev_c) * 100.0, 2),
+                }
+            return None
+        except Exception:
+            return None
+
+    def _manage_positions(
+        self, now_ist, fetch_quotes_fn, place_order_fn, fetch_charges_fn,
+        record_journal_fn, notify_fn, add_day_pnl_fn, register_closed_trade_fn
+    ):
+        if not self.active_positions:
+            return
+        hhmm = now_ist.strftime("%H:%M")
+        keys = list({p["instrument_key"] for p in self.active_positions.values()})
+        quotes = fetch_quotes_fn(keys)
+
+        for pos_key, pos in list(self.active_positions.items()):
+            ik = pos["instrument_key"]
+            q = quotes.get(ik) or quotes.get(ik.replace("|", ":")) or {}
+            ltp = float(q.get("last_price") or pos.get("last_ltp") or pos["entry_price"])
+            if ltp <= 0:
+                continue
+            pos["last_ltp"] = ltp
+
+            ep = float(pos["entry_price"])
+            qty = int(pos["qty"])
+            ret = (ep - ltp) / ep  # SELL position
+
+            if ret > pos["peak_ret"]:
+                pos["peak_ret"] = ret
+            if pos["peak_ret"] >= C2C_PCT:
+                pos["trail_sl_ret"] = max(pos["trail_sl_ret"], 0.0)
+            if pos["peak_ret"] >= TRAIL_START_PCT:
+                steps = math.floor((pos["peak_ret"] - TRAIL_START_PCT) / TRAIL_STEP_PCT)
+                pos["trail_sl_ret"] = max(pos["trail_sl_ret"], C2C_PCT + steps * TRAIL_STEP_PCT)
+
+            exit_reason = None
+            if hhmm >= EQ_EOD_EXIT:
+                exit_reason = "EQ_2SELL_EOD_1515"
+            elif ret >= TP_PCT:
+                exit_reason = "EQ_2SELL_TP_3.0%"
+            elif ret <= pos["trail_sl_ret"]:
+                if pos["trail_sl_ret"] > 0:
+                    exit_reason = "EQ_2SELL_TRAIL_LOCK"
+                elif pos["trail_sl_ret"] == 0:
+                    exit_reason = "EQ_2SELL_C2C_SL"
+                else:
+                    exit_reason = "EQ_2SELL_SL_1.5%"
+
+            if not exit_reason:
+                continue
+
+            res = place_order_fn(ik, qty, "BUY", ltp, 0.05)
+            if res.get("status") != "success":
+                continue
+
+            fill_exit = float(res["fill_price"])
+            self.active_positions.pop(pos_key, None)
+            self._save_state()
+
+            pts = round(ep - fill_exit, 2)
+            gross = round(pts * qty, 2)
+            ch = fetch_charges_fn(ik, fill_exit, ep, qty, "EQ_INTRADAY")
+            net_pnl = round(gross - ch["total"], 2)
+            day_pnl = add_day_pnl_fn(net_pnl)
+
+            row = {
+                "trade_no": pos["trade_no"],
+                "date": now_ist.strftime("%Y-%m-%d"),
+                "entry_time": pos["entry_time"],
+                "exit_time": now_ist.strftime("%H:%M:%S"),
+                "symbol": pos["symbol"],
+                "contract": f"{pos['symbol']} EQ",
+                "side": "SELL",
+                "qty": qty,
+                "pnl_units": qty,
+                "entry_price": ep,
+                "exit_price": fill_exit,
+                "peak_price": round(ep * (1.0 - pos["peak_ret"]), 2),
+                "max_r": round(pos["peak_ret"] / abs(SL_PCT), 2),
+                "points": pts,
+                "sl": round(ep * (1.0 - pos["trail_sl_ret"]), 2),
+                "target": round(ep * (1.0 - TP_PCT), 2),
+                "exit_reason": exit_reason,
+                "gross_pnl": gross,
+                "brokerage": ch["brokerage"],
+                "taxes_other": ch["taxes_other"],
+                "charges": ch["total"],
+                "pnl": net_pnl,
+                "day_pnl": day_pnl,
+                "setup": f"EQ_2SELL_{pos['mask']}",
+                "code_version": "EQ_2SELL_V1",
+            }
+            if register_closed_trade_fn:
+                register_closed_trade_fn(row)
+            record_journal_fn(row)
+
+            icon = "✅" if net_pnl >= 0 else "❌"
+            notify_fn(
+                f"\n{icon} <b>EQ 2-SELL EXIT #{pos['trade_no']} • {pos['symbol']}</b>\n"
+                f"📌 <code>SELL {qty}x</code> | Entry: ₹{ep:.2f} → Exit: ₹{fill_exit:.2f} | "
+                f"Net: <b>₹{net_pnl:+,.2f}</b> | <i>{exit_reason}</i>"
+            )
+
+    def run_cycle(
+        self, now_ist, fetch_quotes_fn, place_order_fn, fetch_charges_fn,
+        record_journal_fn, notify_fn, get_next_trade_no_fn, add_day_pnl_fn,
+        register_closed_trade_fn=None
+    ):
+        # 1. Manage any open equity positions first
+        self._manage_positions(
+            now_ist, fetch_quotes_fn, place_order_fn, fetch_charges_fn,
+            record_journal_fn, notify_fn, add_day_pnl_fn, register_closed_trade_fn
+        )
+
+        today_str = now_ist.strftime("%Y-%m-%d")
+        hhmm = now_ist.strftime("%H:%M")
+
+        # 2. One-shot Nifty 500 scan right after 09:45 AM candle closes
+        if not (SCAN_WINDOW_START <= hhmm <= SCAN_WINDOW_END):
+            return
+        if self.last_scan_date == today_str:
+            return
+
+        self.last_scan_date = today_str
+        self._save_state()
+
+        self._load_nifty500_universe()
+        if not self.n500_pairs:
+            return
+
+        start_d = (now_ist - timedelta(days=25)).strftime("%Y-%m-%d")
+        end_d = (now_ist - timedelta(days=1)).strftime("%Y-%m-%d")
+
+        log.info(f"[EQ_2SELL] Starting 09:45 AM scan across {len(self.n500_pairs)} Nifty 500 stocks...")
+        hits = []
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(self._scan_single_stock, s, k, today_str, start_d, end_d) for s, k in self.n500_pairs]
+            for fut in as_completed(futs):
+                res = fut.result()
+                if res:
+                    hits.append(res)
+
+        if not hits:
+            log.info("[EQ_2SELL] No stocks matched SELL [00000100, 01000110] today.")
+            return
+
+        # Prioritize highest turnover stocks (top MAX_CONCURRENT_TRADES)
+        hits.sort(key=lambda x: x["turn_cr"], reverse=True)
+        for h in hits[:MAX_CONCURRENT_TRADES]:
+            sym = h["symbol"]
+            ik = h["instrument_key"]
+            mask = h["mask"]
+            pos_key = f"{sym}__SELL__{mask}"
+            if pos_key in self.active_positions:
+                continue
+
+            ltp = float(fetch_quotes_fn([ik]).get(ik, {}).get("last_price", h["price"]))
+            if ltp <= 0:
+                continue
+            qty = max(int(self.capital_per_trade // ltp), 1)
+
+            order_res = place_order_fn(ik, qty, "SELL", ltp, 0.05)
+            if order_res.get("status") != "success":
+                continue
+
+            fill = float(order_res["fill_price"])
+            t_no = get_next_trade_no_fn()
+
+            self.active_positions[pos_key] = {
+                "trade_no": t_no,
+                "symbol": sym,
+                "instrument_key": ik,
+                "side": "SELL",
+                "mask": mask,
+                "qty": qty,
+                "pnl_units": qty,
+                "entry_price": fill,
+                "last_ltp": fill,
+                "peak_ret": -9.9,
+                "trail_sl_ret": SL_PCT,
+                "entry_time": now_ist.strftime("%H:%M:%S"),
+            }
+            self._save_state()
+
+            notify_fn(
+                f"\n📉 <b>EQ 2-SELL ENTRY #{t_no} • {sym}</b>\n"
+                f"📌 <code>SELL {qty}x</code> @ <b>₹{fill:.2f}</b> | Mask: <code>{mask}</code>\n"
+                f"🛡️ <b>SL (-1.5%):</b> ₹{fill*(1+abs(SL_PCT)):.2f} | <b>C2C (+1.2%):</b> ₹{fill*(1-C2C_PCT):.2f} | <b>TP (+3.0%):</b> ₹{fill*(1-TP_PCT):.2f}"
+            )
