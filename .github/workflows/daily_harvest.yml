@@ -16,7 +16,7 @@ on:
 
 concurrency:
   group: v3-trading-engine-singleton
-  cancel-in-progress: true   # नवीन सेशन आल्यास जुना रन आपोआप थांबेल (झिरो गॅप!)
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -24,7 +24,7 @@ permissions:
 jobs:
   harvest:
     runs-on: ubuntu-latest
-    timeout-minutes: 200     # कमाल 3 तास 20 मिनिटे
+    timeout-minutes: 200
     steps:
       - name: Check Market Hours Gate (Block 23:56 - 08:25 IST Sleep Window)
         id: time_gate
@@ -74,34 +74,7 @@ jobs:
             echo "UPSTOX_ACCESS_TOKEN=$TOKEN_VAL" >> $GITHUB_ENV
           fi
 
-      - name: Send Morning Institutional Quant Homework Briefing
-        if: steps.time_gate.outputs.allow_run == 'true'
-        continue-on-error: true
-        env:
-          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_TOKEN || secrets.UPSTOX_ACCESS_TOKEN }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          GSHEET_WEBHOOK_URL: ${{ secrets.GSHEET_WEBHOOK_URL }}
-          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: |
-          if [ -f ACCESS_TOKEN.txt ] && [ -s ACCESS_TOKEN.txt ]; then
-            FILE_TOKEN=$(cat ACCESS_TOKEN.txt | tr -d '\r\n ')
-            if [ -n "$FILE_TOKEN" ]; then
-              export UPSTOX_ACCESS_TOKEN="$FILE_TOKEN"
-            fi
-          fi
-          python -u -c "
-          from datetime import datetime, timezone, timedelta
-          import live_engine, ai_trading_agent
-          live_engine.restore_journal_from_google_sheet()
-          ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
-          if '08:25' <= ist.strftime('%H:%M') <= '09:30':
-              agent = ai_trading_agent.TickByTickAITradingAgent()
-              agent.generate_institutional_homework_briefing(send_morning_msg=True)
-          "
-
-      - name: Run V7 Bitmask Orchestrator (Index 32-Bit + MCX 12-Bit)
+      - name: Run V7.1 Triple Bitmask Orchestrator (Index 32-Bit + MCX 12-Bit + Equity 2-SELL)
         if: steps.time_gate.outputs.allow_run == 'true'
         env:
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_TOKEN || secrets.UPSTOX_ACCESS_TOKEN }}
@@ -122,7 +95,7 @@ jobs:
           fi
           python -u live_engine.py
 
-      - name: Run Nightly Vault Harvester, Brain Calibration & Journal Report (23:05-23:55 IST Only)
+      - name: Run Nightly Vault Harvester & Journal Report (23:05-23:55 IST Only)
         if: always() && steps.time_gate.outputs.allow_run == 'true'
         continue-on-error: true
         env:
@@ -131,9 +104,6 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GSHEET_WEBHOOK_URL: ${{ secrets.GSHEET_WEBHOOK_URL }}
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          CAPITAL_PER_TRADE: ${{ secrets.CAPITAL_PER_TRADE }}
-          MCX_CAPITAL_PER_TRADE: ${{ secrets.MCX_CAPITAL_PER_TRADE }}
           VAULT_DB_PATH: live_journal/nifty_vault.db
         run: |
           if [ -f ACCESS_TOKEN.txt ] && [ -s ACCESS_TOKEN.txt ]; then
@@ -143,7 +113,7 @@ jobs:
             fi
           fi
           python -u -c "
-          import os, json, subprocess
+          import os, subprocess
           from datetime import datetime, timezone, timedelta
           import live_engine
           live_engine.restore_journal_from_google_sheet()
@@ -152,13 +122,6 @@ jobs:
           if '23:05' <= hhmm <= '23:55':
               if os.path.isfile('harvester.py'):
                   subprocess.run(['python', '-u', 'harvester.py'], check=False)
-              if os.path.isfile('auto_tuner.py'):
-                  import auto_tuner
-                  vix_chg = float(json.load(open('live_journal/macro_context.json')).get('vix_chg_pct', 0.0)) if os.path.isfile('live_journal/macro_context.json') else 0.0
-                  exp_str = str(json.load(open('live_journal/strategy_params.json')).get('nearest_option_expiry', '')) if os.path.isfile('live_journal/strategy_params.json') else ''
-                  auto_tuner.run_nightly_calibration(nearest_option_expiry_str=exp_str, vix_change_pct=vix_chg)
-              if os.path.isfile('ai_trading_agent.py'):
-                  subprocess.run(['python', '-u', 'ai_trading_agent.py'], check=False)
               if os.path.isfile('generate_journal_analytics.py'):
                   subprocess.run(['python', '-u', 'generate_journal_analytics.py'], check=False)
           else:
@@ -172,10 +135,10 @@ jobs:
           name: live-trades-journal
           path: live_journal/
 
-      - name: Commit & Push Journal, Driver Gear & Self-Tuned Params (Exclude >100MB Vault DB)
+      - name: Commit & Push Journal & Engine State (Exclude >100MB Vault DB)
         if: always() && steps.time_gate.outputs.allow_run == 'true'
         run: |
-          git config --global user.name "AI_TRADING_AGENT"
+          git config --global user.name "V7_BITMASK_BOT"
           git config --global user.email "bot@nifty-harvest.local"
           rm -f live_journal/engine.lock live_journal/dashboard_state_classic.json live_journal/nifty_vault.db
           git checkout -- live_journal/nifty_vault.db 2>/dev/null || true
@@ -184,19 +147,15 @@ jobs:
           grep -qxF "*.db" .gitignore 2>/dev/null || echo "*.db" >> .gitignore
           set -euo pipefail
 
-          # Never stage credentials or generated access tokens.
           git add .gitignore live_journal/ *.py
 
           if ! git diff --cached --quiet; then
-            git commit -m "AI_TRADING_AGENT: update journal, driver gear & self-tuned params [skip ci]"
-
+            git commit -m "V7_BITMASK_BOT: update journal & state [skip ci]"
             BRANCH="${GITHUB_REF_NAME}"
             if [ -z "$BRANCH" ]; then
               echo "::error::GITHUB_REF_NAME is empty; refusing to push state."
               exit 1
             fi
-
-            # Prefer current session state on telemetry/journal conflicts during rebase.
             git pull --rebase -X ours origin "$BRANCH"
             git push origin "HEAD:$BRANCH"
             echo "Journal and strategy state successfully pushed to $BRANCH."
