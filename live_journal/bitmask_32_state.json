@@ -1,50 +1,43 @@
 {
-  "date": "2026-12-18",
+  "date": "2026-12-21",
   "s1_triggered_dates": {
-    "NIFTY": "2026-12-18",
-    "SENSEX": "2026-12-18",
-    "BANKNIFTY": "2026-12-18"
+    "NIFTY": "2026-12-21",
+    "SENSEX": "2026-12-21",
+    "BANKNIFTY": "2026-12-21"
   },
   "s2_triggered_dates": {
     "NIFTY": "2026-12-18",
     "SENSEX": "2026-12-18",
     "BANKNIFTY": "2026-12-18"
   },
-  "active_baskets": {
-    "SENSEX__SHIFT2_1PM__20261218": {
+  "active_baskets": {},
+  "closed_today": [
+    {
       "trade_no": 2,
-      "symbol": "SENSEX",
-      "shift": "SHIFT2_1PM",
-      "rule_tag": "R5_SELL_0010",
-      "strat_name": "Bull Put Spread",
-      "mask_32": "0000000100000000_1111000100000110",
-      "expiry": "2026-12-24",
-      "lots": 2,
-      "entry_date": "2026-12-18",
+      "date": "2026-12-21",
       "entry_time": "12:58:03",
-      "tick_size": 0.05,
-      "legs": [
-        {
-          "instrument_key": "BSE_FO|824353",
-          "strike": 83200,
-          "opt_type": "PE",
-          "tx_side": "BUY",
-          "qty": 40,
-          "entry_price": 310.0,
-          "last_ltp": 310.0
-        },
-        {
-          "instrument_key": "BSE_FO|826040",
-          "strike": 83500,
-          "opt_type": "PE",
-          "tx_side": "SELL",
-          "qty": 40,
-          "entry_price": 416.0,
-          "last_ltp": 416.0
-        }
-      ],
-      "last_net_mtm": 0.0
+      "exit_time": "09:30:08",
+      "symbol": "SENSEX",
+      "contract": "83200PE+83500PE",
+      "side": "Bull Put Spread",
+      "qty": 80,
+      "pnl_units": 80,
+      "entry_price": 726.0,
+      "exit_price": 939.55,
+      "peak_price": 939.55,
+      "max_r": 0.0,
+      "points": -39.55,
+      "sl": -3600.0,
+      "target": 3600.0,
+      "exit_reason": "32BIT_NEXTDAY_0930",
+      "gross_pnl": -1582.0,
+      "brokerage": 120.0,
+      "taxes_other": 75.33,
+      "charges": 195.33,
+      "pnl": -1777.33,
+      "day_pnl": -1777.33,
+      "setup": "32BIT_R5_SELL_0010",
+      "code_version": "32BIT_V4.3_DYN_PCT"
     }
-  },
-  "closed_today": []
+  ]
 }
