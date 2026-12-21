@@ -42,6 +42,12 @@ try:
 except ImportError:
     HAS_EQ_2SELL = False
 
+try:
+    from telegram_dashboard import render_v7_dashboard
+    HAS_TG_DASHBOARD = True
+except ImportError:
+    HAS_TG_DASHBOARD = False
+
 # ==============================================================================
 # 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (32B + MCX 12B + EQ 2S)
 # ==============================================================================
@@ -559,52 +565,6 @@ def save_dashboard_id(msg_id: int):
             json.dump({"date": today_str, "message_id": int(msg_id)}, f)
     except Exception:
         pass
-
-
-def _safe_telegram_html(text: str, max_len: int = 3950) -> str:
-    if len(text) <= max_len:
-        return text
-    lines = text.splitlines()
-    out, curr_len = [], 0
-    for ln in lines:
-        if curr_len + len(ln) + 1 > max_len - 50:
-            out.append("\n<i>... (see full list in CSV / Google Sheet) ...</i>")
-            break
-        out.append(ln)
-        curr_len += len(ln) + 1
-    return "\n".join(out)
-
-
-def upsert_telegram_dashboard(text: str, message_id: int = None) -> int:
-    if is_overnight_dead_hours(datetime.now(IST)) or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return message_id
-    safe_text = _safe_telegram_html(text)
-    if message_id:
-        edit_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText"
-        payload = {"chat_id": TELEGRAM_CHAT_ID, "message_id": message_id, "text": safe_text, "parse_mode": "HTML"}
-        try:
-            resp = requests.post(edit_url, json=payload, timeout=10).json()
-            desc = str(resp.get("description", "")).lower()
-            if resp.get("ok") or "message is not modified" in desc:
-                return message_id
-        except Exception:
-            return message_id
-
-    send_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": safe_text, "parse_mode": "HTML", "disable_notification": True}
-    try:
-        resp = requests.post(send_url, json=payload, timeout=10).json()
-        if resp.get("ok"):
-            new_id = resp["result"]["message_id"]
-            requests.post(
-                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/pinChatMessage",
-                json={"chat_id": TELEGRAM_CHAT_ID, "message_id": new_id, "disable_notification": True},
-                timeout=6,
-            )
-            return new_id
-    except Exception as e:
-        log.warning(f"Dashboard send error: {e}")
-    return message_id
 
 
 # ==============================================================================
@@ -1176,103 +1136,18 @@ class IntradayV3Engine:
                 cfg["step"] = opt_specs["step"]
 
     def render_live_dashboard(self, hhmm: str):
+        if not HAS_TG_DASHBOARD:
+            return
         with self.dashboard_lock:
-            self.dashboard_pulse = not self.dashboard_pulse
-            if "CLOSED" in self.bot_status_text or "STOPPED" in self.bot_status_text:
-                dot = "🔴"
-            else:
-                dot = "🟢" if self.dashboard_pulse else "⚪"
-
-            mode_prefix = "PAPER" if PAPER_MODE else "LIVE"
-            all_closed = list(self.closed_trades)
-            realized = round(sum(float(t["pnl"]) for t in all_closed), 2)
-            wins = sum(1 for x in all_closed if float(x["pnl"]) > 0)
-
-            open_lines = []
-            running_pnl_total = 0.0
-
-            def _calc_open_lines(engine_obj, tag: str):
-                nonlocal running_pnl_total
-                if engine_obj is None:
-                    return
-                pos_dict = getattr(engine_obj, "active_positions", None) or getattr(engine_obj, "active_baskets", {}) or {}
-                if not isinstance(pos_dict, dict):
-                    return
-                keys = [
-                    str(p.get("instrument_key") or p.get("token") or "")
-                    for p in pos_dict.values()
-                    if isinstance(p, dict) and (p.get("instrument_key") or p.get("token"))
-                ]
-                quotes = fetch_ltp_quote(keys) if keys else {}
-
-                for raw_key, p in pos_dict.items():
-                    if not isinstance(p, dict):
-                        continue
-                    sym = str(p.get("symbol") or raw_key.split("__")[0]).strip()
-                    tno = p.get("trade_no", "")
-
-                    # Multi-leg baskets (Index 32-Bit)
-                    if "legs" in p and isinstance(p["legs"], list):
-                        mtm = _safe_float(p.get("last_net_mtm"), 0.0)
-                        running_pnl_total = round(running_pnl_total + mtm, 2)
-                        p_icon = "🟢" if mtm >= 0 else "🔴"
-                        legs_s = "+".join(f"{l.get('strike')}{l.get('opt_type')}" for l in p["legs"])
-                        open_lines.append(
-                            f"• <b>#{tno} {sym}</b> <code>{legs_s}</code> | {p_icon} <b>₹{mtm:+,.0f}</b> ({tag})"
-                        )
-                        continue
-
-                    # Single-leg positions (MCX 12-Bit & Equity 2-SELL)
-                    side = str(p.get("side", "")).upper()
-                    ep = _safe_float(p.get("entry_price") or p.get("entry_px"), 0.0)
-                    units = _safe_float(p.get("pnl_units") or p.get("qty"), 1.0)
-                    ik = str(p.get("instrument_key") or p.get("token") or "")
-
-                    q = quotes.get(ik) or quotes.get(ik.replace("|", ":")) or {}
-                    ltp = _safe_float(q.get("last_price") or q.get("ltp") or p.get("last_ltp") or p.get("current_price"), 0.0)
-
-                    if ltp > 0 and ep > 0:
-                        diff = (ltp - ep) if side == "BUY" else (ep - ltp)
-                        upnl = round(diff * units, 2)
-                        running_pnl_total = round(running_pnl_total + upnl, 2)
-                        p_icon = "🟢" if upnl >= 0 else "🔴"
-                        open_lines.append(
-                            f"• <b>#{tno} {sym}</b> {side} @ <code>{ep:,.0f}</code> → <code>{ltp:,.0f}</code> | {p_icon} <b>₹{upnl:+,.0f}</b> ({tag})"
-                        )
-                    else:
-                        open_lines.append(
-                            f"• <b>#{tno} {sym}</b> {side} @ <code>₹{ep:,.2f}</code> ({tag})"
-                        )
-
-            _calc_open_lines(self.mcx_12bit, "MCX")
-            _calc_open_lines(self.bitmask_32, "32B")
-            _calc_open_lines(self.eq_2sell, "EQ")
-
-            net_total = round(realized + running_pnl_total, 2)
-            lines = [
-                f"{dot} <b>{mode_prefix}</b> | <code>{hhmm} IST</code> | <b>Realized: ₹{realized:+,.2f}</b> ({wins}/{len(all_closed)}W)",
-            ]
-            if open_lines:
-                lines.append(f"📊 <b>Running: ₹{running_pnl_total:+,.0f}</b> | <b>Total Net: ₹{net_total:+,.0f}</b>")
-            lines.append("────────────────────────")
-
-            if open_lines:
-                lines.append("🟡 <b>RUNNING TRADES</b>")
-                lines.extend(open_lines)
-            else:
-                lines.append("🟡 <b>RUNNING:</b> <i>None</i>")
-
-            if all_closed:
-                lines.append("")
-                lines.append("📒 <b>CLOSED TODAY</b>")
-                for t in sorted(all_closed, key=lambda x: x["trade_no"]):
-                    icon = "✅" if float(t["pnl"]) >= 0 else "❌"
-                    lines.append(f"• #{t['trade_no']} <b>{t['symbol']}</b> {icon} <b>₹{float(t['pnl']):+,.2f}</b>")
-
-            new_msg_id = upsert_telegram_dashboard("\n".join(lines), self.dashboard_msg_id)
-            if new_msg_id and new_msg_id != self.dashboard_msg_id:
-                self.dashboard_msg_id = new_msg_id
-                save_dashboard_id(new_msg_id)
+            render_v7_dashboard(
+                engine=self,
+                hhmm=hhmm,
+                fetch_quotes_fn=fetch_ltp_quote,
+                tg_token=TELEGRAM_BOT_TOKEN,
+                tg_chat_id=TELEGRAM_CHAT_ID,
+                engine_version=ENGINE_VERSION,
+                paper_mode=PAPER_MODE,
+            )
 
     def start_heartbeat_thread(self):
         def _pulse():
