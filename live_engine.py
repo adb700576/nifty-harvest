@@ -1164,36 +1164,59 @@ class IntradayV3Engine:
             realized = round(sum(float(t["pnl"]) for t in fo_closed), 2)
             wins = sum(1 for x in fo_closed if float(x["pnl"]) > 0)
 
-            # --- चालू ट्रेड्स (Running Positions) गोळा करा ---
             open_lines = []
-            # 1) MCX 12-Bit Open Positions
-            if self.mcx_12bit is not None:
-                mcx_pos = getattr(self.mcx_12bit, "active_positions", {}) or {}
-                if isinstance(mcx_pos, dict):
-                    for sym, p in mcx_pos.items():
-                        if not isinstance(p, dict):
-                            continue
-                        side = p.get("side", "")
-                        ep = _safe_float(p.get("entry_price") or p.get("entry_px"), 0.0)
-                        tno = p.get("trade_no", "")
-                        open_lines.append(f"• <b>#{tno} {sym}</b> {side} @ <code>₹{ep:,.2f}</code> (MCX)")
+            running_pnl_total = 0.0
 
-            # 2) Index 32-Bit Open Positions
-            if self.bitmask_32 is not None:
-                idx_pos = getattr(self.bitmask_32, "active_positions", {}) or {}
-                if isinstance(idx_pos, dict):
-                    for sym, p in idx_pos.items():
-                        if not isinstance(p, dict):
-                            continue
-                        side = p.get("side", "")
-                        ep = _safe_float(p.get("entry_price") or p.get("entry_px"), 0.0)
-                        tno = p.get("trade_no", "")
-                        open_lines.append(f"• <b>#{tno} {sym}</b> {side} @ <code>₹{ep:,.2f}</code> (32B)")
+            def _calc_open_lines(engine_obj, tag: str):
+                nonlocal running_pnl_total
+                if engine_obj is None:
+                    return
+                pos_dict = getattr(engine_obj, "active_positions", {}) or {}
+                if not isinstance(pos_dict, dict):
+                    return
+                keys = [
+                    str(p.get("instrument_key") or p.get("token") or "")
+                    for p in pos_dict.values()
+                    if isinstance(p, dict) and (p.get("instrument_key") or p.get("token"))
+                ]
+                quotes = fetch_ltp_quote(keys) if keys else {}
 
+                for raw_key, p in pos_dict.items():
+                    if not isinstance(p, dict):
+                        continue
+                    sym = str(p.get("symbol") or raw_key.split("__")[0]).strip()
+                    side = str(p.get("side", "")).upper()
+                    ep = _safe_float(p.get("entry_price") or p.get("entry_px"), 0.0)
+                    units = _safe_float(p.get("pnl_units") or p.get("qty"), 1.0)
+                    tno = p.get("trade_no", "")
+                    ik = str(p.get("instrument_key") or p.get("token") or "")
+
+                    q = quotes.get(ik) or quotes.get(ik.replace("|", ":")) or {}
+                    ltp = _safe_float(q.get("last_price") or q.get("ltp") or p.get("last_ltp") or p.get("current_price"), 0.0)
+
+                    if ltp > 0 and ep > 0:
+                        diff = (ltp - ep) if side == "BUY" else (ep - ltp)
+                        upnl = round(diff * units, 2)
+                        running_pnl_total = round(running_pnl_total + upnl, 2)
+                        p_icon = "🟢" if upnl >= 0 else "🔴"
+                        open_lines.append(
+                            f"• <b>#{tno} {sym}</b> {side} @ <code>{ep:,.0f}</code> → <code>{ltp:,.0f}</code> | {p_icon} <b>₹{upnl:+,.0f}</b> ({tag})"
+                        )
+                    else:
+                        open_lines.append(
+                            f"• <b>#{tno} {sym}</b> {side} @ <code>₹{ep:,.2f}</code> ({tag})"
+                        )
+
+            _calc_open_lines(self.mcx_12bit, "MCX")
+            _calc_open_lines(self.bitmask_32, "32B")
+
+            net_total = round(realized + running_pnl_total, 2)
             lines = [
-                f"{dot} <b>{mode_prefix}</b> | <code>{hhmm} IST</code> | <b>Net: ₹{realized:+,.2f}</b> ({wins}/{len(fo_closed)}W)",
-                f"────────────────────────",
+                f"{dot} <b>{mode_prefix}</b> | <code>{hhmm} IST</code> | <b>Realized: ₹{realized:+,.2f}</b> ({wins}/{len(fo_closed)}W)",
             ]
+            if open_lines:
+                lines.append(f"📊 <b>Running: ₹{running_pnl_total:+,.0f}</b> | <b>Total Net: ₹{net_total:+,.0f}</b>")
+            lines.append("────────────────────────")
 
             if open_lines:
                 lines.append("🟡 <b>RUNNING TRADES</b>")
