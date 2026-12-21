@@ -36,12 +36,18 @@ try:
 except ImportError:
     HAS_MCX_12BIT = False
 
+try:
+    from equity_2sell_engine import Equity2SellEngine
+    HAS_EQ_2SELL = True
+except ImportError:
+    HAS_EQ_2SELL = False
+
 # ==============================================================================
-# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (32-BIT + MCX 12-BIT)
+# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (32B + MCX 12B + EQ 2S)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
-ENGINE_VERSION = "V7.0_BITMASK_ONLY"
+ENGINE_VERSION = "V7.1_TRIPLE_BITMASK"
 GIT_COMMIT_SHA = os.getenv("GITHUB_SHA", "LOCAL")[:7]
 CODE_BUILD_TAG = f"{ENGINE_VERSION} ({GIT_COMMIT_SHA})"
 
@@ -606,6 +612,7 @@ def upsert_telegram_dashboard(text: str, message_id: int = None) -> int:
 # ==============================================================================
 def fetch_exact_trade_charges(instrument_key: str, buy_price: float, sell_price: float, qty: int, seg_type: str) -> dict:
     is_mcx = seg_type == "MCX_FUT"
+    is_eq = seg_type == "EQ_INTRADAY"
     if buy_price > 0 and sell_price > 0 and qty > 0:
         if HAS_UPSTOX_SDK:
             try:
@@ -659,6 +666,10 @@ def fetch_exact_trade_charges(instrument_key: str, buy_price: float, sell_price:
         stt_ctt = sell_val * 0.0001
         txn_charges = turnover * 0.000021
         stamp_duty = buy_val * 0.00002
+    elif is_eq:
+        stt_ctt = sell_val * 0.00025
+        txn_charges = turnover * 0.0000322
+        stamp_duty = buy_val * 0.00003
     else:
         stt_ctt = sell_val * 0.000625
         txn_charges = turnover * 0.0005
@@ -965,7 +976,13 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
         return {"status": "blocked", "message": "Unresolved broker order(s) exist.", "unresolved_order_ids": list(unresolved.keys())}
 
     is_mcx = instrument_key.startswith("MCX_FO")
-    buffer = (1.003 if side == "BUY" else 0.997) if is_mcx else (1.015 if side == "BUY" else 0.985)
+    is_eq = instrument_key.startswith("NSE_EQ")
+    if is_mcx:
+        buffer = 1.003 if side == "BUY" else 0.997
+    elif is_eq:
+        buffer = 1.005 if side == "BUY" else 0.995
+    else:
+        buffer = 1.015 if side == "BUY" else 0.985
     limit_price = round_to_tick(float(ltp) * buffer, tick_size)
 
     payload = {
@@ -1003,7 +1020,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED V7 ORCHESTRATOR (INDEX 32-BIT + MCX 12-BIT ONLY)
+# 6. UNIFIED V7.1 ORCHESTRATOR (INDEX 32-BIT + MCX 12-BIT + NIFTY 500 2-SELL)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1021,6 +1038,13 @@ class IntradayV3Engine:
             if HAS_BITMASK_32 else None
         )
         self.mcx_12bit = MCX12BitEngine(paper_mode=PAPER_MODE) if HAS_MCX_12BIT else None
+        self.eq_2sell = (
+            Equity2SellEngine(
+                access_token=UPSTOX_ACCESS_TOKEN,
+                paper_mode=PAPER_MODE,
+            )
+            if HAS_EQ_2SELL else None
+        )
 
         self.pos_lock = threading.Lock()
         self.closed_trades = []
@@ -1160,9 +1184,9 @@ class IntradayV3Engine:
                 dot = "🟢" if self.dashboard_pulse else "⚪"
 
             mode_prefix = "PAPER" if PAPER_MODE else "LIVE"
-            fo_closed = [t for t in self.closed_trades if t.get("symbol") in INDICES]
-            realized = round(sum(float(t["pnl"]) for t in fo_closed), 2)
-            wins = sum(1 for x in fo_closed if float(x["pnl"]) > 0)
+            all_closed = list(self.closed_trades)
+            realized = round(sum(float(t["pnl"]) for t in all_closed), 2)
+            wins = sum(1 for x in all_closed if float(x["pnl"]) > 0)
 
             open_lines = []
             running_pnl_total = 0.0
@@ -1171,7 +1195,6 @@ class IntradayV3Engine:
                 nonlocal running_pnl_total
                 if engine_obj is None:
                     return
-                # Supports both MCX (active_positions) and Index 32-Bit (active_baskets)
                 pos_dict = getattr(engine_obj, "active_positions", None) or getattr(engine_obj, "active_baskets", {}) or {}
                 if not isinstance(pos_dict, dict):
                     return
@@ -1188,7 +1211,7 @@ class IntradayV3Engine:
                     sym = str(p.get("symbol") or raw_key.split("__")[0]).strip()
                     tno = p.get("trade_no", "")
 
-                    # Handle multi-leg baskets (Index 32-Bit)
+                    # Multi-leg baskets (Index 32-Bit)
                     if "legs" in p and isinstance(p["legs"], list):
                         mtm = _safe_float(p.get("last_net_mtm"), 0.0)
                         running_pnl_total = round(running_pnl_total + mtm, 2)
@@ -1199,7 +1222,7 @@ class IntradayV3Engine:
                         )
                         continue
 
-                    # Handle single-leg positions (MCX 12-Bit)
+                    # Single-leg positions (MCX 12-Bit & Equity 2-SELL)
                     side = str(p.get("side", "")).upper()
                     ep = _safe_float(p.get("entry_price") or p.get("entry_px"), 0.0)
                     units = _safe_float(p.get("pnl_units") or p.get("qty"), 1.0)
@@ -1223,10 +1246,11 @@ class IntradayV3Engine:
 
             _calc_open_lines(self.mcx_12bit, "MCX")
             _calc_open_lines(self.bitmask_32, "32B")
+            _calc_open_lines(self.eq_2sell, "EQ")
 
             net_total = round(realized + running_pnl_total, 2)
             lines = [
-                f"{dot} <b>{mode_prefix}</b> | <code>{hhmm} IST</code> | <b>Realized: ₹{realized:+,.2f}</b> ({wins}/{len(fo_closed)}W)",
+                f"{dot} <b>{mode_prefix}</b> | <code>{hhmm} IST</code> | <b>Realized: ₹{realized:+,.2f}</b> ({wins}/{len(all_closed)}W)",
             ]
             if open_lines:
                 lines.append(f"📊 <b>Running: ₹{running_pnl_total:+,.0f}</b> | <b>Total Net: ₹{net_total:+,.0f}</b>")
@@ -1238,10 +1262,10 @@ class IntradayV3Engine:
             else:
                 lines.append("🟡 <b>RUNNING:</b> <i>None</i>")
 
-            if fo_closed:
+            if all_closed:
                 lines.append("")
                 lines.append("📒 <b>CLOSED TODAY</b>")
-                for t in sorted(fo_closed, key=lambda x: x["trade_no"]):
+                for t in sorted(all_closed, key=lambda x: x["trade_no"]):
                     icon = "✅" if float(t["pnl"]) >= 0 else "❌"
                     lines.append(f"• #{t['trade_no']} <b>{t['symbol']}</b> {icon} <b>₹{float(t['pnl']):+,.2f}</b>")
 
@@ -1306,7 +1330,8 @@ class IntradayV3Engine:
             f"────────────────────────────\n"
             f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
             f"🧬 <b>Index 32-Bit Engine:</b> <code>10:00 AM &amp; 13:00 PM IST</code>\n"
-            f"🛢️ <b>MCX 12-Bit Engine:</b> <code>09:15-22:00 IST (EOD 23:15)</code>"
+            f"🛢️ <b>MCX 12-Bit Engine:</b> <code>09:15-22:00 IST (EOD 23:15)</code>\n"
+            f"📉 <b>Equity 2-SELL Engine:</b> <code>09:46-09:58 Scan (EOD 15:15)</code>"
         )
         self.dashboard_msg_id = load_saved_dashboard_id()
         self.start_heartbeat_thread()
@@ -1371,6 +1396,23 @@ class IntradayV3Engine:
                     )
                 except Exception as m12_err:
                     log.warning(f"[MCX 12-BIT ENGINE] Cycle warning: {m12_err}")
+
+            # 3. Nifty 500 2-SELL Equity Side-Car Engine (09:46-09:58 Scan | EOD 15:15)
+            if self.eq_2sell is not None and self.session_sched.get("nse_open", True):
+                try:
+                    self.eq_2sell.run_cycle(
+                        now_ist=now_ist,
+                        fetch_quotes_fn=fetch_ltp_quote,
+                        place_order_fn=place_marketable_limit_order,
+                        fetch_charges_fn=fetch_exact_trade_charges,
+                        record_journal_fn=record_trade_journal,
+                        notify_fn=notify,
+                        get_next_trade_no_fn=self._next_trade_no_for_side_engine,
+                        add_day_pnl_fn=self._add_day_pnl_for_side_engine,
+                        register_closed_trade_fn=self._register_closed_trade_from_side_engine,
+                    )
+                except Exception as eq_err:
+                    log.warning(f"[EQ_2SELL ENGINE] Cycle warning: {eq_err}")
 
             if hhmm >= "23:20":
                 self.shutdown_cleanly(now_ist, "EOD CLOSED")
