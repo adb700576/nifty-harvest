@@ -1,6 +1,7 @@
 # ==============================================================================
 # FILE: telegram_dashboard.py
-# Detailed V5.7-Style Live Telegram Dashboard for V7.1_TRIPLE_BITMASK
+# Clean & Detailed Live Telegram Dashboard for V7.1_TRIPLE_BITMASK
+# Features: Actual SL/TP Prices, True Peak Price, C2C/TRAIL Badge, Segment PnL
 # ==============================================================================
 import json
 import os
@@ -36,7 +37,7 @@ def _safe_html(text: str, max_len: int = 3950) -> str:
     out, curr_len = [], 0
     for ln in lines:
         if curr_len + len(ln) + 1 > max_len - 50:
-            out.append("\n<i>... (see full list in CSV / Google Sheet) ...</i>")
+            out.append("\n<i>... (पूर्ण यादी CSV / Google Sheet मध्ये पहा) ...</i>")
             break
         out.append(ln)
         curr_len += len(ln) + 1
@@ -114,12 +115,12 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
 
     def _seg_str(label, icon, trades_list):
         if not trades_list:
-            return f"• {icon} {label} P&amp;L: ₹+0.00 (0T)"
+            return f"• {icon} {label}: ₹+0.00 (0T)"
         pnl_val = round(sum(float(t["pnl"]) for t in trades_list), 2)
         w = sum(1 for x in trades_list if float(x["pnl"]) > 0)
         w_pct = round(w / len(trades_list) * 100)
         p_dot = "🟢" if pnl_val >= 0 else "🔴"
-        return f"• {icon} {label} P&amp;L: {p_dot} ₹{pnl_val:+,.2f} ({len(trades_list)}T | {w_pct}% Win)"
+        return f"• {icon} {label}: {p_dot} <b>₹{pnl_val:+,.2f}</b> ({len(trades_list)}T | {w_pct}%W)"
 
     open_lines = []
     running_pnl_total = 0.0
@@ -145,35 +146,56 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
             tno = p.get("trade_no", "")
             etime = str(p.get("entry_time", ""))[:5]
 
+            # Multi-leg baskets (Index 32-Bit)
             if "legs" in p and isinstance(p["legs"], list):
                 mtm = _sf(p.get("last_net_mtm"), 0.0)
                 running_pnl_total = round(running_pnl_total + mtm, 2)
                 p_icon = "🟢" if mtm >= 0 else "🔴"
                 legs_s = "+".join(f"{l.get('strike')}{l.get('opt_type')}" for l in p["legs"])
                 open_lines.append(
-                    f"• <b>#{tno} {sym}</b> ({tag}) | <code>{legs_s}</code>\n"
-                    f"  Live MTM: {p_icon} <b>₹{mtm:+,.2f}</b>"
+                    f"• <b>#{tno} {sym}</b> ({tag} | {etime}) • <code>{legs_s}</code>\n"
+                    f"  MTM: {p_icon} <b>₹{mtm:+,.2f}</b>"
                 )
                 continue
 
+            # Single-leg positions (MCX 12-Bit & Equity 2-SELL)
             side = str(p.get("side", "")).upper()
             ep = _sf(p.get("entry_price") or p.get("entry_px"), 0.0)
             units = _sf(p.get("pnl_units") or p.get("qty"), 1.0)
             ik = str(p.get("instrument_key") or p.get("token") or "")
             q = quotes.get(ik) or quotes.get(ik.replace("|", ":")) or {}
             ltp = _sf(q.get("last_price") or q.get("ltp") or p.get("last_ltp") or p.get("current_price"), 0.0)
-            peak_px = _sf(p.get("peak_price") or p.get("best_price") or ep, ep)
 
+            # True Peak Price Calculation (BUY -> High, SELL -> Low)
+            prev_peak = _sf(p.get("peak_price") or p.get("best_price"), 0.0)
+            if ltp > 0 and ep > 0:
+                if side == "SELL":
+                    peak_px = min(prev_peak, ltp) if prev_peak > 0 else min(ep, ltp)
+                else:
+                    peak_px = max(prev_peak, ltp) if prev_peak > 0 else max(ep, ltp)
+            else:
+                peak_px = prev_peak if prev_peak > 0 else ep
+
+            # Actual SL / TP Prices
+            sl_px = _sf(p.get("sl_price") or p.get("sl"), 0.0)
+            tp_px = _sf(p.get("tp_price") or p.get("target"), 0.0)
+            if sl_px == 0 and ep > 0:
+                sl_px = round(ep * (1.0020 if side == "SELL" else 0.9980), 2)
+            if tp_px == 0 and ep > 0:
+                tp_px = round(ep * (0.9965 if side == "SELL" else 1.0035), 2)
+
+            # Live Trail SL / C2C Badge
             tsl = p.get("trail_sl_pnl") if p.get("trail_sl_pnl") is not None else p.get("trail_sl")
-            sl_badge = "SL Active"
             if tsl is not None:
                 tsl_v = _sf(tsl, -1.0)
                 if tsl_v == 0:
-                    sl_badge = "🛡️ <b>C2C (₹0 Locked)</b>"
+                    sl_badge = "🛡️ <b>C2C (₹0)</b>"
                 elif tsl_v > 0:
                     sl_badge = f"🔒 <b>TRAIL ₹{tsl_v:+,.0f}</b>"
                 else:
-                    sl_badge = f"SL ₹{tsl_v:,.0f}"
+                    sl_badge = f"SL: ₹{sl_px:,.1f}"
+            else:
+                sl_badge = f"SL: ₹{sl_px:,.1f}"
 
             if ltp > 0 and ep > 0:
                 diff = (ltp - ep) if side == "BUY" else (ep - ltp)
@@ -182,12 +204,13 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
                 p_icon = "🟢" if upnl >= 0 else "🔴"
                 open_lines.append(
                     f"• <b>#{tno} {sym} {side}</b> ({tag} | {etime})\n"
-                    f"  In: <code>₹{ep:,.2f}</code> → LTP: <code>₹{ltp:,.2f}</code> | Peak: <code>₹{peak_px:,.2f}</code>\n"
+                    f"  In: <code>{ep:,.1f}</code> → LTP: <code>{ltp:,.1f}</code> | Peak: <code>{peak_px:,.1f}</code>\n"
+                    f"  SL: <code>{sl_px:,.1f}</code> | TP: <code>{tp_px:,.1f}</code>\n"
                     f"  MTM: {p_icon} <b>₹{upnl:+,.2f}</b> | {sl_badge}"
                 )
             else:
                 open_lines.append(
-                    f"• <b>#{tno} {sym} {side}</b> ({tag}) | In: <code>₹{ep:,.2f}</code> | {sl_badge}"
+                    f"• <b>#{tno} {sym} {side}</b> ({tag}) | In: <code>₹{ep:,.1f}</code> | {sl_badge}"
                 )
 
     _calc_open(engine.mcx_12bit, "MCX")
@@ -198,15 +221,16 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
     net_dot = "🟢" if net_total >= 0 else "🔴"
 
     lines = [
-        f"{dot} <b>{engine.bot_status_text}</b>  |  <code>{hhmm} IST</code>  |  {mode_prefix} • <code>{engine_version}</code>",
-        "────────────────────────────",
+        f"{dot} <b>{engine.bot_status_text}</b> | <code>{hhmm} IST</code> | <b>{mode_prefix}</b>",
+        f"🏷️ <code>{engine_version}</code>",
+        "──────────────────────────",
         f"💼 <b>Day Net P&amp;L: {net_dot} ₹{net_total:+,.2f}</b>",
-        f"• Realized: ₹{realized:+,.2f}  |  Live MTM: ₹{running_pnl_total:+,.2f}",
-        f"• Trades: {len(all_closed)} ({wins}W / {losses}L)  |  Win Rate: {wr}%",
+        f"• Realized: ₹{realized:+,.2f} | MTM: ₹{running_pnl_total:+,.2f}",
+        f"• Trades: {len(all_closed)} ({wins}W / {losses}L) | WR: <b>{wr}%</b>",
         _seg_str("Index", "📈", idx_closed),
         _seg_str("MCX", "🛢️", mcx_closed),
         _seg_str("Equity", "📉", eq_closed),
-        "",
+        "──────────────────────────",
     ]
 
     if open_lines:
@@ -231,12 +255,11 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
             units = _si(t.get("pnl_units") or t.get("qty"), 1)
             gpnl = _sf(t.get("gross_pnl"), 0.0)
             rsn = str(t.get("exit_reason", ""))
-            ver = str(t.get("code_version", engine_version))
 
             lines.append(
-                f"• <b>#{t['trade_no']} {t['contract']}</b>  {icon} <b>Net ₹{pnl_v:+,.2f}</b>\n"
-                f"  {e_t}→{x_t} | In: ₹{ep:,.2f} → Exit: ₹{xp:,.2f} | Peak: ₹{pk:,.2f} (1:{mr:.1f}R)\n"
-                f"  PnL: {pts:.2f} pt × {units} = ₹{gpnl:+,.0f} | <i>{rsn}</i> [{ver}]"
+                f"• <b>#{t['trade_no']} {t['contract']}</b> {icon} <b>₹{pnl_v:+,.2f}</b>\n"
+                f"  {e_t}→{x_t} | <code>{ep:,.1f}</code>→<code>{xp:,.1f}</code> | Peak: <code>{pk:,.1f}</code> (1:{mr:.1f}R)\n"
+                f"  {pts:+.1f}pt × {units} = ₹{gpnl:+,.0f} | <i>{rsn}</i>"
             )
 
     new_msg_id = _upsert_msg("\n".join(lines), tg_token, tg_chat_id, engine.dashboard_msg_id)
