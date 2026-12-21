@@ -1171,7 +1171,8 @@ class IntradayV3Engine:
                 nonlocal running_pnl_total
                 if engine_obj is None:
                     return
-                pos_dict = getattr(engine_obj, "active_positions", {}) or {}
+                # Supports both MCX (active_positions) and Index 32-Bit (active_baskets)
+                pos_dict = getattr(engine_obj, "active_positions", None) or getattr(engine_obj, "active_baskets", {}) or {}
                 if not isinstance(pos_dict, dict):
                     return
                 keys = [
@@ -1185,10 +1186,23 @@ class IntradayV3Engine:
                     if not isinstance(p, dict):
                         continue
                     sym = str(p.get("symbol") or raw_key.split("__")[0]).strip()
+                    tno = p.get("trade_no", "")
+
+                    # Handle multi-leg baskets (Index 32-Bit)
+                    if "legs" in p and isinstance(p["legs"], list):
+                        mtm = _safe_float(p.get("last_net_mtm"), 0.0)
+                        running_pnl_total = round(running_pnl_total + mtm, 2)
+                        p_icon = "🟢" if mtm >= 0 else "🔴"
+                        legs_s = "+".join(f"{l.get('strike')}{l.get('opt_type')}" for l in p["legs"])
+                        open_lines.append(
+                            f"• <b>#{tno} {sym}</b> <code>{legs_s}</code> | {p_icon} <b>₹{mtm:+,.0f}</b> ({tag})"
+                        )
+                        continue
+
+                    # Handle single-leg positions (MCX 12-Bit)
                     side = str(p.get("side", "")).upper()
                     ep = _safe_float(p.get("entry_price") or p.get("entry_px"), 0.0)
                     units = _safe_float(p.get("pnl_units") or p.get("qty"), 1.0)
-                    tno = p.get("trade_no", "")
                     ik = str(p.get("instrument_key") or p.get("token") or "")
 
                     q = quotes.get(ik) or quotes.get(ik.replace("|", ":")) or {}
