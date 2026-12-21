@@ -1,38 +1,17 @@
 {
   "last_date_str": "2026-12-21",
-  "active_positions": {
-    "GOLD__SELL__001011110000": {
-      "trade_no": 4,
-      "symbol": "GOLD",
-      "contract": "GOLDM FUT 05 JAN 27",
-      "instrument_key": "MCX_FO|578779",
-      "side": "SELL",
-      "ind_12": "001011110000",
-      "qty": 100,
-      "pnl_units": 10,
-      "tick_size": 1.0,
-      "entry_price": 124529.0,
-      "last_ltp": 124529.0,
-      "est_charges": 284.9,
-      "peak_pnl": 5.1,
-      "trail_sl": -2490.58,
-      "sl_inr": -2490.58,
-      "tp_inr": 4358.52,
-      "c2c_trigger_inr": 1867.93,
-      "trail_start_inr": 3113.22,
-      "trail_step_inr": 622.64,
-      "entry_time": "15:06:57"
-    }
-  },
+  "active_positions": {},
   "traded_today": [
     "2026-12-21_GOLD_SELL_001011110000"
   ],
   "last_eval_bar_ts": {
-    "COPPER": "2026-12-21 15:00:00+05:30",
-    "CRUDEOIL": "2026-12-21 15:00:00+05:30",
+    "COPPER": "2026-12-21 18:45:00+05:30",
+    "CRUDEOIL": "2026-12-21 18:45:00+05:30",
     "GOLD": "2026-12-21 14:45:00+05:30",
-    "NATURALGAS": "2026-12-21 15:00:00+05:30",
-    "SILVER": "2026-12-21 15:00:00+05:30"
+    "NATURALGAS": "2026-12-21 18:45:00+05:30",
+    "SILVER": "2026-12-21 18:45:00+05:30"
   },
-  "last_exit_ts": {}
+  "last_exit_ts": {
+    "GOLD": 1797858379.569325
+  }
 }
