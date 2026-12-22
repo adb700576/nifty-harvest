@@ -12,26 +12,101 @@ class UpstoxOrderManager:
         }
         self.paper_mode = paper_mode
         self.notify = notify_fn or (lambda msg: print(msg))
+        self.kill_switch_active = False
 
     # ---------------------------------------------------------
-    # 1. LIMIT ऑर्डर टाकणे (Place LIMIT Order)
+    # 0. AVAILABLE FUNDS & REQUIRED MARGIN CHECK (ऑर्डरपूर्वी)
     # ---------------------------------------------------------
-    def place_limit_order(self, instrument_token: str, side: str, qty: int, price: float, tag: str = "V3KING"):
-        """
-        side: 'BUY' किंवा 'SELL'
-        Returns: (success: bool, order_id_or_reason: str)
-        """
+    def get_available_margin(self) -> float:
         if self.paper_mode:
-            fake_id = f"PAPER-{int(time.time())}"
-            self.notify(f"📝 [PAPER] LIMIT {side} {qty} @ {price} | {instrument_token} | ID: {fake_id}")
+            return 9999999.0
+        url = f"{BASE_URL}/v2/user/get-funds-and-margin"
+        try:
+            resp = requests.get(url, headers=self.headers, timeout=10)
+            data = resp.json()
+            if resp.status_code == 200 and data.get("status") == "success":
+                eq = data.get("data", {}).get("equity", {})
+                return float(eq.get("available_margin") or 0.0)
+        except Exception as e:
+            self.notify(f"⚠️ Funds check error: {e}")
+        return 0.0
+
+    def check_margin_for_order(self, instrument_token: str, qty: int, side: str, price: float, product: str = "I"):
+        if self.paper_mode:
+            return True, 0.0, 9999999.0
+
+        available = self.get_available_margin()
+        url = f"{BASE_URL}/v2/charges/margin"
+        payload = {
+            "instruments": [
+                {
+                    "instrument_key": instrument_token,
+                    "quantity": int(qty),
+                    "transaction_type": side.upper(),
+                    "product": product,
+                    "price": round(float(price), 2),
+                }
+            ]
+        }
+        try:
+            resp = requests.post(url, headers=self.headers, json=payload, timeout=10)
+            data = resp.json()
+            if resp.status_code == 200 and data.get("status") == "success":
+                required = float(data.get("data", {}).get("required_margin") or 0.0)
+                if available >= required:
+                    return True, required, available
+                else:
+                    self.notify(
+                        f"⛔ INSUFFICIENT MARGIN | लागणारे: ₹{required:,.2f} | उपलब्ध: ₹{available:,.2f} | ऑर्डर थांबवली!"
+                    )
+                    return False, required, available
+        except Exception as e:
+            self.notify(f"⚠️ Margin API check failed (continuing to broker check): {e}")
+
+        return True, 0.0, available
+
+    # ---------------------------------------------------------
+    # HELPER: Round price to 0.05 tick size
+    # ---------------------------------------------------------
+    def _clean_tick(self, price: float) -> float:
+        return max(0.05, round(round(float(price) * 20) / 20, 2))
+
+    # ---------------------------------------------------------
+    # 1. PLACE LIMIT ORDER (Margin Check + Kill Switch Guard)
+    # ---------------------------------------------------------
+    def place_limit_order(
+        self,
+        instrument_token: str,
+        side: str,
+        qty: int,
+        price: float,
+        tag: str = "V3KING",
+        skip_margin_check: bool = False,
+        product: str = "I",
+    ):
+        if self.kill_switch_active and tag not in ("EMERGENCY_EXIT", "KILL_SWITCH_EXIT"):
+            msg = f"🛑 KILL SWITCH ACTIVE — नवीन ऑर्डर ब्लॉक केली: {side} {qty} {instrument_token}"
+            self.notify(msg)
+            return False, msg
+
+        if not skip_margin_check:
+            ok_margin, req, avail = self.check_margin_for_order(instrument_token, qty, side, price, product)
+            if not ok_margin:
+                return False, f"Insufficient margin (Req: {req}, Avail: {avail})"
+
+        clean_price = self._clean_tick(price)
+
+        if self.paper_mode:
+            fake_id = f"PAPER-{tag}-{int(time.time())}"
+            self.notify(f"📝 [PAPER] LIMIT {side} {qty} @ {clean_price} | {instrument_token} | ID: {fake_id}")
             return True, fake_id
 
         url = f"{BASE_URL}/v2/order/place"
         payload = {
             "quantity": int(qty),
-            "product": "I",              # 'I' = Intraday (MIS), 'D' = Delivery (NRML)
+            "product": product,
             "validity": "DAY",
-            "price": round(float(price), 2),
+            "price": clean_price,
             "tag": tag,
             "instrument_token": instrument_token,
             "order_type": "LIMIT",
@@ -47,13 +122,12 @@ class UpstoxOrderManager:
 
             if resp.status_code == 200 and data.get("status") == "success":
                 order_id = data["data"]["order_id"]
-                self.notify(f"🚀 ऑर्डर प्लेस झाली: {side} {qty} @ {price} | ID: {order_id}")
+                self.notify(f"🚀 ऑर्डर प्लेस झाली: {side} {qty} @ {clean_price} | ID: {order_id}")
                 return True, order_id
 
-            # API कडून रिजेक्ट झाली तर (उदा. चुकीची किंमत, मार्जिन, लॉट साईझ)
             errors = data.get("errors", [])
             reason = errors[0].get("message") if errors else str(data)
-            self.notify(f"❌ ऑर्डर API कडून रिजेक्ट झाली: {side} {qty} @ {price} | कारण: {reason}")
+            self.notify(f"❌ ऑर्डर API कडून रिजेक्ट झाली: {side} {qty} @ {clean_price} | कारण: {reason}")
             return False, reason
 
         except Exception as e:
@@ -61,54 +135,57 @@ class UpstoxOrderManager:
             return False, str(e)
 
     # ---------------------------------------------------------
-    # 2. ऑर्डर स्टेटस तपासत राहणे (Check Status + Failure Reason)
+    # 2. GET SINGLE ORDER STATUS (For OCO polling)
     # ---------------------------------------------------------
-    def wait_for_fill(self, order_id: str, timeout_sec: int = 15, poll_interval: float = 1.5):
-        """
-        ऑर्डर पूर्ण (filled), रिजेक्ट, कॅन्सल किंवा टाइमआउट होईपर्यंत तपासत राहते.
-        Returns: (status: str, avg_price: float, reason: str)
-        """
+    def get_order_status(self, order_id: str):
+        """Returns (status: str, avg_price: float, message: str)"""
+        if self.paper_mode or str(order_id).startswith("PAPER-"):
+            return "open", 0.0, "paper"
+
+        url = f"{BASE_URL}/v2/order/details"
+        try:
+            resp = requests.get(url, headers=self.headers, params={"order_id": order_id}, timeout=10)
+            data = resp.json()
+            if resp.status_code == 200 and data.get("status") == "success":
+                info = data.get("data", {})
+                status = str(info.get("status", "")).lower()
+                avg_price = float(info.get("average_price") or 0.0)
+                msg = info.get("status_message") or info.get("status_message_raw") or ""
+                return status, avg_price, msg
+        except Exception as e:
+            print(f"[Order Status Error] {e}")
+        return "unknown", 0.0, ""
+
+    # ---------------------------------------------------------
+    # 3. WAIT FOR FILL (Default 60s so trades don't miss easily)
+    # ---------------------------------------------------------
+    def wait_for_fill(self, order_id: str, timeout_sec: int = 60, poll_interval: float = 1.5):
         if self.paper_mode or str(order_id).startswith("PAPER-"):
             return "complete", 0.0, "Paper trade auto-filled"
 
-        url = f"{BASE_URL}/v2/order/details"
         start = time.time()
-
         while time.time() - start < timeout_sec:
-            try:
-                resp = requests.get(url, headers=self.headers, params={"order_id": order_id}, timeout=10)
-                data = resp.json()
+            status, avg_price, msg = self.get_order_status(order_id)
 
-                if resp.status_code == 200 and data.get("status") == "success":
-                    info = data.get("data", {})
-                    status = str(info.get("status", "")).lower()
-                    avg_price = float(info.get("average_price") or 0.0)
-                    msg = info.get("status_message") or info.get("status_message_raw") or ""
+            if status == "complete":
+                self.notify(f"✅ ऑर्डर पूर्ण झाली | ID: {order_id} | Avg Price: {avg_price}")
+                return "complete", avg_price, "Filled"
 
-                    if status == "complete":
-                        self.notify(f"✅ ऑर्डर पूर्ण झाली | ID: {order_id} | Avg Price: {avg_price}")
-                        return "complete", avg_price, "Filled"
+            if status in ("rejected", "cancelled"):
+                self.notify(f"❌ ऑर्डर {status.upper()} | ID: {order_id} | कारण: {msg}")
+                return status, 0.0, msg
 
-                    if status in ("rejected", "cancelled"):
-                        # एक्सचेंज/ब्रोकरकडून नेमकं रिजेक्शन कारण (उदा. Insufficient funds, Freeze qty)
-                        self.notify(f"❌ ऑर्डर {status.upper()} | ID: {order_id} | कारण: {msg}")
-                        return status, 0.0, msg
+            time.sleep(poll_interval)
 
-                time.sleep(poll_interval)
-            except Exception as e:
-                print(f"[Poll Error] {e}")
-                time.sleep(poll_interval)
-
-        # जर timeout_sec पर्यंत ऑर्डर OPEN राहिली तर ती कॅन्सल करा
-        self.notify(f"⏳ ऑर्डर टाइमआउट ({timeout_sec}s) | ID: {order_id} अजून OPEN आहे. कॅन्सल करत आहे...")
+        self.notify(f"⏳ ऑर्डर टाइमआउट ({timeout_sec}s) | ID: {order_id} कॅन्सल करत आहे...")
         self.cancel_order(order_id)
         return "timeout_cancelled", 0.0, f"{timeout_sec} सेकंदात ऑर्डर पूर्ण झाली नाही"
 
     # ---------------------------------------------------------
-    # 3. ऑर्डर कॅन्सल करणे (Cancel Order)
+    # 4. CANCEL SINGLE & ALL PENDING ORDERS
     # ---------------------------------------------------------
     def cancel_order(self, order_id: str):
-        if self.paper_mode:
+        if self.paper_mode or str(order_id).startswith("PAPER-"):
             return True
         url = f"{BASE_URL}/v2/order/cancel"
         try:
@@ -118,8 +195,78 @@ class UpstoxOrderManager:
             self.notify(f"⚠️ {order_id} कॅन्सल करताना एरर: {e}")
             return False
 
+    def cancel_all_open_orders(self):
+        if self.paper_mode:
+            self.notify("📝 [PAPER] सर्व ओपन ऑर्डर्स कॅन्सल केल्या.")
+            return 0
+
+        url = f"{BASE_URL}/v2/order/retrieve-all"
+        cancelled = 0
+        try:
+            resp = requests.get(url, headers=self.headers, timeout=10)
+            data = resp.json()
+            if resp.status_code == 200 and data.get("status") == "success":
+                for order in data.get("data", []):
+                    st = str(order.get("status", "")).lower()
+                    if st in ("open", "pending", "trigger pending", "validation pending"):
+                        if self.cancel_order(order["order_id"]):
+                            cancelled += 1
+            self.notify(f"🧹 एकूण {cancelled} पेंडिंग ऑर्डर्स कॅन्सल केल्या.")
+        except Exception as e:
+            self.notify(f"⚠️ cancel_all_open_orders error: {e}")
+        return cancelled
+
     # ---------------------------------------------------------
-    # 4. लाईव्ह किंमत (LTP) मिळवणे
+    # 5. EMERGENCY EXIT & KILL SWITCH
+    # ---------------------------------------------------------
+    def emergency_exit_all(self, tag: str = "EMERGENCY_EXIT"):
+        self.notify(f"🚨 {tag}: सर्व ओपन पोझिशन्स बंद करत आहे...")
+        if self.paper_mode:
+            self.notify("📝 [PAPER] सर्व पोझिशन्स सुरक्षितपणे क्लोज केल्या.")
+            return True
+
+        url = f"{BASE_URL}/v2/portfolio/short-term-positions"
+        closed = 0
+        try:
+            resp = requests.get(url, headers=self.headers, timeout=10)
+            data = resp.json()
+            if resp.status_code == 200 and data.get("status") == "success":
+                for pos in data.get("data", []):
+                    net_qty = int(pos.get("quantity") or 0)
+                    if net_qty == 0:
+                        continue
+                    token = pos.get("instrument_token")
+                    product = pos.get("product", "I")
+                    exit_side = "SELL" if net_qty > 0 else "BUY"
+                    qty = abs(net_qty)
+                    ltp = self.get_ltp(token) or float(pos.get("last_price") or 0.0)
+                    # तात्काळ एक्झिक्यूशनसाठी 1.5% बफरसह LIMIT ऑर्डर
+                    buffer = -max(1.0, ltp * 0.015) if exit_side == "SELL" else max(1.0, ltp * 0.015)
+                    exit_price = self._clean_tick(ltp + buffer)
+
+                    ok, _ = self.place_limit_order(
+                        token, exit_side, qty, exit_price, tag=tag, skip_margin_check=True, product=product
+                    )
+                    if ok:
+                        closed += 1
+            self.notify(f"✅ {tag} पूर्ण: {closed} पोझिशन्ससाठी Exit ऑर्डर टाकल्या.")
+            return True
+        except Exception as e:
+            self.notify(f"🚨 emergency_exit_all error: {e}")
+            return False
+
+    def activate_kill_switch(self, reason: str = "Manual / Max Loss Trigger"):
+        self.kill_switch_active = True
+        self.notify(f"🛑🛑🛑 KILL SWITCH ACTIVATED! कारण: {reason}")
+        self.cancel_all_open_orders()
+        self.emergency_exit_all(tag="KILL_SWITCH_EXIT")
+
+    def reset_kill_switch(self):
+        self.kill_switch_active = False
+        self.notify("🟢 Kill Switch रिसेट केला. नवीन ऑर्डर्स पुन्हा सुरू आहेत.")
+
+    # ---------------------------------------------------------
+    # 6. GET LIVE LTP
     # ---------------------------------------------------------
     def get_ltp(self, instrument_token: str) -> float:
         url = f"{BASE_URL}/v2/market-quote/ltp"
@@ -134,17 +281,52 @@ class UpstoxOrderManager:
         return 0.0
 
     # ---------------------------------------------------------
-    # 5. Target (TR) आणि Stop Loss (SL) चे सतत मॉनिटरिंग
+    # 7. RESTING TARGET + SOFTWARE SL (OCO MONITOR)
     # ---------------------------------------------------------
-    def monitor_position(self, instrument_token: str, side: str, qty: int, target: float, sl: float, check_every: float = 1.5):
+    def monitor_position_oco(
+        self,
+        instrument_token: str,
+        side: str,
+        qty: int,
+        target: float,
+        sl: float,
+        product: str = "I",
+        check_every: float = 1.5,
+    ):
         """
-        side: एन्ट्री साईड ('BUY' किंवा 'SELL')
-        TR किंवा SL हिट होईपर्यंत लाईव्ह किंमत तपासून Exit ऑर्डर टाकते.
+        1) एन्ट्री पूर्ण होताच Exchange वर Resting LIMIT Target ऑर्डर टाकते (स्पाइक मिस होऊ नये म्हणून).
+        2) Target भरली का किंवा SL हिट झाला का हे सतत तपासते.
+        3) SL हिट झाल्यास आधी Target ऑर्डर कॅन्सल करून मगच 1.5% बफरसह SL Exit ऑर्डर टाकते.
         """
         exit_side = "SELL" if side.upper() == "BUY" else "BUY"
-        self.notify(f"👀 मॉनिटरिंग सुरू: {instrument_token} | Entry: {side} | TR: {target} | SL: {sl}")
+        target_price = self._clean_tick(target)
 
-        while True:
+        # Step A: Place Resting Target Order directly on exchange
+        ok_tr, target_order_id = self.place_limit_order(
+            instrument_token,
+            exit_side,
+            qty,
+            target_price,
+            tag="RESTING_TARGET",
+            skip_margin_check=True,
+            product=product,
+        )
+        if not ok_tr:
+            self.notify(f"⚠️ Resting Target ऑर्डर टाकता आली नाही ({target_order_id}). फक्त सॉफ्टवेअर मॉनिटरिंग सुरू राहील.")
+            target_order_id = None
+        else:
+            self.notify(f"📌 Resting Target एक्सचेंजवर सेट केले: {exit_side} {qty} @ {target_price} | ID: {target_order_id}")
+
+        # Step B: Monitor Target Order fill + Live LTP for SL
+        while not self.kill_switch_active:
+            # 1) Check if Resting Target already filled on exchange (even during a fast spike)
+            if target_order_id and not self.paper_mode:
+                tr_status, tr_avg, _ = self.get_order_status(target_order_id)
+                if tr_status == "complete":
+                    self.notify(f"🎯🎯 TARGET HIT (Exchange Filled!) @ Avg {tr_avg} | ID: {target_order_id}")
+                    return {"reason": "TARGET_HIT", "status": "complete", "exit_price": tr_avg}
+
+            # 2) Check Live LTP for SL (and Target fallback if paper/resting failed)
             ltp = self.get_ltp(instrument_token)
             if ltp <= 0:
                 time.sleep(check_every)
@@ -153,17 +335,35 @@ class UpstoxOrderManager:
             hit_tr = (ltp >= target) if side.upper() == "BUY" else (ltp <= target)
             hit_sl = (ltp <= sl) if side.upper() == "BUY" else (ltp >= sl)
 
-            if hit_tr or hit_sl:
-                reason = "TARGET_HIT" if hit_tr else "SL_HIT"
-                # Exit ऑर्डर लगेच भरली जाण्यासाठी थोडा बफर
-                buffer = -1.0 if exit_side == "SELL" else 1.0
-                exit_price = round(ltp + buffer, 2)
+            # Paper mode or resting target fallback
+            if hit_tr and (self.paper_mode or not target_order_id):
+                self.notify(f"🎯 TARGET HIT (Fallback/Paper) @ LTP {ltp}")
+                if not self.paper_mode:
+                    buffer = -max(0.5, ltp * 0.005) if exit_side == "SELL" else max(0.5, ltp * 0.005)
+                    ok, eid = self.place_limit_order(
+                        instrument_token, exit_side, qty, ltp + buffer, tag="TARGET_EXIT", skip_margin_check=True, product=product
+                    )
+                    if ok:
+                        st, avg, err = self.wait_for_fill(eid, timeout_sec=15)
+                        return {"reason": "TARGET_HIT", "status": st, "exit_price": avg or ltp, "error": err}
+                return {"reason": "TARGET_HIT", "status": "complete", "exit_price": ltp}
 
-                self.notify(f"🎯 {reason} @ LTP {ltp} | EXIT ऑर्डर टाकत आहे: {exit_side} {qty} @ {exit_price}")
-                ok, exit_id = self.place_limit_order(instrument_token, exit_side, qty, exit_price, tag=reason)
+            # 3) Stop Loss Hit -> Cancel Resting Target FIRST, then place buffered LIMIT SL exit
+            if hit_sl:
+                self.notify(f"🛑 SL HIT @ LTP {ltp} | आधी Target ऑर्डर कॅन्सल करून EXIT करत आहे...")
+                if target_order_id:
+                    self.cancel_order(target_order_id)
+
+                buffer = -max(1.0, ltp * 0.015) if exit_side == "SELL" else max(1.0, ltp * 0.015)
+                sl_exit_price = self._clean_tick(ltp + buffer)
+                ok, sl_id = self.place_limit_order(
+                    instrument_token, exit_side, qty, sl_exit_price, tag="SL_EXIT", skip_margin_check=True, product=product
+                )
                 if ok:
-                    status, avg_exit, err = self.wait_for_fill(exit_id, timeout_sec=10)
-                    return {"reason": reason, "status": status, "exit_price": avg_exit or ltp, "error": err}
-                return {"reason": reason, "status": "exit_failed", "exit_price": 0.0, "error": exit_id}
+                    st, avg, err = self.wait_for_fill(sl_id, timeout_sec=15)
+                    return {"reason": "SL_HIT", "status": st, "exit_price": avg or ltp, "error": err}
+                return {"reason": "SL_HIT", "status": "exit_failed", "exit_price": 0.0, "error": sl_id}
 
             time.sleep(check_every)
+
+        return {"reason": "KILL_SWITCH", "status": "stopped", "exit_price": 0.0, "error": "Kill switch activated"}
