@@ -3,9 +3,21 @@ import requests
 
 BASE_URL = "https://api.upstox.com"
 HFT_BASE_URL = "https://api-hft.upstox.com"
+SANDBOX_BASE_URL = "https://sandbox.upstox.com"
+
 
 class UpstoxOrderManager:
-    def __init__(self, access_token: str, paper_mode: bool = True, notify_fn=None, enable_v3: bool = True):
+    def __init__(
+        self,
+        access_token: str,
+        paper_mode: bool = True,
+        notify_fn=None,
+        enable_v3: bool = True,
+        use_sandbox: bool = False,
+    ):
+        self.use_sandbox = bool(use_sandbox)
+        self.base_url = SANDBOX_BASE_URL if self.use_sandbox else BASE_URL
+        self.hft_url = SANDBOX_BASE_URL if self.use_sandbox else HFT_BASE_URL
         self.headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
@@ -26,9 +38,9 @@ class UpstoxOrderManager:
     # 0. AVAILABLE FUNDS & REQUIRED MARGIN CHECK (ऑर्डरपूर्वी)
     # ---------------------------------------------------------
     def get_available_margin(self) -> float:
-        if self.paper_mode:
+        if self.paper_mode or self.use_sandbox:
             return 9999999.0
-        url = f"{BASE_URL}/v2/user/get-funds-and-margin"
+        url = f"{self.base_url}/v2/user/get-funds-and-margin"
         try:
             resp = requests.get(url, headers=self.headers, timeout=10)
             data = resp.json()
@@ -40,11 +52,11 @@ class UpstoxOrderManager:
         return 0.0
 
     def check_margin_for_order(self, instrument_token: str, qty: int, side: str, price: float, product: str = "I"):
-        if self.paper_mode:
+        if self.paper_mode or self.use_sandbox:
             return True, 0.0, 9999999.0
 
         available = self.get_available_margin()
-        url = f"{BASE_URL}/v2/charges/margin"
+        url = f"{self.base_url}/v2/charges/margin"
         payload = {
             "instruments": [
                 {
@@ -74,7 +86,7 @@ class UpstoxOrderManager:
         return True, 0.0, available
 
     # ---------------------------------------------------------
-    # 1. PLACE LIMIT ORDER (V3 Auto-Slicing + Latency + Margin Check)
+    # 1. PLACE LIMIT ORDER (V3 Auto-Slicing + Sandbox + Margin Check)
     # ---------------------------------------------------------
     def place_limit_order(
         self,
@@ -99,13 +111,15 @@ class UpstoxOrderManager:
 
         clean_price = self._clean_tick(price)
 
-        if self.paper_mode:
+        if self.paper_mode and not self.use_sandbox:
             fake_id = f"PAPER-{tag}-{int(time.time())}"
             self.notify(f"📝 [PAPER] LIMIT {side} {qty} @ {clean_price} | {instrument_token} | ID: {fake_id}")
             return True, fake_id
 
-        if self.enable_v3:
-            url = f"{HFT_BASE_URL}/v3/order/place"
+        # Sandbox मध्ये नेहमी V2 endpoint वापरा, Live मध्ये V3 HFT Auto-Slicing
+        use_v3_endpoint = self.enable_v3 and not self.use_sandbox
+        if use_v3_endpoint:
+            url = f"{self.hft_url}/v3/order/place"
             payload = {
                 "quantity": int(qty),
                 "product": product,
@@ -118,10 +132,10 @@ class UpstoxOrderManager:
                 "disclosed_quantity": 0,
                 "trigger_price": 0,
                 "is_amo": False,
-                "slice": bool(auto_slice),  # Auto-slice if qty > freeze limit
+                "slice": bool(auto_slice),
             }
         else:
-            url = f"{BASE_URL}/v2/order/place"
+            url = f"{self.base_url}/v2/order/place"
             payload = {
                 "quantity": int(qty),
                 "product": product,
@@ -136,39 +150,39 @@ class UpstoxOrderManager:
                 "is_amo": False,
             }
 
+        mode_label = "SANDBOX" if self.use_sandbox else ("V3 LIVE" if use_v3_endpoint else "V2 LIVE")
         try:
             resp = requests.post(url, headers=self.headers, json=payload, timeout=10)
             data = resp.json()
 
             if resp.status_code == 200 and data.get("status") == "success":
                 order_data = data.get("data", {})
-                # V3 may return order_ids (list) when sliced, or order_id (str)
                 order_ids = order_data.get("order_ids")
                 order_id = order_ids[0] if order_ids else order_data.get("order_id")
                 latency = data.get("metadata", {}).get("latency", "N/A")
                 self.notify(
-                    f"🚀 ऑर्डर प्लेस झाली ({'V3' if self.enable_v3 else 'V2'} | {latency}ms): "
+                    f"🚀 ऑर्डर प्लेस झाली ({mode_label} | {latency}ms): "
                     f"{side} {qty} @ {clean_price} | ID: {order_id}"
                 )
                 return True, order_id
 
             errors = data.get("errors", [])
             reason = errors[0].get("message") if errors else str(data)
-            self.notify(f"❌ ऑर्डर API कडून रिजेक्ट झाली: {side} {qty} @ {clean_price} | कारण: {reason}")
+            self.notify(f"❌ [{mode_label}] ऑर्डर API कडून रिजेक्ट झाली: {side} {qty} @ {clean_price} | कारण: {reason}")
             return False, reason
 
         except Exception as e:
-            self.notify(f"🚨 ऑर्डर एरर: {e}")
+            self.notify(f"🚨 [{mode_label}] ऑर्डर एरर: {e}")
             return False, str(e)
 
     # ---------------------------------------------------------
     # 2. GET SINGLE ORDER STATUS & WAIT FOR FILL (60s default)
     # ---------------------------------------------------------
     def get_order_status(self, order_id: str):
-        if self.paper_mode or str(order_id).startswith("PAPER-"):
+        if (self.paper_mode and not self.use_sandbox) or str(order_id).startswith("PAPER-"):
             return "open", 0.0, "paper"
 
-        url = f"{BASE_URL}/v2/order/details"
+        url = f"{self.base_url}/v2/order/details"
         try:
             resp = requests.get(url, headers=self.headers, params={"order_id": order_id}, timeout=10)
             data = resp.json()
@@ -183,7 +197,7 @@ class UpstoxOrderManager:
         return "unknown", 0.0, ""
 
     def wait_for_fill(self, order_id: str, timeout_sec: int = 60, poll_interval: float = 1.5):
-        if self.paper_mode or str(order_id).startswith("PAPER-"):
+        if (self.paper_mode and not self.use_sandbox) or str(order_id).startswith("PAPER-"):
             return "complete", 0.0, "Paper trade auto-filled"
 
         start = time.time()
@@ -191,7 +205,8 @@ class UpstoxOrderManager:
             status, avg_price, msg = self.get_order_status(order_id)
 
             if status == "complete":
-                self.notify(f"✅ ऑर्डर पूर्ण झाली | ID: {order_id} | Avg Price: {avg_price}")
+                tag = "[SANDBOX] " if self.use_sandbox else ""
+                self.notify(f"✅ {tag}ऑर्डर पूर्ण झाली | ID: {order_id} | Avg Price: {avg_price}")
                 return "complete", avg_price, "Filled"
 
             if status in ("rejected", "cancelled"):
@@ -208,9 +223,10 @@ class UpstoxOrderManager:
     # 3. CANCEL SINGLE & ALL PENDING ORDERS
     # ---------------------------------------------------------
     def cancel_order(self, order_id: str):
-        if self.paper_mode or str(order_id).startswith("PAPER-"):
+        if (self.paper_mode and not self.use_sandbox) or str(order_id).startswith("PAPER-"):
             return True
-        url = f"{HFT_BASE_URL}/v3/order/cancel" if self.enable_v3 else f"{BASE_URL}/v2/order/cancel"
+        use_v3_endpoint = self.enable_v3 and not self.use_sandbox
+        url = f"{self.hft_url}/v3/order/cancel" if use_v3_endpoint else f"{self.base_url}/v2/order/cancel"
         try:
             resp = requests.delete(url, headers=self.headers, params={"order_id": order_id}, timeout=10)
             return resp.status_code == 200
@@ -219,11 +235,11 @@ class UpstoxOrderManager:
             return False
 
     def cancel_all_open_orders(self):
-        if self.paper_mode:
+        if self.paper_mode and not self.use_sandbox:
             self.notify("📝 [PAPER] सर्व ओपन ऑर्डर्स कॅन्सल केल्या.")
             return 0
 
-        url = f"{BASE_URL}/v2/order/retrieve-all"
+        url = f"{self.base_url}/v2/order/retrieve-all"
         cancelled = 0
         try:
             resp = requests.get(url, headers=self.headers, timeout=10)
@@ -244,11 +260,11 @@ class UpstoxOrderManager:
     # ---------------------------------------------------------
     def emergency_exit_all(self, tag: str = "EMERGENCY_EXIT"):
         self.notify(f"🚨 {tag}: सर्व ओपन पोझिशन्स बंद करत आहे...")
-        if self.paper_mode:
-            self.notify("📝 [PAPER] सर्व पोझिशन्स सुरक्षितपणे क्लोज केल्या.")
+        if self.paper_mode or self.use_sandbox:
+            self.notify("📝 [PAPER/SANDBOX] सर्व पोझिशन्स सुरक्षितपणे क्लोज केल्या.")
             return True
 
-        url = f"{BASE_URL}/v2/portfolio/short-term-positions"
+        url = f"{self.base_url}/v2/portfolio/short-term-positions"
         closed = 0
         try:
             resp = requests.get(url, headers=self.headers, timeout=10)
@@ -303,10 +319,9 @@ class UpstoxOrderManager:
         return 0.0
 
     def get_trade_charges(self, segment: str = "FO", financial_year: str = "2627"):
-        """EOD जर्नलसाठी प्रत्यक्ष ब्रोकरेज व सरकारी चार्जेस मिळवते."""
-        if self.paper_mode:
-            return {"status": "paper", "charges": 0.0}
-        url = f"{BASE_URL}/v2/trade/profit-loss/charges"
+        if self.paper_mode or self.use_sandbox:
+            return {"status": "paper_or_sandbox", "charges": 0.0}
+        url = f"{self.base_url}/v2/trade/profit-loss/charges"
         params = {"segment": segment, "financial_year": financial_year}
         try:
             resp = requests.get(url, headers=self.headers, params=params, timeout=10)
@@ -349,7 +364,7 @@ class UpstoxOrderManager:
             self.notify(f"📌 Resting Target एक्सचेंजवर सेट केले: {exit_side} {qty} @ {target_price} | ID: {target_order_id}")
 
         while not self.kill_switch_active:
-            if target_order_id and not self.paper_mode:
+            if target_order_id and (not self.paper_mode or self.use_sandbox):
                 tr_status, tr_avg, _ = self.get_order_status(target_order_id)
                 if tr_status == "complete":
                     self.notify(f"🎯🎯 TARGET HIT (Exchange Filled!) @ Avg {tr_avg} | ID: {target_order_id}")
@@ -363,9 +378,9 @@ class UpstoxOrderManager:
             hit_tr = (ltp >= target) if side.upper() == "BUY" else (ltp <= target)
             hit_sl = (ltp <= sl) if side.upper() == "BUY" else (ltp >= sl)
 
-            if hit_tr and (self.paper_mode or not target_order_id):
+            if hit_tr and ((self.paper_mode and not self.use_sandbox) or not target_order_id):
                 self.notify(f"🎯 TARGET HIT (Fallback/Paper) @ LTP {ltp}")
-                if not self.paper_mode:
+                if not self.paper_mode or self.use_sandbox:
                     buffer = -max(0.5, ltp * 0.005) if exit_side == "SELL" else max(0.5, ltp * 0.005)
                     ok, eid = self.place_limit_order(
                         instrument_token, exit_side, qty, ltp + buffer, tag="TARGET_EXIT", skip_margin_check=True, product=product
