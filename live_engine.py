@@ -48,6 +48,12 @@ try:
 except ImportError:
     HAS_TG_DASHBOARD = False
 
+try:
+    from order_manager import UpstoxOrderManager
+    HAS_ORDER_MANAGER = True
+except ImportError:
+    HAS_ORDER_MANAGER = False
+
 # ==============================================================================
 # 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (32B + MCX 12B + EQ 2S)
 # ==============================================================================
@@ -71,6 +77,34 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
 GSHEET_ID = os.getenv("GSHEET_ID", "17NC91VerU4oDJK2b78shPE3KML0P-VVR8sj7v4iu0AU").strip()
 PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
+
+# Step-up Live Rollout Flags (Jan 1, 2027 onwards)
+# Global PAPER_MODE=true असल्यास सर्व पेपर मोडमध्येच राहतील.
+# फक्त विशिष्ट इन्स्ट्रुमेंट लाईव्ह करण्यासाठी उदा. NIFTY_LIVE=true आणि PAPER_MODE=false ठेवा.
+NIFTY_LIVE = os.getenv("NIFTY_LIVE", "false").strip().lower() == "true"
+SENSEX_LIVE = os.getenv("SENSEX_LIVE", "false").strip().lower() == "true"
+BANKNIFTY_LIVE = os.getenv("BANKNIFTY_LIVE", "false").strip().lower() == "true"
+MCX_LIVE = os.getenv("MCX_LIVE", "false").strip().lower() == "true"
+EQ_LIVE = os.getenv("EQ_LIVE", "false").strip().lower() == "true"
+
+
+def is_instrument_live(instrument_key: str) -> bool:
+    """दिलेला instrument_key खऱ्या (LIVE) ऑर्डरसाठी चालू आहे का ते तपासते."""
+    if PAPER_MODE:
+        return False
+    ik = str(instrument_key or "").upper()
+    if "MCX_FO" in ik:
+        return MCX_LIVE
+    if "NSE_EQ" in ik:
+        return EQ_LIVE
+    if "SENSEX" in ik or "BSE_FO" in ik:
+        return SENSEX_LIVE
+    if "BANKNIFTY" in ik:
+        return BANKNIFTY_LIVE
+    if "NIFTY" in ik and "BANK" not in ik and "FIN" not in ik and "MID" not in ik:
+        return NIFTY_LIVE
+    return False
+
 
 _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
@@ -850,10 +884,21 @@ def fetch_option_chain(spot_key: str, expiry_date: str) -> list:
 
 
 # ==============================================================================
-# 5. ORDER EXECUTION (FAIL-CLOSED FILL RECONCILIATION)
+# 5. ORDER EXECUTION (UPSTOX ORDER MANAGER V3 + STEP-UP LIVE GUARD)
 # ==============================================================================
-ORDER_POLL_INTERVAL_SEC = 0.75
-ORDER_POLL_ATTEMPTS = 12
+_ORDER_MANAGER_INSTANCE = None
+
+
+def get_order_manager():
+    global _ORDER_MANAGER_INSTANCE
+    if _ORDER_MANAGER_INSTANCE is None and HAS_ORDER_MANAGER:
+        _ORDER_MANAGER_INSTANCE = UpstoxOrderManager(
+            access_token=UPSTOX_ACCESS_TOKEN,
+            paper_mode=PAPER_MODE,
+            notify_fn=notify,
+            enable_v3=True,
+        )
+    return _ORDER_MANAGER_INSTANCE
 
 
 def _load_unresolved_orders() -> dict:
@@ -882,59 +927,30 @@ def _save_unresolved_order(order_id: str, payload: dict) -> None:
     os.replace(tmp_path, UNRESOLVED_ORDERS_FILE)
 
 
-def _fetch_order_details(order_id: str) -> dict:
-    response = requests.get(
-        "https://api.upstox.com/v2/order/details",
-        headers=upstox_headers(),
-        params={"order_id": order_id},
-        timeout=8,
-    )
-    response.raise_for_status()
-    body = response.json()
-    if body.get("status") != "success" or not isinstance(body.get("data"), dict):
-        raise RuntimeError(f"Invalid order-details response: {body}")
-    return body["data"]
-
-
-def fetch_true_order_fill_price(order_id: str, fallback_ltp: float = 0.0, expected_qty: int = 0) -> dict:
-    if not order_id or str(order_id).startswith("PAPER_"):
-        return {
-            "status": "complete",
-            "fill_price": float(fallback_ltp),
-            "filled_quantity": int(expected_qty),
-            "pending_quantity": 0,
-            "order_id": order_id,
-        }
-    last_data, last_error = {}, None
-    for _ in range(ORDER_POLL_ATTEMPTS):
-        time.sleep(ORDER_POLL_INTERVAL_SEC)
-        try:
-            last_data = _fetch_order_details(str(order_id))
-            filled = _safe_int(last_data.get("filled_quantity"), 0)
-            pending = _safe_int(last_data.get("pending_quantity"), 0)
-            avg_px = _safe_float(last_data.get("average_price"), 0.0)
-            broker_status = str(last_data.get("status", "")).strip().lower()
-            if expected_qty > 0 and filled >= expected_qty and avg_px > 0:
-                return {"status": "complete", "fill_price": avg_px, "filled_quantity": filled, "pending_quantity": pending, "order_id": order_id, "broker_status": broker_status}
-            if broker_status in ("rejected", "cancelled", "canceled"):
-                return {"status": "rejected" if broker_status == "rejected" else "cancelled", "fill_price": avg_px, "filled_quantity": filled, "pending_quantity": pending, "order_id": order_id, "broker_status": broker_status}
-        except Exception as exc:
-            last_error = str(exc)
-            log.warning("[ORDER] Status poll failed for %s: %s", order_id, exc)
-    return {"status": "unresolved", "fill_price": _safe_float(last_data.get("average_price"), 0.0), "filled_quantity": _safe_int(last_data.get("filled_quantity"), 0), "pending_quantity": _safe_int(last_data.get("pending_quantity"), 0), "order_id": order_id, "broker_status": str(last_data.get("status", "unknown")), "error": last_error}
-
-
 def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: float, tick_size: float = 0.05) -> dict:
     if int(qty) <= 0 or side not in ("BUY", "SELL") or float(ltp) <= 0:
         return {"status": "error", "message": "Invalid order quantity, side, or price"}
-    if PAPER_MODE:
-        log.info("[PAPER ORDER] %s %s x %s @ ₹%.2f", side, qty, instrument_key, ltp)
-        return {"status": "success", "fill_price": float(ltp), "filled_quantity": int(qty), "order_id": f"PAPER_{int(time.time() * 1000)}"}
 
+    # 1) Step-Up Live Flag Check (उदा. फक्त NIFTY लाईव्ह, बाकी पेपर)
+    if not is_instrument_live(instrument_key):
+        log.info("[PAPER ORDER] %s %s x %s @ ₹%.2f", side, qty, instrument_key, ltp)
+        return {
+            "status": "success",
+            "fill_price": float(ltp),
+            "filled_quantity": int(qty),
+            "order_id": f"PAPER_{int(time.time() * 1000)}",
+        }
+
+    # 2) Unresolved Order Guard
     unresolved = _load_unresolved_orders()
     if unresolved:
-        return {"status": "blocked", "message": "Unresolved broker order(s) exist.", "unresolved_order_ids": list(unresolved.keys())}
+        return {
+            "status": "blocked",
+            "message": "Unresolved broker order(s) exist.",
+            "unresolved_order_ids": list(unresolved.keys()),
+        }
 
+    # 3) Calculate Buffer Limit Price
     is_mcx = instrument_key.startswith("MCX_FO")
     is_eq = instrument_key.startswith("NSE_EQ")
     if is_mcx:
@@ -945,38 +961,52 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
         buffer = 1.015 if side == "BUY" else 0.985
     limit_price = round_to_tick(float(ltp) * buffer, tick_size)
 
-    payload = {
-        "quantity": int(qty), "product": "I", "validity": "DAY", "price": limit_price,
-        "tag": ENGINE_VERSION, "instrument_token": instrument_key,
-        "order_type": "LIMIT", "transaction_type": side,
-        "disclosed_quantity": 0, "trigger_price": 0, "is_amo": False,
-    }
-    try:
-        response = requests.post("https://api.upstox.com/v2/order/place", headers=upstox_headers(), json=payload, timeout=10)
-        response.raise_for_status()
-        body = response.json()
-        if body.get("status") != "success":
-            return {"status": "error", "message": str(body)}
-        order_id = str(body.get("data", {}).get("order_id", "")).strip()
-        if not order_id:
-            return {"status": "unresolved", "message": "Broker response missing order_id"}
-        result = fetch_true_order_fill_price(order_id, 0.0, int(qty))
-        if result["status"] == "complete":
-            log.info("[LIVE ORDER FILLED] %s %s x %s | order=%s | fill=₹%.2f", side, qty, instrument_key, order_id, result["fill_price"])
-            return {"status": "success", **result}
-        cancel_error = None
-        try:
-            cancel_response = requests.post("https://api.upstox.com/v2/order/cancel", headers=upstox_headers(), params={"order_id": order_id}, timeout=8)
-            cancel_response.raise_for_status()
-        except Exception as exc:
-            cancel_error = str(exc)
-        _save_unresolved_order(order_id, {"instrument_key": instrument_key, "requested_quantity": int(qty), "side": side, "average_price": result.get("fill_price", 0.0), "filled_quantity": result.get("filled_quantity", 0), "pending_quantity": result.get("pending_quantity", 0), "broker_status": result.get("broker_status", "unknown"), "cancel_error": cancel_error})
-        return {"status": "unresolved", "message": "Order not fully confirmed.", **result}
-    except requests.RequestException as exc:
-        _save_unresolved_order(f"UNKNOWN_{int(time.time())}", {"instrument_key": instrument_key, "requested_quantity": int(qty), "side": side, "error": str(exc)})
-        return {"status": "unresolved", "message": str(exc)}
-    except Exception as exc:
-        return {"status": "error", "message": str(exc)}
+    # 4) Execute via UpstoxOrderManager (V3 Auto-Slicing + Margin Check + Kill Switch + 60s Poll)
+    om = get_order_manager()
+    if om is not None:
+        om.paper_mode = False  # is_instrument_live() ने आधीच खात्री केली आहे
+        ok, order_id_or_reason = om.place_limit_order(
+            instrument_token=instrument_key,
+            side=side,
+            qty=int(qty),
+            price=limit_price,
+            tag=ENGINE_VERSION,
+            product="I",
+            auto_slice=True,
+        )
+        if not ok:
+            return {"status": "error", "message": str(order_id_or_reason)}
+
+        fill_status, avg_price, reason = om.wait_for_fill(order_id_or_reason, timeout_sec=60, poll_interval=1.5)
+        if fill_status == "complete":
+            log.info(
+                "[LIVE ORDER FILLED] %s %s x %s | order=%s | fill=₹%.2f",
+                side, qty, instrument_key, order_id_or_reason, avg_price
+            )
+            return {
+                "status": "success",
+                "fill_price": float(avg_price or ltp),
+                "filled_quantity": int(qty),
+                "order_id": order_id_or_reason,
+            }
+
+        _save_unresolved_order(
+            order_id_or_reason,
+            {
+                "instrument_key": instrument_key,
+                "requested_quantity": int(qty),
+                "side": side,
+                "status": fill_status,
+                "reason": reason,
+            },
+        )
+        return {
+            "status": "unresolved",
+            "message": f"Order not filled: {fill_status} ({reason})",
+            "order_id": order_id_or_reason,
+        }
+
+    return {"status": "error", "message": "UpstoxOrderManager not available"}
 
 
 # ==============================================================================
@@ -1200,10 +1230,22 @@ class IntradayV3Engine:
         self.bot_status_text = "BOT LIVE"
         session_start_ts = time.time()
 
+        live_list = [
+            name for name, flag in (
+                ("NIFTY", NIFTY_LIVE),
+                ("SENSEX", SENSEX_LIVE),
+                ("BANKNIFTY", BANKNIFTY_LIVE),
+                ("MCX", MCX_LIVE),
+                ("EQ", EQ_LIVE),
+            ) if flag and not PAPER_MODE
+        ]
+        live_banner = ", ".join(live_list) if live_list else "ALL PAPER"
+
         notify(
             f"🌅 <b>{ENGINE_VERSION} • ONLINE</b>\n"
             f"────────────────────────────\n"
             f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
+            f"🚦 <b>Live Scripts:</b> <code>{live_banner}</code>\n"
             f"🧬 <b>Index 32-Bit Engine:</b> <code>10:00 AM &amp; 13:00 PM IST</code>\n"
             f"🛢️ <b>MCX 12-Bit Engine:</b> <code>09:15-22:00 IST (EOD 23:15)</code>\n"
             f"📉 <b>Equity 2-SELL Engine:</b> <code>09:46-09:58 Scan (EOD 15:15)</code>"
