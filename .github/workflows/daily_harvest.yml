@@ -82,6 +82,11 @@ jobs:
           CAPITAL_PER_TRADE: ${{ secrets.CAPITAL_PER_TRADE }}
           MCX_CAPITAL_PER_TRADE: ${{ secrets.MCX_CAPITAL_PER_TRADE }}
           PAPER_MODE: ${{ secrets.PAPER_MODE || 'true' }}
+          NIFTY_LIVE: ${{ secrets.NIFTY_LIVE || 'false' }}
+          SENSEX_LIVE: ${{ secrets.SENSEX_LIVE || 'false' }}
+          BANKNIFTY_LIVE: ${{ secrets.BANKNIFTY_LIVE || 'false' }}
+          MCX_LIVE: ${{ secrets.MCX_LIVE || 'false' }}
+          EQ_LIVE: ${{ secrets.EQ_LIVE || 'false' }}
         run: |
           if [ -f ACCESS_TOKEN.txt ] && [ -s ACCESS_TOKEN.txt ]; then
             FILE_TOKEN=$(cat ACCESS_TOKEN.txt | tr -d '\r\n ')
