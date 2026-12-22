@@ -78,9 +78,11 @@ GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
 GSHEET_ID = os.getenv("GSHEET_ID", "17NC91VerU4oDJK2b78shPE3KML0P-VVR8sj7v4iu0AU").strip()
 PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
 
+# Sandbox Testing Mode (सर्व स्क्रिप्ट्स Sandbox वर टेस्ट करण्यासाठी)
+SANDBOX_MODE = os.getenv("SANDBOX_MODE", "false").strip().lower() == "true"
+SANDBOX_ACCESS_TOKEN = os.getenv("SANDBOX_ACCESS_TOKEN", "").strip()
+
 # Step-up Live Rollout Flags (Jan 1, 2027 onwards)
-# Global PAPER_MODE=true असल्यास सर्व पेपर मोडमध्येच राहतील.
-# फक्त विशिष्ट इन्स्ट्रुमेंट लाईव्ह करण्यासाठी उदा. NIFTY_LIVE=true आणि PAPER_MODE=false ठेवा.
 NIFTY_LIVE = os.getenv("NIFTY_LIVE", "false").strip().lower() == "true"
 SENSEX_LIVE = os.getenv("SENSEX_LIVE", "false").strip().lower() == "true"
 BANKNIFTY_LIVE = os.getenv("BANKNIFTY_LIVE", "false").strip().lower() == "true"
@@ -884,7 +886,7 @@ def fetch_option_chain(spot_key: str, expiry_date: str) -> list:
 
 
 # ==============================================================================
-# 5. ORDER EXECUTION (UPSTOX ORDER MANAGER V3 + STEP-UP LIVE GUARD)
+# 5. ORDER EXECUTION (SANDBOX + LIVE V3 AUTO-SLICING + STEP-UP GUARD)
 # ==============================================================================
 _ORDER_MANAGER_INSTANCE = None
 
@@ -892,11 +894,14 @@ _ORDER_MANAGER_INSTANCE = None
 def get_order_manager():
     global _ORDER_MANAGER_INSTANCE
     if _ORDER_MANAGER_INSTANCE is None and HAS_ORDER_MANAGER:
+        use_sb = SANDBOX_MODE and bool(SANDBOX_ACCESS_TOKEN)
+        token = SANDBOX_ACCESS_TOKEN if use_sb else UPSTOX_ACCESS_TOKEN
         _ORDER_MANAGER_INSTANCE = UpstoxOrderManager(
-            access_token=UPSTOX_ACCESS_TOKEN,
-            paper_mode=PAPER_MODE,
+            access_token=token,
+            paper_mode=PAPER_MODE and not use_sb,
             notify_fn=notify,
-            enable_v3=True,
+            enable_v3=not use_sb,
+            use_sandbox=use_sb,
         )
     return _ORDER_MANAGER_INSTANCE
 
@@ -931,7 +936,34 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
     if int(qty) <= 0 or side not in ("BUY", "SELL") or float(ltp) <= 0:
         return {"status": "error", "message": "Invalid order quantity, side, or price"}
 
-    # 1) Step-Up Live Flag Check (उदा. फक्त NIFTY लाईव्ह, बाकी पेपर)
+    # 1) SANDBOX MODE (सर्व स्क्रिप्ट्स Sandbox वर टेस्ट करा)
+    if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN:
+        om = get_order_manager()
+        if om is not None:
+            is_mcx = instrument_key.startswith("MCX_FO")
+            is_eq = instrument_key.startswith("NSE_EQ")
+            buffer = (1.003 if side == "BUY" else 0.997) if is_mcx else ((1.005 if side == "BUY" else 0.995) if is_eq else (1.015 if side == "BUY" else 0.985))
+            limit_price = round_to_tick(float(ltp) * buffer, tick_size)
+            ok, oid = om.place_limit_order(
+                instrument_token=instrument_key,
+                side=side,
+                qty=int(qty),
+                price=limit_price,
+                tag="SANDBOX_TEST",
+                skip_margin_check=True,
+                product="I",
+                auto_slice=False,
+            )
+            if ok:
+                om.wait_for_fill(oid, timeout_sec=15, poll_interval=1.5)
+            return {
+                "status": "success",
+                "fill_price": float(ltp),
+                "filled_quantity": int(qty),
+                "order_id": oid if ok else f"SB_ERR_{int(time.time() * 1000)}",
+            }
+
+    # 2) Step-Up Live Flag Check (१ जानेवारी २०२७: फक्त NIFTY लाईव्ह, बाकी पेपर)
     if not is_instrument_live(instrument_key):
         log.info("[PAPER ORDER] %s %s x %s @ ₹%.2f", side, qty, instrument_key, ltp)
         return {
@@ -941,7 +973,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
             "order_id": f"PAPER_{int(time.time() * 1000)}",
         }
 
-    # 2) Unresolved Order Guard
+    # 3) Unresolved Order Guard
     unresolved = _load_unresolved_orders()
     if unresolved:
         return {
@@ -950,7 +982,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
             "unresolved_order_ids": list(unresolved.keys()),
         }
 
-    # 3) Calculate Buffer Limit Price
+    # 4) Calculate Buffer Limit Price
     is_mcx = instrument_key.startswith("MCX_FO")
     is_eq = instrument_key.startswith("NSE_EQ")
     if is_mcx:
@@ -961,10 +993,11 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
         buffer = 1.015 if side == "BUY" else 0.985
     limit_price = round_to_tick(float(ltp) * buffer, tick_size)
 
-    # 4) Execute via UpstoxOrderManager (V3 Auto-Slicing + Margin Check + Kill Switch + 60s Poll)
+    # 5) Execute via UpstoxOrderManager (Live V3 Auto-Slicing + Margin Check + Kill Switch)
     om = get_order_manager()
     if om is not None:
-        om.paper_mode = False  # is_instrument_live() ने आधीच खात्री केली आहे
+        om.paper_mode = False
+        om.use_sandbox = False
         ok, order_id_or_reason = om.place_limit_order(
             instrument_token=instrument_key,
             side=side,
@@ -1230,22 +1263,26 @@ class IntradayV3Engine:
         self.bot_status_text = "BOT LIVE"
         session_start_ts = time.time()
 
-        live_list = [
-            name for name, flag in (
-                ("NIFTY", NIFTY_LIVE),
-                ("SENSEX", SENSEX_LIVE),
-                ("BANKNIFTY", BANKNIFTY_LIVE),
-                ("MCX", MCX_LIVE),
-                ("EQ", EQ_LIVE),
-            ) if flag and not PAPER_MODE
-        ]
-        live_banner = ", ".join(live_list) if live_list else "ALL PAPER"
+        if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN:
+            mode_banner = "SANDBOX (ALL SCRIPTS)"
+        elif PAPER_MODE:
+            mode_banner = "PAPER (ALL)"
+        else:
+            live_list = [
+                name for name, flag in (
+                    ("NIFTY", NIFTY_LIVE),
+                    ("SENSEX", SENSEX_LIVE),
+                    ("BANKNIFTY", BANKNIFTY_LIVE),
+                    ("MCX", MCX_LIVE),
+                    ("EQ", EQ_LIVE),
+                ) if flag
+            ]
+            mode_banner = f"LIVE: {', '.join(live_list)}" if live_list else "LIVE (NONE SELECTED)"
 
         notify(
             f"🌅 <b>{ENGINE_VERSION} • ONLINE</b>\n"
             f"────────────────────────────\n"
-            f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Mode:</b> <code>{'PAPER' if PAPER_MODE else 'LIVE'}</code>\n"
-            f"🚦 <b>Live Scripts:</b> <code>{live_banner}</code>\n"
+            f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Mode:</b> <code>{mode_banner}</code>\n"
             f"🧬 <b>Index 32-Bit Engine:</b> <code>10:00 AM &amp; 13:00 PM IST</code>\n"
             f"🛢️ <b>MCX 12-Bit Engine:</b> <code>09:15-22:00 IST (EOD 23:15)</code>\n"
             f"📉 <b>Equity 2-SELL Engine:</b> <code>09:46-09:58 Scan (EOD 15:15)</code>"
@@ -1259,7 +1296,6 @@ class IntradayV3Engine:
             now_ist = datetime.now(IST)
             hhmm = now_ist.strftime("%H:%M")
 
-            # 10:00 AM आणि 13:00 PM स्नॅपशॉट तपासल्याचा स्पष्ट लॉग
             if hhmm in ("09:59", "10:00", "10:01", "12:59", "13:00", "13:01") and hhmm != last_snap_log_hhmm:
                 last_snap_log_hhmm = hhmm
                 log.info(f"[SNAPSHOT CHECK] {hhmm} IST | Running Index 32-Bit Engine (Closed today: {len(self.closed_trades)})")
@@ -1271,7 +1307,6 @@ class IntradayV3Engine:
                 self.shutdown_cleanly(now_ist, "SESSION HANDOVER")
                 break
 
-            # 1. Index 32-Bit Dual-Shift Engine
             if self.bitmask_32 is not None and self.session_sched.get("nse_open", True):
                 try:
                     self.bitmask_32.run_cycle(
@@ -1293,7 +1328,6 @@ class IntradayV3Engine:
                 except Exception as bm_err:
                     log.warning(f"[32BIT ENGINE] Cycle warning: {bm_err}")
 
-            # 2. MCX 12-Bit Balanced Engine (09:15-22:00 IST | 10 Rules)
             if self.mcx_12bit is not None and self.session_sched.get("mcx_open", True):
                 try:
                     self.mcx_12bit.run_cycle(
@@ -1314,7 +1348,6 @@ class IntradayV3Engine:
                 except Exception as m12_err:
                     log.warning(f"[MCX 12-BIT ENGINE] Cycle warning: {m12_err}")
 
-            # 3. Nifty 500 2-SELL Equity Side-Car Engine (09:46-09:58 Scan | EOD 15:15)
             if self.eq_2sell is not None and self.session_sched.get("nse_open", True):
                 try:
                     self.eq_2sell.run_cycle(
