@@ -1,9 +1,9 @@
 {
-  "date": "2026-12-21",
+  "date": "2026-12-22",
   "s1_triggered_dates": {
-    "NIFTY": "2026-12-21",
-    "SENSEX": "2026-12-21",
-    "BANKNIFTY": "2026-12-21"
+    "NIFTY": "2026-12-22",
+    "SENSEX": "2026-12-22",
+    "BANKNIFTY": "2026-12-22"
   },
   "s2_triggered_dates": {
     "NIFTY": "2026-12-21",
@@ -11,33 +11,5 @@
     "BANKNIFTY": "2026-12-21"
   },
   "active_baskets": {},
-  "closed_today": [
-    {
-      "trade_no": 2,
-      "date": "2026-12-21",
-      "entry_time": "12:58:03",
-      "exit_time": "09:30:08",
-      "symbol": "SENSEX",
-      "contract": "83200PE+83500PE",
-      "side": "Bull Put Spread",
-      "qty": 80,
-      "pnl_units": 80,
-      "entry_price": 726.0,
-      "exit_price": 939.55,
-      "peak_price": 939.55,
-      "max_r": 0.0,
-      "points": -39.55,
-      "sl": -3600.0,
-      "target": 3600.0,
-      "exit_reason": "32BIT_NEXTDAY_0930",
-      "gross_pnl": -1582.0,
-      "brokerage": 120.0,
-      "taxes_other": 75.33,
-      "charges": 195.33,
-      "pnl": -1777.33,
-      "day_pnl": -1777.33,
-      "setup": "32BIT_R5_SELL_0010",
-      "code_version": "32BIT_V4.3_DYN_PCT"
-    }
-  ]
+  "closed_today": []
 }
