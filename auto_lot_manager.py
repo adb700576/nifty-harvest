@@ -22,7 +22,7 @@ def load_lot_state() -> dict:
         idx: {
             "capital": cfg["init_cap"],
             "current_lots": 1,
-            "manual_topup": 0.0,  # Top-up करायचे असल्यास इथे रक्कम टाका (उदा. 5000)
+            "manual_topup": 0.0,
         }
         for idx, cfg in DEFAULT_CONFIG.items()
     }
@@ -57,6 +57,7 @@ def evaluate_lots_and_margin(
 ) -> tuple[bool, int, str]:
     """
     Returns: (can_trade, lots, status_message)
+    PAPER मोडमध्ये INSUFFICIENT BALANCE ब्लॉक पूर्णपणे काढून टाकला आहे (किमान 1 Lot नेहमी चालेल).
     """
     idx = index_name.upper().replace(" 50", "")
     if idx not in DEFAULT_CONFIG:
@@ -66,7 +67,7 @@ def evaluate_lots_and_margin(
     state = load_lot_state()
     bucket = state.setdefault(idx, {"capital": cfg["init_cap"], "current_lots": 1, "manual_topup": 0.0})
 
-    # 1. Manual Top-up तपासणी (पेपर किंवा ट्रॅकिंग बकेटमध्ये पैसे जोडणे)
+    # 1. Manual Top-up तपासणी
     topup = float(bucket.get("manual_topup", 0.0))
     if topup > 0:
         bucket["capital"] = round(float(bucket["capital"]) + topup, 2)
@@ -80,27 +81,27 @@ def evaluate_lots_and_margin(
     buf = float(cfg["buffer"])
     max_lots = int(cfg["max_lots"])
 
-    # LIVE मोड असल्यास Upstox चा प्रत्यक्ष बॅलन्स चेक करा
-    live_margin = -1.0
-    if not paper_mode and access_token:
-        live_margin = get_upstox_available_margin(access_token)
-        if live_margin >= 0:
-            cap = min(cap, live_margin)
+    # 2. Insufficient Balance Guard -> फक्त LIVE मोडसाठी! (PAPER मोडमध्ये ब्लॉक होणार नाही)
+    if not paper_mode:
+        live_margin = -1.0
+        if access_token:
+            live_margin = get_upstox_available_margin(access_token)
+            if live_margin >= 0:
+                cap = min(cap, live_margin)
 
-    # 2. Insufficient Balance Guard (1 लॉटसाठीही पैसे कमी पडल्यास!)
-    if cap < cost_1lot:
-        shortfall = round(cost_1lot - cap, 2)
-        alert = (
-            f"⚠️ <b>INSUFFICIENT BALANCE • {idx}</b>\n"
-            f"📌 लागणारा खर्च (1 Lot): <b>₹{cost_1lot:,.2f}</b>\n"
-            f"💰 उपलब्ध बॅलन्स: <b>₹{cap:,.2f}</b>\n"
-            f"🔻 कमतरता (Top-up करा): <b>₹{shortfall:,.2f}</b>\n"
-            f"🛠️ <i>उपाय: Upstox मध्ये पैसे ॲड करा किंवा auto_lot_state.json मध्ये manual_topup अपडेट करा.</i>"
-        )
-        save_lot_state(state)
-        if tg_send_fn:
-            tg_send_fn(alert)
-        return False, 0, alert
+        if cap < cost_1lot:
+            shortfall = round(cost_1lot - cap, 2)
+            alert = (
+                f"⚠️ <b>INSUFFICIENT BALANCE • {idx}</b>\n"
+                f"📌 लागणारा खर्च (1 Lot): <b>₹{cost_1lot:,.2f}</b>\n"
+                f"💰 उपलब्ध बॅलन्स: <b>₹{cap:,.2f}</b>\n"
+                f"🔻 कमतरता (Top-up करा): <b>₹{shortfall:,.2f}</b>\n"
+                f"🛠️ <i>उपाय: Upstox मध्ये पैसे ॲड करा किंवा auto_lot_state.json मध्ये manual_topup अपडेट करा.</i>"
+            )
+            save_lot_state(state)
+            if tg_send_fn:
+                tg_send_fn(alert)
+            return False, 0, alert
 
     # 3. Step-by-Step Auto Lot Scaling (+1 Lot Upgrade / Downgrade with Buffer)
     old_lots = cur_lots
@@ -109,18 +110,18 @@ def evaluate_lots_and_margin(
     elif cur_lots > 1 and cap < (cur_lots * cost_1lot):
         cur_lots -= 1
 
-    bucket["current_lots"] = cur_lots
+    bucket["current_lots"] = max(1, cur_lots)
     save_lot_state(state)
 
-    if cur_lots != old_lots and tg_send_fn:
-        arrow = "⬆️ UPGRADE" if cur_lots > old_lots else "⬇️ DOWNGRADE"
+    if bucket["current_lots"] != old_lots and tg_send_fn:
+        arrow = "⬆️ UPGRADE" if bucket["current_lots"] > old_lots else "⬇️ DOWNGRADE"
         tg_send_fn(
             f"📊 <b>AUTO LOT SWITCH • {idx}</b>\n"
-            f"🔄 {old_lots} Lot → <b>{cur_lots} Lots ({arrow})</b>\n"
+            f"🔄 {old_lots} Lot → <b>{bucket['current_lots']} Lots ({arrow})</b>\n"
             f"💰 बकेट कॅपिटल: ₹{cap:,.2f} | खर्च/लॉट: ₹{cost_1lot:,.2f}"
         )
 
-    return True, cur_lots, f"OK ({cur_lots} Lot)"
+    return True, bucket["current_lots"], f"OK ({bucket['current_lots']} Lot)"
 
 
 def record_bucket_pnl(index_name: str, net_pnl: float) -> None:
