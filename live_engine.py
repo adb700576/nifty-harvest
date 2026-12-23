@@ -1291,14 +1291,39 @@ class IntradayV3Engine:
         self.start_heartbeat_thread()
 
         last_snap_log_hhmm = ""
+        eq_notrade_alert_sent = False
 
         while True:
             now_ist = datetime.now(IST)
             hhmm = now_ist.strftime("%H:%M")
 
+            # Index 32-Bit Snapshot Check + No-Trade Telegram Alert
             if hhmm in ("09:59", "10:00", "10:01", "12:59", "13:00", "13:01") and hhmm != last_snap_log_hhmm:
                 last_snap_log_hhmm = hhmm
                 log.info(f"[SNAPSHOT CHECK] {hhmm} IST | Running Index 32-Bit Engine (Closed today: {len(self.closed_trades)})")
+                if hhmm in ("10:01", "13:01"):
+                    has_active_32 = bool(
+                        self.bitmask_32 is not None and getattr(self.bitmask_32, "active_positions", None)
+                    )
+                    if len(self.closed_trades) == 0 and not has_active_32:
+                        notify(
+                            f"ℹ️ <b>[INDEX 32-BIT CHECK]</b> <code>{hhmm} IST</code>\n"
+                            f"स्नॅपशॉट पूर्ण — आत्ता कोणताही पॅटर्न मॅच झाला नाही.\n"
+                            f"⏳ <b>Status:</b> No Trade Taken"
+                        )
+
+            # Equity 2-SELL No-Trade Telegram Alert (after 09:50 AM scan window)
+            if hhmm == "09:50" and not eq_notrade_alert_sent and self.session_sched.get("nse_open", True):
+                eq_notrade_alert_sent = True
+                has_active_eq = bool(
+                    self.eq_2sell is not None and getattr(self.eq_2sell, "active_positions", None)
+                )
+                if not has_active_eq:
+                    notify(
+                        f"ℹ️ <b>[EQUITY 2-SELL SCAN]</b> <code>{hhmm} IST</code>\n"
+                        f"Nifty 500 स्कॅन पूर्ण — आज कोणताही स्टॉक पॅटर्नमध्ये मॅच झाला नाही.\n"
+                        f"⏳ <b>Status:</b> No Trade Taken"
+                    )
 
             if self.stop_requested:
                 self.shutdown_cleanly(now_ist, "SESSION HANDOVER" if is_scheduled_handover_window(now_ist) else "MANUAL STOP")
