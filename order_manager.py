@@ -3,7 +3,7 @@ import requests
 
 BASE_URL = "https://api.upstox.com"
 HFT_BASE_URL = "https://api-hft.upstox.com"
-SANDBOX_BASE_URL = "https://sandbox.upstox.com"
+SANDBOX_BASE_URL = "https://api-sandbox.upstox.com"
 
 
 class UpstoxOrderManager:
