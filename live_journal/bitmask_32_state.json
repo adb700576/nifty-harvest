@@ -1,53 +1,43 @@
 {
-  "date": "2026-12-23",
+  "date": "2026-12-24",
   "s1_triggered_dates": {
-    "NIFTY": "2026-12-23",
-    "SENSEX": "2026-12-23",
-    "BANKNIFTY": "2026-12-23"
+    "NIFTY": "2026-12-24",
+    "SENSEX": "2026-12-24",
+    "BANKNIFTY": "2026-12-24"
   },
   "s2_triggered_dates": {
-    "NIFTY": "2026-12-23",
-    "SENSEX": "2026-12-23",
-    "BANKNIFTY": "2026-12-23"
+    "NIFTY": "2026-12-24",
+    "SENSEX": "2026-12-24",
+    "BANKNIFTY": "2026-12-24"
   },
-  "active_baskets": {
-    "BANKNIFTY__SHIFT2_1PM__20261223": {
+  "active_baskets": {},
+  "closed_today": [
+    {
       "trade_no": 1,
-      "symbol": "BANKNIFTY",
-      "shift": "SHIFT2_1PM",
-      "rule_tag": "R5_SELL_0010",
-      "strat_name": "Bull Put Spread",
-      "mask_32": "0000000100000000_1010010100000110",
-      "expiry": "2026-12-29",
-      "lots": 2,
-      "spot_entry": 62797.0,
-      "tp_inr": 4709.78,
-      "sl_inr": -4709.78,
-      "entry_date": "2026-12-23",
+      "date": "2026-12-24",
       "entry_time": "12:58:04",
-      "tick_size": 0.05,
-      "legs": [
-        {
-          "instrument_key": "NSE_FO|59924",
-          "strike": 62300,
-          "opt_type": "PE",
-          "tx_side": "BUY",
-          "qty": 60,
-          "entry_price": 212.7,
-          "last_ltp": 212.7
-        },
-        {
-          "instrument_key": "NSE_FO|59930",
-          "strike": 62600,
-          "opt_type": "PE",
-          "tx_side": "SELL",
-          "qty": 60,
-          "entry_price": 306.0,
-          "last_ltp": 306.0
-        }
-      ],
-      "last_net_mtm": 0.0
+      "exit_time": "09:30:01",
+      "symbol": "BANKNIFTY",
+      "contract": "62300PE+62600PE",
+      "side": "Bull Put Spread",
+      "qty": 120,
+      "pnl_units": 120,
+      "entry_price": 518.7,
+      "exit_price": 339.15,
+      "peak_price": 339.15,
+      "max_r": 0.0,
+      "points": 21.75,
+      "sl": -4709.78,
+      "target": 4709.78,
+      "exit_reason": "32BIT_NEXTDAY_0930",
+      "gross_pnl": 1305.0,
+      "brokerage": 120.0,
+      "taxes_other": 83.5,
+      "charges": 203.5,
+      "pnl": 1101.5,
+      "day_pnl": 1101.5,
+      "setup": "32BIT_R5_SELL_0010",
+      "code_version": "32BIT_V4.3_DYN_PCT"
     }
-  },
-  "closed_today": []
+  ]
 }
