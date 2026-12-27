@@ -1367,7 +1367,7 @@ class IntradayV3Engine:
                 except Exception as eq_err:
                     log.warning(f"[EQ_2SELL ENGINE] Cycle warning: {eq_err}")
 
-            if self.vwap_bot is not None and self.session_sched.get("nse_open", True):
+            if self.vwap_bot is not None and (self.session_sched.get("nse_open", True) or self.session_sched.get("mcx_open", True)):               
                 try:
                     self.vwap_bot.run_cycle(
                         now_ist=now_ist, indices_cfg=INDICES, fut_contracts=self.fut_contracts,
