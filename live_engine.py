@@ -49,6 +49,12 @@ except ImportError:
     HAS_TG_DASHBOARD = False
 
 try:
+    from telegram_ai_chat import TelegramAIChat
+    HAS_TG_AI_CHAT = True
+except ImportError:
+    HAS_TG_AI_CHAT = False
+
+try:
     from order_manager import UpstoxOrderManager
     HAS_ORDER_MANAGER = True
 except ImportError:
@@ -1041,6 +1047,12 @@ class IntradayV3Engine:
         self.eq_2sell = Equity2SellEngine(access_token=UPSTOX_ACCESS_TOKEN, paper_mode=PAPER_MODE) if HAS_EQ_2SELL else None
         self.vwap_bot = VwapBotEngine(paper_mode=PAPER_MODE) if HAS_VWAP_BOT else None
         self.ai_agent = AITradingAgent(paper_mode=PAPER_MODE) if HAS_AI_AGENT else None
+        self.tg_ai_chat = (
+            TelegramAIChat(engine=self, tg_token=TELEGRAM_BOT_TOKEN, tg_chat_id=TELEGRAM_CHAT_ID)
+            if HAS_TG_AI_CHAT else None
+        )
+        if self.vwap_bot is not None:
+            self.vwap_bot.tg_ai_chat = self.tg_ai_chat
 
         self.pos_lock = threading.Lock()
         self.closed_trades = []
@@ -1218,6 +1230,8 @@ class IntradayV3Engine:
         threading.Thread(target=_pulse, daemon=True).start()
 
     def shutdown_cleanly(self, now_ist: datetime, reason_label: str):
+        if self.tg_ai_chat is not None:
+            self.tg_ai_chat.stop()
         self.bot_status_text = "MARKET CLOSED"
         self.render_live_dashboard(now_ist.strftime("%H:%M"))
         if self.bitmask_32 is not None:
@@ -1254,6 +1268,8 @@ class IntradayV3Engine:
         self.load_today_state_from_journal()
         self.init_contracts()
         self.start_ws_feed()
+        if self.tg_ai_chat is not None:
+            self.tg_ai_chat.start()
         self.bot_status_text = "BOT LIVE"
         session_start_ts = time.time()
 
@@ -1272,11 +1288,12 @@ class IntradayV3Engine:
 
         ws_state = "ON (V3 FULL)" if self.ws_feed is not None else "REST FALLBACK"
         ai_state = "ON (TICK-BY-TICK SELF-LEARN)" if self.ai_agent is not None else "OFF"
+        chat_state = "ON (GEMINI 2-WAY)" if self.tg_ai_chat is not None else "OFF"
         notify(
             f"🌅 <b>{ENGINE_VERSION} • ONLINE</b>\n"
             f"────────────────────────────\n"
             f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Mode:</b> <code>{mode_banner}</code>\n"
-            f"📡 <b>Market Feed:</b> <code>{ws_state}</code> | 🧠 <b>AI Agent:</b> <code>{ai_state}</code>\n"
+            f"📡 <b>Market Feed:</b> <code>{ws_state}</code> | 🧠 <b>AI Agent:</b> <code>{ai_state}</code> | 💬 <b>TG AI Chat:</b> <code>{chat_state}</code>\n"
             f"🧬 <b>Index 32-Bit Engine:</b> <code>10:00 AM &amp; 13:00 PM IST</code>\n"
             f"⚡ <b>VWAP Bot Engine:</b> <code>09:20-14:45 IST (All Indices | EOD 15:15)</code>\n"
             f"🛢️ <b>MCX 12-Bit Engine:</b> <code>09:15-22:00 IST (EOD 23:15)</code>\n"
@@ -1367,7 +1384,7 @@ class IntradayV3Engine:
                 except Exception as eq_err:
                     log.warning(f"[EQ_2SELL ENGINE] Cycle warning: {eq_err}")
 
-            if self.vwap_bot is not None and (self.session_sched.get("nse_open", True) or self.session_sched.get("mcx_open", True)):               
+            if self.vwap_bot is not None and (self.session_sched.get("nse_open", True) or self.session_sched.get("mcx_open", True)):
                 try:
                     self.vwap_bot.run_cycle(
                         now_ist=now_ist, indices_cfg=INDICES, fut_contracts=self.fut_contracts,
@@ -1379,6 +1396,7 @@ class IntradayV3Engine:
                         add_day_pnl_fn=self._add_day_pnl_for_side_engine,
                         register_closed_trade_fn=self._register_closed_trade_from_side_engine,
                         ws_feed=self.ws_feed, ai_agent=self.ai_agent,
+                        tg_ai_chat=self.tg_ai_chat,
                     )
                 except Exception as vb_err:
                     log.warning(f"[VWAP BOT ENGINE] Cycle warning: {vb_err}")
