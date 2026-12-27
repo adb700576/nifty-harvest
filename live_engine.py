@@ -60,12 +60,18 @@ try:
 except ImportError:
     HAS_VWAP_BOT = False
 
+try:
+    from upstox_ws_v3 import UpstoxMarketFeedV3
+    HAS_WS_V3 = True
+except ImportError:
+    HAS_WS_V3 = False
+
 # ==============================================================================
-# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (32B + MCX 12B + EQ 2S + VWAP)
+# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (V7.3 WS V3 + VWAP)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
-ENGINE_VERSION = "V7.2_TRIPLE_BITMASK_VWAP"
+ENGINE_VERSION = "V7.3_TRIPLE_BITMASK_VWAP_WS3"
 GIT_COMMIT_SHA = os.getenv("GITHUB_SHA", "LOCAL")[:7]
 CODE_BUILD_TAG = f"{ENGINE_VERSION} ({GIT_COMMIT_SHA})"
 
@@ -94,6 +100,8 @@ SENSEX_LIVE = os.getenv("SENSEX_LIVE", "false").strip().lower() == "true"
 BANKNIFTY_LIVE = os.getenv("BANKNIFTY_LIVE", "false").strip().lower() == "true"
 MCX_LIVE = os.getenv("MCX_LIVE", "false").strip().lower() == "true"
 EQ_LIVE = os.getenv("EQ_LIVE", "false").strip().lower() == "true"
+
+_WS_FEED_INSTANCE = None
 
 
 def is_instrument_live(instrument_key: str) -> bool:
@@ -610,7 +618,7 @@ def save_dashboard_id(msg_id: int):
 
 
 # ==============================================================================
-# 4. UPSTOX API HELPERS (CHARGES, CONTRACTS, CANDLES, QUOTES, OPTION CHAIN)
+# 4. UPSTOX API HELPERS (CHARGES, CONTRACTS, CANDLES, QUOTES + WS V3 FIRST)
 # ==============================================================================
 def fetch_exact_trade_charges(instrument_key: str, buy_price: float, sell_price: float, qty: int, seg_type: str) -> dict:
     is_mcx = seg_type == "MCX_FUT"
@@ -789,28 +797,28 @@ def get_dynamic_option_specs(spot_key: str) -> dict:
             timeout=10,
         ).json().get("data", [])
         if not contracts:
-            return {"expiries": [], "lot_size": 1, "freeze_quantity": 1800, "tick_size": 0.05, "step": 50}
+            return {"expiries": [], "lot_size": 0, "freeze_quantity": 0, "tick_size": 0.05, "step": 0}
         today_str = datetime.now(IST).strftime("%Y-%m-%d")
         expiries = sorted({c.get("expiry") for c in contracts if c.get("expiry") and c.get("expiry") >= today_str})
         target_exp = expiries[1] if (expiries and expiries[0] == today_str and len(expiries) > 1) else (expiries[0] if expiries else contracts[0].get("expiry"))
         exp_contracts = [c for c in contracts if c.get("expiry") == target_exp] or contracts
         sample = exp_contracts[0]
-        lot_size = int(sample.get("lot_size", 1))
+        lot_size = int(sample.get("lot_size", 0))
         freeze_qty = int(sample.get("freeze_quantity", lot_size * 24))
         raw_tick = float(sample.get("tick_size", 0.05))
         tick_size = round(raw_tick / 100.0, 4) if raw_tick >= 5.0 else raw_tick
         strikes = sorted({float(c.get("strike_price", 0)) for c in exp_contracts if float(c.get("strike_price", 0)) > 0})
         diffs = [round(strikes[i + 1] - strikes[i], 2) for i in range(len(strikes) - 1) if (strikes[i + 1] - strikes[i]) > 0]
-        step = int(min(diffs)) if diffs else 50
+        step = int(min(diffs)) if diffs else 0
         return {
             "expiries": expiries,
             "lot_size": lot_size,
             "freeze_quantity": freeze_qty,
             "tick_size": tick_size if tick_size > 0 else 0.05,
-            "step": max(step, 1),
+            "step": step,
         }
     except Exception:
-        return {"expiries": [], "lot_size": 1, "freeze_quantity": 1800, "tick_size": 0.05, "step": 50}
+        return {"expiries": [], "lot_size": 0, "freeze_quantity": 0, "tick_size": 0.05, "step": 0}
 
 
 def fetch_intraday_candles(instrument_key: str, interval_min: int = 1) -> pd.DataFrame:
@@ -855,11 +863,24 @@ def fetch_historical_warmup_candles(instrument_key: str, interval_min: int = 15,
 
 
 def fetch_ltp_quote(instrument_keys: list) -> dict:
+    """Checks Upstox WebSocket V3 cache first; falls back to REST API only for missing keys."""
     if not instrument_keys:
         return {}
     normalized = {}
-    for i in range(0, len(instrument_keys), 100):
-        chunk = instrument_keys[i:i + 100]
+    missing = []
+    if _WS_FEED_INSTANCE is not None:
+        ws_map = _WS_FEED_INSTANCE.get_quotes_map(instrument_keys)
+        for k in instrument_keys:
+            nk = k.replace(":", "|")
+            if nk in ws_map:
+                normalized[nk] = ws_map[nk]
+            else:
+                missing.append(k)
+    else:
+        missing = list(instrument_keys)
+
+    for i in range(0, len(missing), 100):
+        chunk = missing[i:i + 100]
         try:
             raw_data = requests.get(
                 "https://api.upstox.com/v2/market-quote/quotes",
@@ -942,7 +963,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
     if int(qty) <= 0 or side not in ("BUY", "SELL") or float(ltp) <= 0:
         return {"status": "error", "message": "Invalid order quantity, side, or price"}
 
-    # 1) SANDBOX MODE (सर्व स्क्रिप्ट्स Sandbox वर टेस्ट करा)
+    # 1) SANDBOX MODE
     if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN:
         om = get_order_manager()
         if om is not None:
@@ -969,7 +990,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
                 "order_id": oid if ok else f"SB_ERR_{int(time.time() * 1000)}",
             }
 
-    # 2) Step-Up Live Flag Check (१ जानेवारी २०२७: फक्त NIFTY लाईव्ह, बाकी पेपर)
+    # 2) Step-Up Live Flag Check
     if not is_instrument_live(instrument_key):
         log.info("[PAPER ORDER] %s %s x %s @ ₹%.2f", side, qty, instrument_key, ltp)
         return {
@@ -999,7 +1020,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
         buffer = 1.015 if side == "BUY" else 0.985
     limit_price = round_to_tick(float(ltp) * buffer, tick_size)
 
-    # 5) Execute via UpstoxOrderManager (Live V3 Auto-Slicing + Margin Check + Kill Switch)
+    # 5) Execute via UpstoxOrderManager
     om = get_order_manager()
     if om is not None:
         om.paper_mode = False
@@ -1049,13 +1070,14 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED V7.2 ORCHESTRATOR (INDEX 32-BIT + MCX 12-BIT + EQ 2-SELL + VWAP BOT)
+# 6. UNIFIED V7.3 ORCHESTRATOR (32-BIT + MCX 12-BIT + EQ 2-SELL + VWAP + WS V3)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
         self.expiries = {}
         self.fut_contracts = {}
         self.mcx_warmup_15m = {}
+        self.ws_feed = None
 
         self.bitmask_32 = (
             Composite32BitDualShiftEngine(
@@ -1205,6 +1227,21 @@ class IntradayV3Engine:
                 cfg["tick_size"] = opt_specs["tick_size"]
                 cfg["step"] = opt_specs["step"]
 
+    def start_ws_feed(self):
+        global _WS_FEED_INSTANCE
+        if not HAS_WS_V3:
+            return
+        ws_keys = ["NSE_INDEX|India VIX"]
+        for idx, cfg in INDICES.items():
+            if cfg.get("spot_key"):
+                ws_keys.append(cfg["spot_key"])
+            fut_ik = self.fut_contracts.get(idx, {}).get("instrument_key")
+            if fut_ik:
+                ws_keys.append(fut_ik)
+        self.ws_feed = UpstoxMarketFeedV3(UPSTOX_ACCESS_TOKEN, ws_keys, mode="full")
+        _WS_FEED_INSTANCE = self.ws_feed
+        self.ws_feed.start()
+
     def render_live_dashboard(self, hhmm: str):
         if not HAS_TG_DASHBOARD:
             return
@@ -1267,6 +1304,7 @@ class IntradayV3Engine:
 
         self.load_today_state_from_journal()
         self.init_contracts()
+        self.start_ws_feed()
         self.bot_status_text = "BOT LIVE"
         session_start_ts = time.time()
 
@@ -1286,10 +1324,12 @@ class IntradayV3Engine:
             ]
             mode_banner = f"LIVE: {', '.join(live_list)}" if live_list else "LIVE (NONE SELECTED)"
 
+        ws_state = "ON (V3 FULL)" if self.ws_feed is not None else "REST FALLBACK"
         notify(
             f"🌅 <b>{ENGINE_VERSION} • ONLINE</b>\n"
             f"────────────────────────────\n"
             f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Mode:</b> <code>{mode_banner}</code>\n"
+            f"📡 <b>Market Feed:</b> <code>{ws_state}</code>\n"
             f"🧬 <b>Index 32-Bit Engine:</b> <code>10:00 AM &amp; 13:00 PM IST</code>\n"
             f"⚡ <b>VWAP Bot Engine:</b> <code>09:20-14:45 IST (All Indices | EOD 15:15)</code>\n"
             f"🛢️ <b>MCX 12-Bit Engine:</b> <code>09:15-22:00 IST (EOD 23:15)</code>\n"
@@ -1414,6 +1454,7 @@ class IntradayV3Engine:
                         get_next_trade_no_fn=self._next_trade_no_for_side_engine,
                         add_day_pnl_fn=self._add_day_pnl_for_side_engine,
                         register_closed_trade_fn=self._register_closed_trade_from_side_engine,
+                        ws_feed=self.ws_feed,
                     )
                 except Exception as vb_err:
                     log.warning(f"[VWAP BOT ENGINE] Cycle warning: {vb_err}")
