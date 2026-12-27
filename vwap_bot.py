@@ -1,9 +1,9 @@
 # ==============================================================================
 # FILE: vwap_bot.py
-# Standalone Side-Engine for VWAP Bot (100% Dynamic + Upstox WS V3 Live Delta)
+# Standalone Side-Engine for VWAP Bot (100% Dynamic + WS V3 + AI Agent V2)
 # Logic  : Strong Cross (0.45 ATR) -> Pullback (0.45 ATR) -> Reject + (+ve OI)
 # Exits  : 1:1 Trail to Exact Brokerage-Covered BE (Upstox Charge API + Live Δ)
-#          + 2-Candle VWAP Exit + Adaptive RR (1:2 / 1:1.5) + 15:15 EOD Exit
+#          + AI Stagnation Exit + AI Rally Trail till 3:15 PM + 2-Candle VWAP
 # ==============================================================================
 import os
 import json
@@ -45,12 +45,6 @@ VWAP_INDEX_CONFIGS = {
 
 
 class VwapBotEngine:
-    """
-    Side-car module invoked from main IntradayV3Engine (live_engine.py).
-    100% Dynamic: lot_size, strike_step, tick_size, exact brokerage charges,
-    and live option delta (via Upstox WS V3) are fetched dynamically.
-    """
-
     def __init__(self, paper_mode: bool = True):
         self.paper_mode = paper_mode
         self.active_positions = {}   # key: sym -> pos dict
@@ -193,9 +187,9 @@ class VwapBotEngine:
         )
 
     def _manage_positions(
-        self, now_ist, b5_latest_map, fetch_quotes_fn, place_order_fn,
+        self, now_ist, b5_full_map, b5_latest_map, fetch_quotes_fn, place_order_fn,
         fetch_charges_fn, record_journal_fn, notify_fn, add_day_pnl_fn,
-        register_closed_trade_fn, ws_feed=None
+        register_closed_trade_fn, ws_feed=None, ai_agent=None
     ):
         if not self.active_positions:
             return
@@ -218,7 +212,8 @@ class VwapBotEngine:
                 pos["peak_opt_px"] = opt_ltp
 
             side = pos["side"]
-            # Check 1:1 Trail to Exact Brokerage-Covered BE (uses WS V3 live delta if available)
+
+            # 1) 1:1 Trail to Exact Brokerage-Covered BE (Live Delta from WS V3)
             if TRAIL_AT_1R and not pos["trailed"]:
                 if (side == "PE" and spot_ltp <= pos["trail_trigger"]) or (side == "CE" and spot_ltp >= pos["trail_trigger"]):
                     est_chg = float(pos.get("est_charges", 0.0))
@@ -233,32 +228,45 @@ class VwapBotEngine:
                         f"SL shifted to <code>{pos['current_sl']:.2f}</code> (covers exact ₹{est_chg:.2f} | Δ={live_delta:.2f})."
                     )
 
-            # Check 2-Candle VWAP Cross Exit flag
-            latest_bar = b5_latest_map.get(sym)
-            vwap_exit_hit = False
-            if EXIT_ON_VWAP_CROSS and pos["trailed"] and latest_bar is not None:
-                if side == "PE" and bool(latest_bar.get("close_above_vwap_2", False)):
-                    vwap_exit_hit = True
-                elif side == "CE" and bool(latest_bar.get("close_below_vwap_2", False)):
-                    vwap_exit_hit = True
-
+            # 2) AI Agent Tick-by-Tick Monitor (Stagnation Exit / Rally Trail)
             exit_reason = None
-            if hhmm >= SQUARE_OFF:
-                exit_reason = "VWAP_SQ_OFF_1515"
-            elif side == "PE":
-                if spot_ltp >= pos["current_sl"]:
-                    exit_reason = "VWAP_TRAIL_BE_BROK" if pos["trailed"] else "VWAP_SL_HIT"
-                elif spot_ltp <= pos["spot_target"]:
-                    exit_reason = f"VWAP_TARGET_1:{pos['rr']}"
-                elif vwap_exit_hit:
-                    exit_reason = "VWAP_EXIT_2C"
-            else:
-                if spot_ltp <= pos["current_sl"]:
-                    exit_reason = "VWAP_TRAIL_BE_BROK" if pos["trailed"] else "VWAP_SL_HIT"
-                elif spot_ltp >= pos["spot_target"]:
-                    exit_reason = f"VWAP_TARGET_1:{pos['rr']}"
-                elif vwap_exit_hit:
-                    exit_reason = "VWAP_EXIT_2C"
+            if ai_agent is not None:
+                dec = ai_agent.manage_active_trade(
+                    sym, pos, spot_ltp, pos.get("fut_key", ""), now_ist, b5_full_map.get(sym)
+                )
+                if dec["action"] == "EXIT_STAGNATION":
+                    exit_reason = dec["reason"]
+                elif dec["action"] == "TRAIL_SL":
+                    pos["current_sl"] = dec["new_sl"]
+                    self._save_state()
+                    notify_fn(f"📈 <b>[AI AGENT] {sym}</b> → {dec['reason']} | SL: <code>{pos['current_sl']:.2f}</code>")
+
+            # 3) Standard Exits (Square-Off, SL, Target if not rally-extended, 2-Candle VWAP)
+            if not exit_reason:
+                latest_bar = b5_latest_map.get(sym)
+                vwap_exit_hit = False
+                if EXIT_ON_VWAP_CROSS and pos["trailed"] and latest_bar is not None:
+                    if side == "PE" and bool(latest_bar.get("close_above_vwap_2", False)):
+                        vwap_exit_hit = True
+                    elif side == "CE" and bool(latest_bar.get("close_below_vwap_2", False)):
+                        vwap_exit_hit = True
+
+                if hhmm >= SQUARE_OFF:
+                    exit_reason = "VWAP_SQ_OFF_1515"
+                elif side == "PE":
+                    if spot_ltp >= pos["current_sl"]:
+                        exit_reason = "VWAP_TRAIL_BE_BROK" if pos["trailed"] else "VWAP_SL_HIT"
+                    elif (not pos.get("extend_rally")) and spot_ltp <= pos["spot_target"]:
+                        exit_reason = f"VWAP_TARGET_1:{pos['rr']}"
+                    elif vwap_exit_hit:
+                        exit_reason = "VWAP_EXIT_2C"
+                else:
+                    if spot_ltp <= pos["current_sl"]:
+                        exit_reason = "VWAP_TRAIL_BE_BROK" if pos["trailed"] else "VWAP_SL_HIT"
+                    elif (not pos.get("extend_rally")) and spot_ltp >= pos["spot_target"]:
+                        exit_reason = f"VWAP_TARGET_1:{pos['rr']}"
+                    elif vwap_exit_hit:
+                        exit_reason = "VWAP_EXIT_2C"
 
             if not exit_reason:
                 continue
@@ -279,6 +287,10 @@ class VwapBotEngine:
             ch = fetch_charges_fn(pos["opt_key"], pos["opt_entry"], exit_opt_px, int(pos["qty"]), "INDEX_OPT")
             net_pnl = round(gross - ch["total"], 2)
             day_pnl = add_day_pnl_fn(net_pnl)
+
+            # AI Self-Learning Update
+            if ai_agent is not None:
+                ai_agent.learn_from_trade(sym, net_pnl, exit_reason)
 
             row = {
                 "trade_no": pos["trade_no"],
@@ -305,7 +317,7 @@ class VwapBotEngine:
                 "pnl": net_pnl,
                 "day_pnl": day_pnl,
                 "setup": f"VWAP_BOT_{side}",
-                "code_version": "VWAP_BOT_V3_WS",
+                "code_version": "VWAP_BOT_V4_AI",
             }
             if register_closed_trade_fn is not None:
                 register_closed_trade_fn(row)
@@ -322,12 +334,13 @@ class VwapBotEngine:
         fetch_intraday_fn, fetch_chain_fn, fetch_quotes_fn,
         place_order_fn, fetch_charges_fn, record_journal_fn,
         notify_fn, get_next_trade_no_fn, add_day_pnl_fn,
-        register_closed_trade_fn=None, ws_feed=None
+        register_closed_trade_fn=None, ws_feed=None, ai_agent=None
     ):
         self._reset_if_new_day(now_ist)
         hhmm = now_ist.strftime("%H:%M")
 
         b5_latest_map = {}
+        b5_full_map = {}
 
         for sym, vcfg in VWAP_INDEX_CONFIGS.items():
             if not vcfg.get("enabled", True):
@@ -346,7 +359,7 @@ class VwapBotEngine:
             if b5.empty or len(b5) < 4:
                 continue
 
-            # Latest closed 5m candle
+            b5_full_map[sym] = b5
             closed_idx = len(b5) - 2
             closed_row = b5.iloc[closed_idx]
             b5_latest_map[sym] = closed_row
@@ -357,7 +370,6 @@ class VwapBotEngine:
             self.last_eval_bar_ts[sym] = bar_ts
             self._save_state()
 
-            # Only scan entries if not already in a trade on this index
             if sym in self.active_positions or not (ENTRY_START <= hhmm <= ENTRY_END):
                 if bool(closed_row["strong_bear_cross"]):
                     self.last_bear_idx[sym] = closed_idx
@@ -365,7 +377,6 @@ class VwapBotEngine:
                     self.last_bull_idx[sym] = closed_idx
                 continue
 
-            # Check Strong Cross -> Pullback -> Rejection
             lb_bear = self.last_bear_idx.get(sym, -999)
             lb_bull = self.last_bull_idx.get(sym, -999)
             was_bear_recent = (0 < (closed_idx - lb_bear) <= LOOKBACK_BREAK)
@@ -387,7 +398,6 @@ class VwapBotEngine:
                 and oi_ok
             )
 
-            # Update crossover memory AFTER checking rejection
             if bool(closed_row["strong_bear_cross"]):
                 self.last_bear_idx[sym] = closed_idx
             if bool(closed_row["strong_bull_cross"]):
@@ -408,13 +418,24 @@ class VwapBotEngine:
             if fut_risk <= vcfg["min_risk"]:
                 continue
 
-            # Strictly fetch lot_size, step, tick_size from Upstox API (no hardcoded fallback)
+            # AI Agent Entry Gate & Rally Extension Decision
+            extend_rally = False
+            ai_reason = "NO_AI"
+            if ai_agent is not None:
+                approved, score, extend_rally, ai_reason = ai_agent.evaluate_entry(
+                    sym, side, b5, fut_key, float(closed_row["oi_chg"]), now_ist
+                )
+                if not approved:
+                    log.info(f"[VWAP BOT {sym}] Entry blocked by AI Agent: {ai_reason}")
+                    continue
+
+            # Strictly fetch lot_size, step, tick_size from Upstox API
             step = int(cfg.get("step") or 0)
             lot_qty = int(cfg.get("lot_size") or 0)
             tick_sz = float(cfg.get("tick_size") or 0.05)
             valid_exps = expiries_map.get(sym, [])
             if step <= 0 or lot_qty <= 0 or not valid_exps:
-                log.warning(f"[VWAP BOT {sym}] Dynamic API specs missing (step={step}, lot={lot_qty}). Skipping trade safely.")
+                log.warning(f"[VWAP BOT {sym}] Dynamic API specs missing (step={step}, lot={lot_qty}). Skipping.")
                 continue
 
             rr = WIDE_SL_RR if fut_risk > vcfg["wide_sl"] else DEFAULT_RR
@@ -427,7 +448,6 @@ class VwapBotEngine:
                 log.warning(f"[VWAP BOT {sym}] ATM Option quote missing for {atm_strike} {side}")
                 continue
 
-            # Subscribe ATM Option to WS V3 immediately for live LTP & Greeks
             if ws_feed is not None:
                 ws_feed.subscribe([opt["instrument_key"]], mode="full")
 
@@ -438,7 +458,6 @@ class VwapBotEngine:
             fill_opt = float(res["fill_price"])
             t_no = get_next_trade_no_fn()
 
-            # Dynamic exact brokerage + taxes from Upstox Charge API + Live Delta from WS V3
             live_delta = ws_feed.get_live_delta(opt["instrument_key"], fallback=OPTION_DELTA_FB) if ws_feed is not None else OPTION_DELTA_FB
             est_charges = float(fetch_charges_fn(opt["instrument_key"], fill_opt, fill_opt, lot_qty, "INDEX_OPT").get("total", 0.0))
             brok_spot_buf = (est_charges / max(lot_qty, 1)) / max(live_delta, 0.15)
@@ -462,6 +481,7 @@ class VwapBotEngine:
                 "symbol": sym,
                 "contract": contract_label,
                 "spot_key": spot_key,
+                "fut_key": fut_key,
                 "opt_key": opt["instrument_key"],
                 "side": side,
                 "qty": lot_qty,
@@ -479,21 +499,22 @@ class VwapBotEngine:
                 "trail_trigger": trail_trigger,
                 "be_sl_price": be_sl_price,
                 "trailed": False,
+                "extend_rally": bool(extend_rally),
                 "rr": rr,
                 "entry_time": now_ist.strftime("%H:%M:%S"),
             }
             self._save_state()
 
+            rally_tag = " | <b>RALLY HOLD 3:15 PM</b>" if extend_rally else f" | Target (1:{rr}): {spot_target:.2f}"
             notify_fn(
                 f"\n⚡ <b>VWAP BOT ENTRY #{t_no} • {sym}</b>\n"
                 f"📌 <b>Option:</b> <code>{contract_label}</code> x{lot_qty} @ <b>₹{fill_opt:.2f}</b> (Δ={live_delta:.2f})\n"
-                f"🎯 <b>Spot Entry:</b> {spot_entry:.2f} | <b>SL:</b> {spot_sl:.2f} | <b>Target (1:{rr}):</b> {spot_target:.2f}\n"
-                f"🛡️ <b>BE+Brok Trigger (1:1):</b> {trail_trigger:.2f} → SL {be_sl_price:.2f} (<i>Est. Chg ₹{est_charges:.2f} | +ve OI</i>)"
+                f"🎯 <b>Spot Entry:</b> {spot_entry:.2f} | <b>SL:</b> {spot_sl:.2f}{rally_tag}\n"
+                f"🧠 <b>AI:</b> <code>{ai_reason}</code>"
             )
 
-        # Manage open VWAP Bot positions every cycle
         self._manage_positions(
-            now_ist, b5_latest_map, fetch_quotes_fn, place_order_fn,
+            now_ist, b5_full_map, b5_latest_map, fetch_quotes_fn, place_order_fn,
             fetch_charges_fn, record_journal_fn, notify_fn, add_day_pnl_fn,
-            register_closed_trade_fn, ws_feed=ws_feed,
+            register_closed_trade_fn, ws_feed=ws_feed, ai_agent=ai_agent,
         )
