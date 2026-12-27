@@ -3,6 +3,7 @@
 # Upstox Market Data Feed V3 Client (using upstox_client.MarketDataStreamerV3)
 # Supports: ltpc, option_greeks, full, full_d30 | Methods: sub, change_mode, unsub
 # Captures: LTPC, Greeks (delta/theta/gamma/vega/rho), OHLC (1d/I1), ATP, OI, CAS
+# Includes: on_tick_cb hook for real-time tick-by-tick AI Agent capture
 # ==============================================================================
 import threading
 import logging
@@ -18,9 +19,10 @@ log = logging.getLogger("UPSTOX_WS_V3")
 
 
 class UpstoxMarketFeedV3:
-    def __init__(self, access_token: str, initial_keys: list = None, mode: str = "full"):
+    def __init__(self, access_token: str, initial_keys: list = None, mode: str = "full", on_tick_cb=None):
         self.access_token = access_token
         self.mode = mode  # "ltpc" | "option_greeks" | "full" | "full_d30"
+        self.on_tick_cb = on_tick_cb
         self.subscribed_keys = list(dict.fromkeys(initial_keys or []))
         self._lock = threading.Lock()
         self._cache = {}
@@ -50,7 +52,6 @@ class UpstoxMarketFeedV3:
                 self._streamer.on("message", self._on_message)
                 self._streamer.on("error", lambda err: log.warning(f"[WS V3 ERROR] {err}"))
                 self._streamer.on("close", lambda *args: log.info("[WS V3] Connection closed."))
-                # Auto-reconnect enabled; binary protobuf handled by SDK
                 self._streamer.auto_reconnect(True, 5, 10)
                 log.info(f"[WS V3] Connecting {len(self.subscribed_keys)} keys in '{self.mode}' mode...")
                 self._streamer.connect()
@@ -73,7 +74,7 @@ class UpstoxMarketFeedV3:
                 log.warning(f"[WS V3] Subscribe warning: {e}")
 
     def change_mode(self, keys: list, new_mode: str):
-        """method: 'change_mode' — switches mode (e.g. ltpc -> full) without re-subscribing."""
+        """method: 'change_mode' — switches mode without re-subscribing."""
         if not keys or not new_mode or self._streamer is None:
             return
         try:
@@ -100,7 +101,7 @@ class UpstoxMarketFeedV3:
 
         msg_type = message.get("type")
 
-        # 1) First tick: market_info (segmentStatus, casMarketStatus, preOpenSessionStatus)
+        # 1) First tick: market_info
         if msg_type == "market_info":
             mi = message.get("marketInfo") or {}
             with self._lock:
@@ -115,6 +116,7 @@ class UpstoxMarketFeedV3:
             return
         now_ts = time.time()
 
+        tick_dispatch = []
         with self._lock:
             for ik, data in feeds.items():
                 norm_key = ik.replace(":", "|")
@@ -171,7 +173,7 @@ class UpstoxMarketFeedV3:
                     entry["tbq"] = float(mff.get("tbq") or entry.get("tbq", 0.0))
                     entry["tsq"] = float(mff.get("tsq") or entry.get("tsq", 0.0))
 
-                    # CAS (Closing Auction Session) fields
+                    # CAS fields
                     if mff.get("iep") is not None:
                         entry["iep"] = float(mff["iep"])
                     elif ltpc.get("iep") is not None:
@@ -198,6 +200,15 @@ class UpstoxMarketFeedV3:
                             entry["ohlc_1d"] = bar
 
                 self._cache[norm_key] = entry
+                if self.on_tick_cb is not None:
+                    tick_dispatch.append((norm_key, dict(entry)))
+
+        # Invoke AI Agent tick callback outside lock
+        for nk, tick_copy in tick_dispatch:
+            try:
+                self.on_tick_cb(nk, tick_copy)
+            except Exception:
+                pass
 
     def get_tick(self, instrument_key: str) -> dict:
         with self._lock:
