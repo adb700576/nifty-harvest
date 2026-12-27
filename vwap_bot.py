@@ -59,6 +59,7 @@ VWAP_INDEX_CONFIGS = {
 class VwapBotEngine:
     def __init__(self, paper_mode: bool = True):
         self.paper_mode = paper_mode
+        self.tg_ai_chat = None
         self.active_positions = {}   # key: sym -> pos dict
         self.last_eval_bar_ts = {}   # key: sym -> last evaluated bar timestamp
         self.last_bear_idx = {}      # key: sym -> bar count index
@@ -373,10 +374,12 @@ class VwapBotEngine:
         fetch_intraday_fn, fetch_chain_fn, fetch_quotes_fn,
         place_order_fn, fetch_charges_fn, record_journal_fn,
         notify_fn, get_next_trade_no_fn, add_day_pnl_fn,
-        register_closed_trade_fn=None, ws_feed=None, ai_agent=None
+        register_closed_trade_fn=None, ws_feed=None, ai_agent=None,
+        tg_ai_chat=None
     ):
         self._reset_if_new_day(now_ist)
         hhmm = now_ist.strftime("%H:%M")
+        active_tg_chat = tg_ai_chat if tg_ai_chat is not None else self.tg_ai_chat
 
         b_latest_map = {}
         b_full_map = {}
@@ -477,6 +480,13 @@ class VwapBotEngine:
             pnl_units = int(cfg.get("pnl_multiplier") or lot_qty)
             tick_sz = float(cfg.get("tick_size") or 0.05)
             rr = WIDE_SL_RR if fut_risk > vcfg["wide_sl"] else DEFAULT_RR
+
+            # Telegram Two-Way AI Permission Gate (Auto-Take after 60s if no reply)
+            if active_tg_chat is not None:
+                perm_msg = f"⚡ <b>{sym}</b> मध्ये चांगला <b>{ai_side}</b> सेटअप आला आहे (<code>{ai_reason}</code>). मी ट्रेड घेत आहे!"
+                if not active_tg_chat.ask_trade_permission_auto(perm_msg, timeout_sec=60):
+                    log.info(f"[VWAP BOT {sym}] Trade skipped by user on Telegram.")
+                    continue
 
             if is_mcx:
                 # --- MCX 15-MIN FUTURES EXECUTION ---
