@@ -66,12 +66,18 @@ try:
 except ImportError:
     HAS_WS_V3 = False
 
+try:
+    from ai_trading_agent import AITradingAgent
+    HAS_AI_AGENT = True
+except ImportError:
+    HAS_AI_AGENT = False
+
 # ==============================================================================
-# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (V7.3 WS V3 + VWAP)
+# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (V7.4 AI + WS V3)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
-ENGINE_VERSION = "V7.3_TRIPLE_BITMASK_VWAP_WS3"
+ENGINE_VERSION = "V7.4_BITMASK_VWAP_WS3_AI"
 GIT_COMMIT_SHA = os.getenv("GITHUB_SHA", "LOCAL")[:7]
 CODE_BUILD_TAG = f"{ENGINE_VERSION} ({GIT_COMMIT_SHA})"
 
@@ -90,11 +96,9 @@ GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
 GSHEET_ID = os.getenv("GSHEET_ID", "17NC91VerU4oDJK2b78shPE3KML0P-VVR8sj7v4iu0AU").strip()
 PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
 
-# Sandbox Testing Mode (सर्व स्क्रिप्ट्स Sandbox वर टेस्ट करण्यासाठी)
 SANDBOX_MODE = os.getenv("SANDBOX_MODE", "false").strip().lower() == "true"
 SANDBOX_ACCESS_TOKEN = os.getenv("SANDBOX_ACCESS_TOKEN", "").strip()
 
-# Step-up Live Rollout Flags (Jan 1, 2027 onwards)
 NIFTY_LIVE = os.getenv("NIFTY_LIVE", "false").strip().lower() == "true"
 SENSEX_LIVE = os.getenv("SENSEX_LIVE", "false").strip().lower() == "true"
 BANKNIFTY_LIVE = os.getenv("BANKNIFTY_LIVE", "false").strip().lower() == "true"
@@ -105,7 +109,6 @@ _WS_FEED_INSTANCE = None
 
 
 def is_instrument_live(instrument_key: str) -> bool:
-    """दिलेला instrument_key खऱ्या (LIVE) ऑर्डरसाठी चालू आहे का ते तपासते."""
     if PAPER_MODE:
         return False
     ik = str(instrument_key or "").upper()
@@ -125,12 +128,10 @@ def is_instrument_live(instrument_key: str) -> bool:
 _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
 
-# Session Windows
-SESSION_MAX_RUNTIME_SEC = 21600  # 6 hours continuous runtime
+SESSION_MAX_RUNTIME_SEC = 21600
 INDEX_EXIT_TIME = "15:25"
 MCX_EXIT_TIME = "23:15"
 DASHBOARD_PULSE_SEC = 10.0
-
 DEFAULT_ATM_DELTA = 0.50
 
 JOURNAL_FILE = "live_journal/trade_journal.csv"
@@ -148,7 +149,6 @@ JOURNAL_FIELDNAMES = [
 ]
 
 LEGACY_24_FIELDNAMES = JOURNAL_FIELDNAMES[:-1]
-
 LEGACY_22_FIELDNAMES = [
     "trade_no", "date", "entry_time", "exit_time", "symbol", "contract", "side",
     "qty", "pnl_units", "entry_price", "exit_price",
@@ -248,16 +248,9 @@ def check_live_exchange_status(exchange: str = "NSE") -> str:
 def inspect_special_session_schedule(now_ist: datetime) -> dict:
     d_str = now_ist.strftime("%Y-%m-%d")
     info = {
-        "is_holiday": False,
-        "description": "",
-        "nse_open": True,
-        "nse_start": "09:15",
-        "nse_end": "15:15",
-        "nse_exit": INDEX_EXIT_TIME,
-        "mcx_open": True,
-        "mcx_start": "09:15",
-        "mcx_end": "22:00",
-        "mcx_exit": MCX_EXIT_TIME,
+        "is_holiday": False, "description": "",
+        "nse_open": True, "nse_start": "09:15", "nse_end": "15:15", "nse_exit": INDEX_EXIT_TIME,
+        "mcx_open": True, "mcx_start": "09:15", "mcx_end": "22:00", "mcx_exit": MCX_EXIT_TIME,
         "is_muhurat": False,
     }
     try:
@@ -863,7 +856,6 @@ def fetch_historical_warmup_candles(instrument_key: str, interval_min: int = 15,
 
 
 def fetch_ltp_quote(instrument_keys: list) -> dict:
-    """Checks Upstox WebSocket V3 cache first; falls back to REST API only for missing keys."""
     if not instrument_keys:
         return {}
     normalized = {}
@@ -963,7 +955,6 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
     if int(qty) <= 0 or side not in ("BUY", "SELL") or float(ltp) <= 0:
         return {"status": "error", "message": "Invalid order quantity, side, or price"}
 
-    # 1) SANDBOX MODE
     if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN:
         om = get_order_manager()
         if om is not None:
@@ -972,35 +963,23 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
             buffer = (1.003 if side == "BUY" else 0.997) if is_mcx else ((1.005 if side == "BUY" else 0.995) if is_eq else (1.015 if side == "BUY" else 0.985))
             limit_price = round_to_tick(float(ltp) * buffer, tick_size)
             ok, oid = om.place_limit_order(
-                instrument_token=instrument_key,
-                side=side,
-                qty=int(qty),
-                price=limit_price,
-                tag="SANDBOX_TEST",
-                skip_margin_check=True,
-                product="I",
-                auto_slice=False,
+                instrument_token=instrument_key, side=side, qty=int(qty), price=limit_price,
+                tag="SANDBOX_TEST", skip_margin_check=True, product="I", auto_slice=False,
             )
             if ok:
                 om.wait_for_fill(oid, timeout_sec=15, poll_interval=1.5)
             return {
-                "status": "success",
-                "fill_price": float(ltp),
-                "filled_quantity": int(qty),
-                "order_id": oid if ok else f"SB_ERR_{int(time.time() * 1000)}",
+                "status": "success", "fill_price": float(ltp),
+                "filled_quantity": int(qty), "order_id": oid if ok else f"SB_ERR_{int(time.time() * 1000)}",
             }
 
-    # 2) Step-Up Live Flag Check
     if not is_instrument_live(instrument_key):
         log.info("[PAPER ORDER] %s %s x %s @ ₹%.2f", side, qty, instrument_key, ltp)
         return {
-            "status": "success",
-            "fill_price": float(ltp),
-            "filled_quantity": int(qty),
-            "order_id": f"PAPER_{int(time.time() * 1000)}",
+            "status": "success", "fill_price": float(ltp),
+            "filled_quantity": int(qty), "order_id": f"PAPER_{int(time.time() * 1000)}",
         }
 
-    # 3) Unresolved Order Guard
     unresolved = _load_unresolved_orders()
     if unresolved:
         return {
@@ -1009,68 +988,38 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
             "unresolved_order_ids": list(unresolved.keys()),
         }
 
-    # 4) Calculate Buffer Limit Price
     is_mcx = instrument_key.startswith("MCX_FO")
     is_eq = instrument_key.startswith("NSE_EQ")
-    if is_mcx:
-        buffer = 1.003 if side == "BUY" else 0.997
-    elif is_eq:
-        buffer = 1.005 if side == "BUY" else 0.995
-    else:
-        buffer = 1.015 if side == "BUY" else 0.985
+    buffer = (1.003 if side == "BUY" else 0.997) if is_mcx else ((1.005 if side == "BUY" else 0.995) if is_eq else (1.015 if side == "BUY" else 0.985))
     limit_price = round_to_tick(float(ltp) * buffer, tick_size)
 
-    # 5) Execute via UpstoxOrderManager
     om = get_order_manager()
     if om is not None:
         om.paper_mode = False
         om.use_sandbox = False
         ok, order_id_or_reason = om.place_limit_order(
-            instrument_token=instrument_key,
-            side=side,
-            qty=int(qty),
-            price=limit_price,
-            tag=ENGINE_VERSION,
-            product="I",
-            auto_slice=True,
+            instrument_token=instrument_key, side=side, qty=int(qty), price=limit_price,
+            tag=ENGINE_VERSION, product="I", auto_slice=True,
         )
         if not ok:
             return {"status": "error", "message": str(order_id_or_reason)}
 
         fill_status, avg_price, reason = om.wait_for_fill(order_id_or_reason, timeout_sec=60, poll_interval=1.5)
         if fill_status == "complete":
-            log.info(
-                "[LIVE ORDER FILLED] %s %s x %s | order=%s | fill=₹%.2f",
-                side, qty, instrument_key, order_id_or_reason, avg_price
-            )
-            return {
-                "status": "success",
-                "fill_price": float(avg_price or ltp),
-                "filled_quantity": int(qty),
-                "order_id": order_id_or_reason,
-            }
+            log.info("[LIVE ORDER FILLED] %s %s x %s | order=%s | fill=₹%.2f", side, qty, instrument_key, order_id_or_reason, avg_price)
+            return {"status": "success", "fill_price": float(avg_price or ltp), "filled_quantity": int(qty), "order_id": order_id_or_reason}
 
         _save_unresolved_order(
             order_id_or_reason,
-            {
-                "instrument_key": instrument_key,
-                "requested_quantity": int(qty),
-                "side": side,
-                "status": fill_status,
-                "reason": reason,
-            },
+            {"instrument_key": instrument_key, "requested_quantity": int(qty), "side": side, "status": fill_status, "reason": reason},
         )
-        return {
-            "status": "unresolved",
-            "message": f"Order not filled: {fill_status} ({reason})",
-            "order_id": order_id_or_reason,
-        }
+        return {"status": "unresolved", "message": f"Order not filled: {fill_status} ({reason})", "order_id": order_id_or_reason}
 
     return {"status": "error", "message": "UpstoxOrderManager not available"}
 
 
 # ==============================================================================
-# 6. UNIFIED V7.3 ORCHESTRATOR (32-BIT + MCX 12-BIT + EQ 2-SELL + VWAP + WS V3)
+# 6. UNIFIED V7.4 ORCHESTRATOR (32B + MCX 12B + EQ 2S + VWAP + WS V3 + AI AGENT)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1089,14 +1038,9 @@ class IntradayV3Engine:
             if HAS_BITMASK_32 else None
         )
         self.mcx_12bit = MCX12BitEngine(paper_mode=PAPER_MODE) if HAS_MCX_12BIT else None
-        self.eq_2sell = (
-            Equity2SellEngine(
-                access_token=UPSTOX_ACCESS_TOKEN,
-                paper_mode=PAPER_MODE,
-            )
-            if HAS_EQ_2SELL else None
-        )
+        self.eq_2sell = Equity2SellEngine(access_token=UPSTOX_ACCESS_TOKEN, paper_mode=PAPER_MODE) if HAS_EQ_2SELL else None
         self.vwap_bot = VwapBotEngine(paper_mode=PAPER_MODE) if HAS_VWAP_BOT else None
+        self.ai_agent = AITradingAgent(paper_mode=PAPER_MODE) if HAS_AI_AGENT else None
 
         self.pos_lock = threading.Lock()
         self.closed_trades = []
@@ -1238,7 +1182,12 @@ class IntradayV3Engine:
             fut_ik = self.fut_contracts.get(idx, {}).get("instrument_key")
             if fut_ik:
                 ws_keys.append(fut_ik)
-        self.ws_feed = UpstoxMarketFeedV3(UPSTOX_ACCESS_TOKEN, ws_keys, mode="full")
+        self.ws_feed = UpstoxMarketFeedV3(
+            UPSTOX_ACCESS_TOKEN,
+            ws_keys,
+            mode="full",
+            on_tick_cb=(self.ai_agent.on_tick if self.ai_agent is not None else None),
+        )
         _WS_FEED_INSTANCE = self.ws_feed
         self.ws_feed.start()
 
@@ -1315,21 +1264,19 @@ class IntradayV3Engine:
         else:
             live_list = [
                 name for name, flag in (
-                    ("NIFTY", NIFTY_LIVE),
-                    ("SENSEX", SENSEX_LIVE),
-                    ("BANKNIFTY", BANKNIFTY_LIVE),
-                    ("MCX", MCX_LIVE),
-                    ("EQ", EQ_LIVE),
+                    ("NIFTY", NIFTY_LIVE), ("SENSEX", SENSEX_LIVE),
+                    ("BANKNIFTY", BANKNIFTY_LIVE), ("MCX", MCX_LIVE), ("EQ", EQ_LIVE),
                 ) if flag
             ]
             mode_banner = f"LIVE: {', '.join(live_list)}" if live_list else "LIVE (NONE SELECTED)"
 
         ws_state = "ON (V3 FULL)" if self.ws_feed is not None else "REST FALLBACK"
+        ai_state = "ON (TICK-BY-TICK SELF-LEARN)" if self.ai_agent is not None else "OFF"
         notify(
             f"🌅 <b>{ENGINE_VERSION} • ONLINE</b>\n"
             f"────────────────────────────\n"
             f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Mode:</b> <code>{mode_banner}</code>\n"
-            f"📡 <b>Market Feed:</b> <code>{ws_state}</code>\n"
+            f"📡 <b>Market Feed:</b> <code>{ws_state}</code> | 🧠 <b>AI Agent:</b> <code>{ai_state}</code>\n"
             f"🧬 <b>Index 32-Bit Engine:</b> <code>10:00 AM &amp; 13:00 PM IST</code>\n"
             f"⚡ <b>VWAP Bot Engine:</b> <code>09:20-14:45 IST (All Indices | EOD 15:15)</code>\n"
             f"🛢️ <b>MCX 12-Bit Engine:</b> <code>09:15-22:00 IST (EOD 23:15)</code>\n"
@@ -1345,7 +1292,6 @@ class IntradayV3Engine:
             now_ist = datetime.now(IST)
             hhmm = now_ist.strftime("%H:%M")
 
-            # Index 32-Bit Snapshot Check + No-Trade Telegram Alert
             if hhmm in ("09:59", "10:00", "10:01", "12:59", "13:00", "13:01") and hhmm != last_snap_log_hhmm:
                 last_snap_log_hhmm = hhmm
                 log.info(f"[SNAPSHOT CHECK] {hhmm} IST | Running Index 32-Bit Engine (Closed today: {len(self.closed_trades)})")
@@ -1360,7 +1306,6 @@ class IntradayV3Engine:
                             f"⏳ <b>Status:</b> No Trade Taken"
                         )
 
-            # Equity 2-SELL No-Trade Telegram Alert (after 09:50 AM scan window)
             if hhmm == "09:50" and not eq_notrade_alert_sent and self.session_sched.get("nse_open", True):
                 eq_notrade_alert_sent = True
                 has_active_eq = bool(
@@ -1383,17 +1328,11 @@ class IntradayV3Engine:
             if self.bitmask_32 is not None and self.session_sched.get("nse_open", True):
                 try:
                     self.bitmask_32.run_cycle(
-                        now_ist=now_ist,
-                        indices_cfg=INDICES,
-                        expiries_map=self.expiries,
-                        fetch_warmup_fn=fetch_historical_warmup_candles,
-                        fetch_intraday_fn=fetch_intraday_candles,
-                        fetch_chain_fn=fetch_option_chain,
-                        fetch_quotes_fn=fetch_ltp_quote,
-                        place_order_fn=place_marketable_limit_order,
-                        fetch_charges_fn=fetch_exact_trade_charges,
-                        record_journal_fn=record_trade_journal,
-                        notify_fn=notify,
+                        now_ist=now_ist, indices_cfg=INDICES, expiries_map=self.expiries,
+                        fetch_warmup_fn=fetch_historical_warmup_candles, fetch_intraday_fn=fetch_intraday_candles,
+                        fetch_chain_fn=fetch_option_chain, fetch_quotes_fn=fetch_ltp_quote,
+                        place_order_fn=place_marketable_limit_order, fetch_charges_fn=fetch_exact_trade_charges,
+                        record_journal_fn=record_trade_journal, notify_fn=notify,
                         get_next_trade_no_fn=self._next_trade_no_for_side_engine,
                         add_day_pnl_fn=self._add_day_pnl_for_side_engine,
                         register_closed_trade_fn=self._register_closed_trade_from_side_engine,
@@ -1404,17 +1343,11 @@ class IntradayV3Engine:
             if self.mcx_12bit is not None and self.session_sched.get("mcx_open", True):
                 try:
                     self.mcx_12bit.run_cycle(
-                        now_ist=now_ist,
-                        indices_cfg=INDICES,
-                        fut_contracts=self.fut_contracts,
-                        warmup_15m_map=self.mcx_warmup_15m,
-                        fetch_intraday_fn=fetch_intraday_candles,
-                        fetch_quotes_fn=fetch_ltp_quote,
-                        place_order_fn=place_marketable_limit_order,
-                        fetch_charges_fn=fetch_exact_trade_charges,
-                        record_journal_fn=record_trade_journal,
-                        notify_fn=notify,
-                        get_next_trade_no_fn=self._next_trade_no_for_side_engine,
+                        now_ist=now_ist, indices_cfg=INDICES, fut_contracts=self.fut_contracts,
+                        warmup_15m_map=self.mcx_warmup_15m, fetch_intraday_fn=fetch_intraday_candles,
+                        fetch_quotes_fn=fetch_ltp_quote, place_order_fn=place_marketable_limit_order,
+                        fetch_charges_fn=fetch_exact_trade_charges, record_journal_fn=record_trade_journal,
+                        notify_fn=notify, get_next_trade_no_fn=self._next_trade_no_for_side_engine,
                         add_day_pnl_fn=self._add_day_pnl_for_side_engine,
                         register_closed_trade_fn=self._register_closed_trade_from_side_engine,
                     )
@@ -1424,12 +1357,9 @@ class IntradayV3Engine:
             if self.eq_2sell is not None and self.session_sched.get("nse_open", True):
                 try:
                     self.eq_2sell.run_cycle(
-                        now_ist=now_ist,
-                        fetch_quotes_fn=fetch_ltp_quote,
-                        place_order_fn=place_marketable_limit_order,
-                        fetch_charges_fn=fetch_exact_trade_charges,
-                        record_journal_fn=record_trade_journal,
-                        notify_fn=notify,
+                        now_ist=now_ist, fetch_quotes_fn=fetch_ltp_quote,
+                        place_order_fn=place_marketable_limit_order, fetch_charges_fn=fetch_exact_trade_charges,
+                        record_journal_fn=record_trade_journal, notify_fn=notify,
                         get_next_trade_no_fn=self._next_trade_no_for_side_engine,
                         add_day_pnl_fn=self._add_day_pnl_for_side_engine,
                         register_closed_trade_fn=self._register_closed_trade_from_side_engine,
@@ -1440,21 +1370,15 @@ class IntradayV3Engine:
             if self.vwap_bot is not None and self.session_sched.get("nse_open", True):
                 try:
                     self.vwap_bot.run_cycle(
-                        now_ist=now_ist,
-                        indices_cfg=INDICES,
-                        fut_contracts=self.fut_contracts,
-                        expiries_map=self.expiries,
-                        fetch_intraday_fn=fetch_intraday_candles,
-                        fetch_chain_fn=fetch_option_chain,
-                        fetch_quotes_fn=fetch_ltp_quote,
-                        place_order_fn=place_marketable_limit_order,
-                        fetch_charges_fn=fetch_exact_trade_charges,
-                        record_journal_fn=record_trade_journal,
-                        notify_fn=notify,
+                        now_ist=now_ist, indices_cfg=INDICES, fut_contracts=self.fut_contracts,
+                        expiries_map=self.expiries, fetch_intraday_fn=fetch_intraday_candles,
+                        fetch_chain_fn=fetch_option_chain, fetch_quotes_fn=fetch_ltp_quote,
+                        place_order_fn=place_marketable_limit_order, fetch_charges_fn=fetch_exact_trade_charges,
+                        record_journal_fn=record_trade_journal, notify_fn=notify,
                         get_next_trade_no_fn=self._next_trade_no_for_side_engine,
                         add_day_pnl_fn=self._add_day_pnl_for_side_engine,
                         register_closed_trade_fn=self._register_closed_trade_from_side_engine,
-                        ws_feed=self.ws_feed,
+                        ws_feed=self.ws_feed, ai_agent=self.ai_agent,
                     )
                 except Exception as vb_err:
                     log.warning(f"[VWAP BOT ENGINE] Cycle warning: {vb_err}")
