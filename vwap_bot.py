@@ -1,9 +1,9 @@
 # ==============================================================================
 # FILE: vwap_bot.py
-# Standalone Side-Engine for VWAP Bot (All Indices | 5m True Futures VWAP)
+# Standalone Side-Engine for VWAP Bot (100% Dynamic + Upstox WS V3 Live Delta)
 # Logic  : Strong Cross (0.45 ATR) -> Pullback (0.45 ATR) -> Reject + (+ve OI)
-# Exits  : 1:1 Trail to Brokerage-Covered BE (₹60/trade) + 2-Candle VWAP Exit
-#          + Adaptive RR (1:2 default / 1:1.5 on wide SL) + 15:15 EOD Square-Off
+# Exits  : 1:1 Trail to Exact Brokerage-Covered BE (Upstox Charge API + Live Δ)
+#          + 2-Candle VWAP Exit + Adaptive RR (1:2 / 1:1.5) + 15:15 EOD Exit
 # ==============================================================================
 import os
 import json
@@ -32,24 +32,23 @@ EXIT_ON_VWAP_CROSS = True
 VWAP_EXIT_CONFIRM  = 2
 
 USE_OI_FILTER      = True   # +ve OI Buildup Filter
-BROKERAGE_RS       = 60.0   # Buy+Sell total brokerage cover target (₹)
-OPTION_DELTA       = 0.50   # ATM Option approx Delta
+OPTION_DELTA_FB    = 0.50   # Fallback only if WS V3 Greek not yet arrived
 
-# All-Index Parameters (SENSEX disabled by default due to Dec 2026 drawdown)
+# NO hardcoded lot_size or strike_step! All fetched dynamically from Upstox API.
 VWAP_INDEX_CONFIGS = {
-    "BANKNIFTY":  {"enabled": True,  "min_risk": 15.0, "wide_sl": 120.0, "strike_step": 100, "default_lot": 30},
-    "NIFTY":      {"enabled": True,  "min_risk": 5.0,  "wide_sl": 45.0,  "strike_step": 50,  "default_lot": 75},
-    "FINNIFTY":   {"enabled": True,  "min_risk": 6.0,  "wide_sl": 50.0,  "strike_step": 50,  "default_lot": 65},
-    "MIDCPNIFTY": {"enabled": True,  "min_risk": 5.0,  "wide_sl": 35.0,  "strike_step": 25,  "default_lot": 120},
-    "SENSEX":     {"enabled": False, "min_risk": 20.0, "wide_sl": 160.0, "strike_step": 100, "default_lot": 20},
+    "BANKNIFTY":  {"enabled": True,  "min_risk": 15.0, "wide_sl": 120.0},
+    "NIFTY":      {"enabled": True,  "min_risk": 5.0,  "wide_sl": 45.0},
+    "FINNIFTY":   {"enabled": True,  "min_risk": 6.0,  "wide_sl": 50.0},
+    "MIDCPNIFTY": {"enabled": True,  "min_risk": 5.0,  "wide_sl": 35.0},
+    "SENSEX":     {"enabled": False, "min_risk": 20.0, "wide_sl": 160.0},
 }
 
 
 class VwapBotEngine:
     """
     Side-car module invoked from main IntradayV3Engine (live_engine.py).
-    Monitors all configured NSE/BSE indices using True Futures VWAP & OI buildup,
-    and executes ATM Option BUY CE / BUY PE trades with Brokerage-Covered Trail SL.
+    100% Dynamic: lot_size, strike_step, tick_size, exact brokerage charges,
+    and live option delta (via Upstox WS V3) are fetched dynamically.
     """
 
     def __init__(self, paper_mode: bool = True):
@@ -196,7 +195,7 @@ class VwapBotEngine:
     def _manage_positions(
         self, now_ist, b5_latest_map, fetch_quotes_fn, place_order_fn,
         fetch_charges_fn, record_journal_fn, notify_fn, add_day_pnl_fn,
-        register_closed_trade_fn
+        register_closed_trade_fn, ws_feed=None
     ):
         if not self.active_positions:
             return
@@ -219,15 +218,19 @@ class VwapBotEngine:
                 pos["peak_opt_px"] = opt_ltp
 
             side = pos["side"]
-            # Check 1:1 Trail to Brokerage-Covered BE
+            # Check 1:1 Trail to Exact Brokerage-Covered BE (uses WS V3 live delta if available)
             if TRAIL_AT_1R and not pos["trailed"]:
                 if (side == "PE" and spot_ltp <= pos["trail_trigger"]) or (side == "CE" and spot_ltp >= pos["trail_trigger"]):
+                    est_chg = float(pos.get("est_charges", 0.0))
+                    live_delta = ws_feed.get_live_delta(pos["opt_key"], fallback=pos.get("entry_delta", OPTION_DELTA_FB)) if ws_feed is not None else pos.get("entry_delta", OPTION_DELTA_FB)
+                    brok_spot_buf = (est_chg / max(int(pos["qty"]), 1)) / max(live_delta, 0.15)
+                    pos["be_sl_price"] = (pos["spot_entry"] - brok_spot_buf) if side == "PE" else (pos["spot_entry"] + brok_spot_buf)
                     pos["current_sl"] = pos["be_sl_price"]
                     pos["trailed"] = True
                     self._save_state()
                     notify_fn(
                         f"🛡️ <b>[VWAP BOT] TRAIL TO BE+BROK • {sym}</b>\n"
-                        f"SL shifted to <code>{pos['current_sl']:.2f}</code> (covers ₹{int(BROKERAGE_RS)} brokerage)."
+                        f"SL shifted to <code>{pos['current_sl']:.2f}</code> (covers exact ₹{est_chg:.2f} | Δ={live_delta:.2f})."
                     )
 
             # Check 2-Candle VWAP Cross Exit flag
@@ -268,6 +271,9 @@ class VwapBotEngine:
             self.active_positions.pop(sym, None)
             self._save_state()
 
+            if ws_feed is not None:
+                ws_feed.unsubscribe([pos["opt_key"]])
+
             pts_opt = round(exit_opt_px - pos["opt_entry"], 2)
             gross = round(pts_opt * pos["qty"], 2)
             ch = fetch_charges_fn(pos["opt_key"], pos["opt_entry"], exit_opt_px, int(pos["qty"]), "INDEX_OPT")
@@ -299,7 +305,7 @@ class VwapBotEngine:
                 "pnl": net_pnl,
                 "day_pnl": day_pnl,
                 "setup": f"VWAP_BOT_{side}",
-                "code_version": "VWAP_BOT_V1",
+                "code_version": "VWAP_BOT_V3_WS",
             }
             if register_closed_trade_fn is not None:
                 register_closed_trade_fn(row)
@@ -316,7 +322,7 @@ class VwapBotEngine:
         fetch_intraday_fn, fetch_chain_fn, fetch_quotes_fn,
         place_order_fn, fetch_charges_fn, record_journal_fn,
         notify_fn, get_next_trade_no_fn, add_day_pnl_fn,
-        register_closed_trade_fn=None
+        register_closed_trade_fn=None, ws_feed=None
     ):
         self._reset_if_new_day(now_ist)
         hhmm = now_ist.strftime("%H:%M")
@@ -402,14 +408,17 @@ class VwapBotEngine:
             if fut_risk <= vcfg["min_risk"]:
                 continue
 
-            rr = WIDE_SL_RR if fut_risk > vcfg["wide_sl"] else DEFAULT_RR
+            # Strictly fetch lot_size, step, tick_size from Upstox API (no hardcoded fallback)
+            step = int(cfg.get("step") or 0)
+            lot_qty = int(cfg.get("lot_size") or 0)
+            tick_sz = float(cfg.get("tick_size") or 0.05)
             valid_exps = expiries_map.get(sym, [])
-            if not valid_exps:
+            if step <= 0 or lot_qty <= 0 or not valid_exps:
+                log.warning(f"[VWAP BOT {sym}] Dynamic API specs missing (step={step}, lot={lot_qty}). Skipping trade safely.")
                 continue
+
+            rr = WIDE_SL_RR if fut_risk > vcfg["wide_sl"] else DEFAULT_RR
             expiry = valid_exps[0]
-            step = int(cfg.get("step") or vcfg["strike_step"])
-            lot_qty = int(cfg.get("lot_size") or vcfg["default_lot"])
-            tick_sz = float(cfg.get("tick_size", 0.05))
             atm_strike = int(round(spot_entry / step) * step)
 
             chain = fetch_chain_fn(spot_key, expiry)
@@ -418,13 +427,21 @@ class VwapBotEngine:
                 log.warning(f"[VWAP BOT {sym}] ATM Option quote missing for {atm_strike} {side}")
                 continue
 
+            # Subscribe ATM Option to WS V3 immediately for live LTP & Greeks
+            if ws_feed is not None:
+                ws_feed.subscribe([opt["instrument_key"]], mode="full")
+
             res = place_order_fn(opt["instrument_key"], lot_qty, "BUY", opt["ltp"], tick_sz)
             if res.get("status") != "success":
                 continue
 
             fill_opt = float(res["fill_price"])
             t_no = get_next_trade_no_fn()
-            brok_spot_buf = (BROKERAGE_RS / max(lot_qty, 1)) / OPTION_DELTA
+
+            # Dynamic exact brokerage + taxes from Upstox Charge API + Live Delta from WS V3
+            live_delta = ws_feed.get_live_delta(opt["instrument_key"], fallback=OPTION_DELTA_FB) if ws_feed is not None else OPTION_DELTA_FB
+            est_charges = float(fetch_charges_fn(opt["instrument_key"], fill_opt, fill_opt, lot_qty, "INDEX_OPT").get("total", 0.0))
+            brok_spot_buf = (est_charges / max(lot_qty, 1)) / max(live_delta, 0.15)
 
             if side == "PE":
                 spot_sl = spot_entry + fut_risk
@@ -452,6 +469,8 @@ class VwapBotEngine:
                 "opt_entry": fill_opt,
                 "last_opt_ltp": fill_opt,
                 "peak_opt_px": fill_opt,
+                "entry_delta": live_delta,
+                "est_charges": est_charges,
                 "spot_entry": spot_entry,
                 "last_spot": spot_entry,
                 "spot_sl": spot_sl,
@@ -467,14 +486,14 @@ class VwapBotEngine:
 
             notify_fn(
                 f"\n⚡ <b>VWAP BOT ENTRY #{t_no} • {sym}</b>\n"
-                f"📌 <b>Option:</b> <code>{contract_label}</code> x{lot_qty} @ <b>₹{fill_opt:.2f}</b>\n"
+                f"📌 <b>Option:</b> <code>{contract_label}</code> x{lot_qty} @ <b>₹{fill_opt:.2f}</b> (Δ={live_delta:.2f})\n"
                 f"🎯 <b>Spot Entry:</b> {spot_entry:.2f} | <b>SL:</b> {spot_sl:.2f} | <b>Target (1:{rr}):</b> {spot_target:.2f}\n"
-                f"🛡️ <b>BE+Brok Trigger (1:1):</b> {trail_trigger:.2f} → SL {be_sl_price:.2f} (<i>+ve OI</i>)"
+                f"🛡️ <b>BE+Brok Trigger (1:1):</b> {trail_trigger:.2f} → SL {be_sl_price:.2f} (<i>Est. Chg ₹{est_charges:.2f} | +ve OI</i>)"
             )
 
         # Manage open VWAP Bot positions every cycle
         self._manage_positions(
             now_ist, b5_latest_map, fetch_quotes_fn, place_order_fn,
             fetch_charges_fn, record_journal_fn, notify_fn, add_day_pnl_fn,
-            register_closed_trade_fn,
+            register_closed_trade_fn, ws_feed=ws_feed,
         )
