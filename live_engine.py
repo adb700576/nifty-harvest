@@ -54,12 +54,18 @@ try:
 except ImportError:
     HAS_ORDER_MANAGER = False
 
+try:
+    from vwap_bot import VwapBotEngine
+    HAS_VWAP_BOT = True
+except ImportError:
+    HAS_VWAP_BOT = False
+
 # ==============================================================================
-# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (32B + MCX 12B + EQ 2S)
+# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (32B + MCX 12B + EQ 2S + VWAP)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
-ENGINE_VERSION = "V7.1_TRIPLE_BITMASK"
+ENGINE_VERSION = "V7.2_TRIPLE_BITMASK_VWAP"
 GIT_COMMIT_SHA = os.getenv("GITHUB_SHA", "LOCAL")[:7]
 CODE_BUILD_TAG = f"{ENGINE_VERSION} ({GIT_COMMIT_SHA})"
 
@@ -1043,7 +1049,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
 
 
 # ==============================================================================
-# 6. UNIFIED V7.1 ORCHESTRATOR (INDEX 32-BIT + MCX 12-BIT + NIFTY 500 2-SELL)
+# 6. UNIFIED V7.2 ORCHESTRATOR (INDEX 32-BIT + MCX 12-BIT + EQ 2-SELL + VWAP BOT)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1068,6 +1074,7 @@ class IntradayV3Engine:
             )
             if HAS_EQ_2SELL else None
         )
+        self.vwap_bot = VwapBotEngine(paper_mode=PAPER_MODE) if HAS_VWAP_BOT else None
 
         self.pos_lock = threading.Lock()
         self.closed_trades = []
@@ -1284,6 +1291,7 @@ class IntradayV3Engine:
             f"────────────────────────────\n"
             f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Mode:</b> <code>{mode_banner}</code>\n"
             f"🧬 <b>Index 32-Bit Engine:</b> <code>10:00 AM &amp; 13:00 PM IST</code>\n"
+            f"⚡ <b>VWAP Bot Engine:</b> <code>09:20-14:45 IST (All Indices | EOD 15:15)</code>\n"
             f"🛢️ <b>MCX 12-Bit Engine:</b> <code>09:15-22:00 IST (EOD 23:15)</code>\n"
             f"📉 <b>Equity 2-SELL Engine:</b> <code>09:46-09:58 Scan (EOD 15:15)</code>"
         )
@@ -1388,6 +1396,27 @@ class IntradayV3Engine:
                     )
                 except Exception as eq_err:
                     log.warning(f"[EQ_2SELL ENGINE] Cycle warning: {eq_err}")
+
+            if self.vwap_bot is not None and self.session_sched.get("nse_open", True):
+                try:
+                    self.vwap_bot.run_cycle(
+                        now_ist=now_ist,
+                        indices_cfg=INDICES,
+                        fut_contracts=self.fut_contracts,
+                        expiries_map=self.expiries,
+                        fetch_intraday_fn=fetch_intraday_candles,
+                        fetch_chain_fn=fetch_option_chain,
+                        fetch_quotes_fn=fetch_ltp_quote,
+                        place_order_fn=place_marketable_limit_order,
+                        fetch_charges_fn=fetch_exact_trade_charges,
+                        record_journal_fn=record_trade_journal,
+                        notify_fn=notify,
+                        get_next_trade_no_fn=self._next_trade_no_for_side_engine,
+                        add_day_pnl_fn=self._add_day_pnl_for_side_engine,
+                        register_closed_trade_fn=self._register_closed_trade_from_side_engine,
+                    )
+                except Exception as vb_err:
+                    log.warning(f"[VWAP BOT ENGINE] Cycle warning: {vb_err}")
 
             if hhmm >= "23:20":
                 self.shutdown_cleanly(now_ist, "EOD CLOSED")
