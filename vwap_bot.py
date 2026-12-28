@@ -4,6 +4,7 @@
 # Logic  : Strong Cross (0.45 ATR) -> Pullback (0.45 ATR) -> Reject + (+ve OI)
 # Exits  : 1:1 Trail to Exact Brokerage-Covered BE (Upstox Charge API + Live Δ)
 #          + AI Stagnation Exit + AI Rally Trail + 2-Candle VWAP + EOD Exit
+# Updates: Heartbeat scan logging + restart-safe last_bear_idx/last_bull_idx
 # ==============================================================================
 import os
 import json
@@ -74,6 +75,8 @@ class VwapBotEngine:
                 "last_date_str": self.last_date_str,
                 "active_positions": self.active_positions,
                 "last_eval_bar_ts": self.last_eval_bar_ts,
+                "last_bear_idx": self.last_bear_idx,
+                "last_bull_idx": self.last_bull_idx,
             }
             tmp = STATE_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -91,6 +94,8 @@ class VwapBotEngine:
             self.last_date_str = str(data.get("last_date_str", ""))
             self.active_positions = data.get("active_positions", {}) or {}
             self.last_eval_bar_ts = data.get("last_eval_bar_ts", {}) or {}
+            self.last_bear_idx = data.get("last_bear_idx", {}) or {}
+            self.last_bull_idx = data.get("last_bull_idx", {}) or {}
             log.info(
                 f"[VWAP BOT STATE LOADED] Active: {len(self.active_positions)} | "
                 f"Date: {self.last_date_str}"
@@ -415,6 +420,11 @@ class VwapBotEngine:
             if self.last_eval_bar_ts.get(sym) == bar_ts:
                 continue
             self.last_eval_bar_ts[sym] = bar_ts
+            log.info(
+                f"[VWAP SCAN] {sym} ({tf_min}m) | Close: {float(closed_row['close']):.2f} | "
+                f"VWAP: {float(closed_row['vwap']):.2f} | ATR: {float(closed_row['atr']):.2f} | "
+                f"OI_Chg: {float(closed_row['oi_chg']):+.0f}"
+            )
             self._save_state()
 
             if sym in self.active_positions or not (e_start <= hhmm <= e_end):
@@ -422,6 +432,7 @@ class VwapBotEngine:
                     self.last_bear_idx[sym] = closed_idx
                 if bool(closed_row["strong_bull_cross"]):
                     self.last_bull_idx[sym] = closed_idx
+                self._save_state()
                 continue
 
             lb_bear = self.last_bear_idx.get(sym, -999)
@@ -447,8 +458,10 @@ class VwapBotEngine:
 
             if bool(closed_row["strong_bear_cross"]):
                 self.last_bear_idx[sym] = closed_idx
+                self._save_state()
             if bool(closed_row["strong_bull_cross"]):
                 self.last_bull_idx[sym] = closed_idx
+                self._save_state()
 
             if not (is_short_sig or is_long_sig):
                 continue
