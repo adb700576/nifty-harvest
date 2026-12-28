@@ -4,6 +4,7 @@
 # - Natural Marathi/Hinglish chat with live engine/tick context
 # - Auto-Take trade permission (understands "hmm", "1", "ok", "थांब", etc.)
 # - Google Search Grounding for live Moneycontrol/market sentiment
+# - Detailed logging + Auto webhook delete + Model fallback
 # ==============================================================================
 import os
 import time
@@ -37,12 +38,29 @@ class TelegramAIChat:
         if self._running:
             return
         self._running = True
+        self._ensure_polling_ready()
         self._flush_old_updates()
         threading.Thread(target=self._poll_loop, daemon=True, name="TelegramAIChat").start()
-        log.info("[TG AI CHAT] Started Two-Way Gemini Telegram Co-Pilot.")
+        log.info(
+            f"[TG AI CHAT] Started Two-Way Gemini Telegram Co-Pilot "
+            f"(model={GEMINI_MODEL}, chat_id={self.tg_chat_id}, key={'SET' if GEMINI_API_KEY else 'MISSING'})."
+        )
 
     def stop(self):
         self._running = False
+
+    def _ensure_polling_ready(self):
+        """Removes any stale webhook so getUpdates polling always receives messages."""
+        try:
+            r = requests.get(
+                f"https://api.telegram.org/bot{self.tg_token}/deleteWebhook",
+                params={"drop_pending_updates": False},
+                timeout=8,
+            ).json()
+            if not r.get("ok"):
+                log.warning(f"[TG AI CHAT] deleteWebhook warning: {r}")
+        except Exception as e:
+            log.warning(f"[TG AI CHAT] deleteWebhook error: {e}")
 
     def _flush_old_updates(self):
         try:
@@ -51,17 +69,21 @@ class TelegramAIChat:
                 params={"timeout": 1},
                 timeout=5,
             ).json()
+            if not r.get("ok"):
+                log.warning(f"[TG AI CHAT] Flush getUpdates failed: {r}")
+                return
             results = r.get("result") or []
             if results:
                 self.last_update_id = results[-1]["update_id"]
-        except Exception:
-            pass
+                log.info(f"[TG AI CHAT] Flushed {len(results)} old update(s). Last ID: {self.last_update_id}")
+        except Exception as e:
+            log.warning(f"[TG AI CHAT] Flush error: {e}")
 
     def _send_reply(self, text: str):
         if not self.tg_token or not self.tg_chat_id or not text:
             return
         try:
-            requests.post(
+            resp = requests.post(
                 f"https://api.telegram.org/bot{self.tg_token}/sendMessage",
                 json={
                     "chat_id": self.tg_chat_id,
@@ -70,7 +92,15 @@ class TelegramAIChat:
                     "disable_web_page_preview": True,
                 },
                 timeout=10,
-            )
+            ).json()
+            if not resp.get("ok"):
+                # Retry once without HTML parse_mode in case AI output has raw < or >
+                log.warning(f"[TG AI CHAT] HTML send failed ({resp.get('description')}), retrying plain text...")
+                requests.post(
+                    f"https://api.telegram.org/bot{self.tg_token}/sendMessage",
+                    json={"chat_id": self.tg_chat_id, "text": text, "disable_web_page_preview": True},
+                    timeout=10,
+                )
         except Exception as e:
             log.warning(f"[TG AI CHAT] Send failed: {e}")
 
@@ -100,11 +130,34 @@ class TelegramAIChat:
                     parts.append(f"Regimes: {regimes}")
         return " | ".join(parts) if parts else "No live engine context attached."
 
+    def _call_gemini(self, payload: dict, timeout: int = 15) -> str:
+        """Calls Gemini with automatic fallback and clear error logging."""
+        if not GEMINI_API_KEY:
+            raise ValueError("GEMINI_API_KEY is missing")
+
+        models_to_try = [GEMINI_MODEL]
+        if "gemini-2.0-flash" not in models_to_try:
+            models_to_try.append("gemini-2.0-flash")
+
+        last_err = None
+        for model_name in models_to_try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            try:
+                r = requests.post(url, json=payload, timeout=timeout).json()
+                if "candidates" in r and r["candidates"]:
+                    return r["candidates"][0]["content"]["parts"][0]["text"].strip()
+                err_msg = r.get("error", {}).get("message", str(r)[:250])
+                log.warning(f"[TG AI CHAT] Model '{model_name}' error: {err_msg}")
+                last_err = err_msg
+            except Exception as e:
+                log.warning(f"[TG AI CHAT] Model '{model_name}' exception: {e}")
+                last_err = str(e)
+        raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
+
     def check_market_web_sentiment(self, query: str = "NIFTY BankNifty latest sentiment Moneycontrol news today") -> str:
         """Uses Gemini API Google Search Grounding (no Chrome needed)."""
         if not GEMINI_API_KEY:
             return "GEMINI_API_KEY missing."
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
         payload = {
             "contents": [{
                 "role": "user",
@@ -121,10 +174,10 @@ class TelegramAIChat:
             "tools": [{"google_search": {}}],
         }
         try:
-            r = requests.post(url, json=payload, timeout=15).json()
-            return r["candidates"][0]["content"]["parts"][0]["text"].strip()
+            return self._call_gemini(payload, timeout=18)
         except Exception as e:
-            return f"Web search error: {e}"
+            log.error(f"[TG AI CHAT] Web search failed: {e}")
+            return f"आत्ता वेब सेंटिमेंट चेक करता आलं नाही: {e}"
 
     def _chat_with_gemini(self, user_text: str) -> str:
         if not GEMINI_API_KEY:
@@ -133,7 +186,7 @@ class TelegramAIChat:
         live_ctx = self._build_live_context()
         needs_web = any(
             w in user_text.lower()
-            for w in ("news", "sentiment", "moneycontrol", "war", "hdfc", "icici", "sbi", "बातमी", "सेटिमेंट")
+            for w in ("news", "sentiment", "setiment", "moneycontrol", "war", "hdfc", "icici", "sbi", "बातमी", "सेटिमेंट")
         )
         if needs_web:
             return self.check_market_web_sentiment(user_text)
@@ -145,16 +198,11 @@ class TelegramAIChat:
             f"User Message: \"{user_text}\"\n\n"
             "Reply directly in 2-4 crisp sentences like a smart trading partner."
         )
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+        payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
         try:
-            r = requests.post(
-                url,
-                json={"contents": [{"role": "user", "parts": [{"text": prompt}]}]},
-                timeout=12,
-            ).json()
-            return r["candidates"][0]["content"]["parts"][0]["text"].strip()
+            return self._call_gemini(payload, timeout=15)
         except Exception as e:
-            log.warning(f"[TG AI CHAT] Gemini chat error: {e}")
+            log.error(f"[TG AI CHAT] Gemini chat error: {e}")
             return "आत्ता AI कडून रिप्लाय यायला थोडा उशीर होतोय, जरा पुन्हा विचार."
 
     def _interpret_reply_with_ai(self, user_text: str, trade_context: str) -> dict:
@@ -175,14 +223,9 @@ class TelegramAIChat:
             "- 'no', 'nako', 'thamb', 'skip', 'nahi', 'cancel', '2' -> SKIP\n"
             "No markdown, no extra lines."
         )
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+        payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
         try:
-            r = requests.post(
-                url,
-                json={"contents": [{"role": "user", "parts": [{"text": prompt}]}]},
-                timeout=10,
-            ).json()
-            raw = r["candidates"][0]["content"]["parts"][0]["text"].strip()
+            raw = self._call_gemini(payload, timeout=12)
             lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
             first = lines[0].upper() if lines else "UNCLEAR"
             reply = lines[1] if len(lines) > 1 else ""
@@ -227,6 +270,7 @@ class TelegramAIChat:
                         if chat_id != self.tg_chat_id or not text:
                             continue
 
+                        log.info(f"[TG AI CHAT] Permission reply received: '{text}'")
                         res = self._interpret_reply_with_ai(text, summary_text)
                         if res["intent"] == "SKIP":
                             self._send_reply(res["reply"])
@@ -236,7 +280,8 @@ class TelegramAIChat:
                             return True
                         if res["reply"]:
                             self._send_reply(res["reply"])
-                except Exception:
+                except Exception as e:
+                    log.warning(f"[TG AI CHAT] Permission poll error: {e}")
                     time.sleep(1)
 
             self._send_reply("रिप्लाय आला नाही, म्हणून मी ऑटो-एन्ट्री घेतली आहे!")
@@ -256,14 +301,24 @@ class TelegramAIChat:
                     params={"timeout": 10, "offset": self.last_update_id + 1},
                     timeout=15,
                 ).json()
+                if not resp.get("ok"):
+                    log.warning(f"[TG AI CHAT] getUpdates error: {resp}")
+                    time.sleep(3)
+                    continue
                 for upd in (resp.get("result") or []):
                     self.last_update_id = upd["update_id"]
                     msg = upd.get("message") or {}
                     chat_id = str((msg.get("chat") or {}).get("id", ""))
                     text = (msg.get("text") or "").strip()
-                    if chat_id != self.tg_chat_id or not text:
+                    if not text:
                         continue
+                    if chat_id != self.tg_chat_id:
+                        log.warning(f"[TG AI CHAT] Ignored message from unauthorized chat_id={chat_id} (expected={self.tg_chat_id})")
+                        continue
+                    log.info(f"[TG AI CHAT] Incoming: '{text}'")
                     reply = self._chat_with_gemini(text)
+                    log.info(f"[TG AI CHAT] Replying ({len(reply)} chars)...")
                     self._send_reply(reply)
-            except Exception:
+            except Exception as e:
+                log.warning(f"[TG AI CHAT] Poll loop error: {e}")
                 time.sleep(2)
