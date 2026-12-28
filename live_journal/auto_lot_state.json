@@ -1,7 +1,7 @@
 {
   "NIFTY": {
     "capital": 23676.14,
-    "current_lots": 1,
+    "current_lots": 2,
     "manual_topup": 0.0
   },
   "BANKNIFTY": {
@@ -10,8 +10,8 @@
     "manual_topup": 0.0
   },
   "SENSEX": {
-    "capital": 13222.67,
-    "current_lots": 1,
-    "manual_topup": 7000.0
+    "capital": 20222.67,
+    "current_lots": 2,
+    "manual_topup": 0.0
   }
 }

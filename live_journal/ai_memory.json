@@ -1,0 +1,37 @@
+{
+  "total_trades_learned": 1,
+  "min_entry_score": 65,
+  "stagnation_minutes": 18,
+  "regime_weights": {
+    "TRENDING": 22,
+    "PULLBACK": 10,
+    "CONSOLIDATED": -25
+  },
+  "regime_stats": {
+    "TRENDING": {
+      "wins": 1,
+      "losses": 0,
+      "net_pnl": 237.07
+    },
+    "PULLBACK": {
+      "wins": 0,
+      "losses": 0,
+      "net_pnl": 0.0
+    },
+    "CONSOLIDATED": {
+      "wins": 0,
+      "losses": 0,
+      "net_pnl": 0.0
+    }
+  },
+  "trade_history": [
+    {
+      "date": "2026-12-28 07:29",
+      "symbol": "NIFTY",
+      "regime": "TRENDING",
+      "score": 100,
+      "net_pnl": 237.07,
+      "reason": "AI_STALL_EXIT (18m | 0.14R | Flow=STALLED)"
+    }
+  ]
+}
