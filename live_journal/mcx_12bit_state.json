@@ -1,7 +1,9 @@
 {
   "last_date_str": "2026-12-28",
   "active_positions": {},
-  "traded_today": [],
+  "traded_today": [
+    "2026-12-28_NATURALGAS_BUY_000111110000"
+  ],
   "last_eval_bar_ts": {
     "COPPER": "2026-12-28 10:45:00+05:30",
     "CRUDEOIL": "2026-12-28 10:45:00+05:30",
@@ -9,5 +11,7 @@
     "NATURALGAS": "2026-12-28 10:45:00+05:30",
     "SILVER": "2026-12-28 10:45:00+05:30"
   },
-  "last_exit_ts": {}
+  "last_exit_ts": {
+    "NATURALGAS": 1798441443.483538
+  }
 }
