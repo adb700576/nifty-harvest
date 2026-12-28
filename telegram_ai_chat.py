@@ -4,7 +4,7 @@
 # - Strict, concise, institutional tone (Marathi / English / Hinglish)
 # - Zero hallucination: injects exact IST date/day + live engine snapshot
 # - Automatic Google Search Grounding for market levels, PCR, OI, expiry & news
-# - Auto-Take trade permission + detailed logging + model fallback
+# - Auto-Take trade permission + detailed logging + model fallback (3.5-flash-lite / 3.8-flash)
 # ==============================================================================
 import os
 import time
@@ -149,8 +149,9 @@ class TelegramAIChat:
             raise ValueError("GEMINI_API_KEY is missing")
 
         models_to_try = [GEMINI_MODEL]
-        if "gemini-3.0-flash" not in models_to_try:
-            models_to_try.append("gemini-3.0-flash")
+        for fb in ("gemini-3.8-flash", "gemini-3.5-flash-lite"):
+            if fb not in models_to_try:
+                models_to_try.append(fb)
 
         last_err = None
         for model_name in models_to_try:
