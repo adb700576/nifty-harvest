@@ -166,7 +166,6 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
                 continue
             seen_open_keys.add(dedup_key)
 
-            # Multi-leg baskets (Index 32-Bit)
             if "legs" in p and isinstance(p["legs"], list):
                 mtm = _sf(p.get("last_net_mtm"), 0.0)
                 running_pnl_total = round(running_pnl_total + mtm, 2)
@@ -178,7 +177,6 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
                 )
                 continue
 
-            # Single-leg positions (VWAP Bot, MCX 12-Bit & Equity 2-SELL)
             side = str(p.get("side", "")).upper()
             ep = _sf(p.get("entry_price") or p.get("entry_px"), 0.0)
             units = _sf(p.get("pnl_units") or p.get("qty"), 1.0)
