@@ -10,44 +10,34 @@
     "SENSEX": "2026-12-24",
     "BANKNIFTY": "2026-12-24"
   },
-  "active_baskets": {
-    "NIFTY__SHIFT1_10AM__20261228": {
+  "active_baskets": {},
+  "closed_today": [
+    {
       "trade_no": 1,
-      "symbol": "NIFTY",
-      "shift": "SHIFT1_10AM",
-      "rule_tag": "R2_11010010_ATR_VIX11.5",
-      "strat_name": "Long Straddle",
-      "mask_32": "0000000000000100_1010010111010010",
-      "expiry": "2026-12-29",
-      "lots": 1,
-      "spot_entry": 25180.95,
-      "tp_inr": 2864.33,
-      "sl_inr": -2045.95,
-      "entry_date": "2026-12-28",
+      "date": "2026-12-28",
       "entry_time": "10:00:04",
-      "tick_size": 0.05,
-      "legs": [
-        {
-          "instrument_key": "NSE_FO|63821",
-          "strike": 25200,
-          "opt_type": "CE",
-          "tx_side": "BUY",
-          "qty": 65,
-          "entry_price": 99.4,
-          "last_ltp": 99.4
-        },
-        {
-          "instrument_key": "NSE_FO|63822",
-          "strike": 25200,
-          "opt_type": "PE",
-          "tx_side": "BUY",
-          "qty": 65,
-          "entry_price": 70.2,
-          "last_ltp": 70.2
-        }
-      ],
-      "last_net_mtm": 0.0
+      "exit_time": "10:46:46",
+      "symbol": "NIFTY",
+      "contract": "25200CE+25200PE",
+      "side": "Long Straddle",
+      "qty": 130,
+      "pnl_units": 130,
+      "entry_price": 169.6,
+      "exit_price": 228.85,
+      "peak_price": 228.85,
+      "max_r": 0.0,
+      "points": 59.25,
+      "sl": -2045.95,
+      "target": 2864.33,
+      "exit_reason": "32BIT_TP_35BPS",
+      "gross_pnl": 3851.25,
+      "brokerage": 120.0,
+      "taxes_other": 55.11,
+      "charges": 175.11,
+      "pnl": 3676.14,
+      "day_pnl": 3676.14,
+      "setup": "32BIT_R2_11010010_ATR_VIX11.5",
+      "code_version": "32BIT_V4.3_DYN_PCT"
     }
-  },
-  "closed_today": []
+  ]
 }
