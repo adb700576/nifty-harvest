@@ -4,7 +4,7 @@
 # Rules    : SELL [00000100] (Sniper) | SELL [01000110] (High-Vol)
 # Backtest : 2022-2026 (5/5 Years Green | Net: ₹+1,89,777.35 on ₹1L/trade)
 # Risk     : DYNAMIC ADR14% (TP 0.80x ADR | SL 0.40x ADR | C2C 0.40x TP | Trail)
-# Safety   : Persistent JSON State + Once-Per-Day 09:45 AM Scan + EOD 15:15 Exit
+# Safety   : Persistent JSON State (incl. Trailed SL) + Once-Per-Day 09:45 AM Scan + EOD 15:15 Exit
 # ==============================================================================
 import os
 import io
@@ -287,13 +287,22 @@ class Equity2SellEngine:
             trail_start_pct = float(pos.get("trail_start_pct", DEFAULT_TRAIL_START_PCT))
             trail_step_pct = float(pos.get("trail_step_pct", DEFAULT_TRAIL_STEP_PCT))
 
+            state_dirty = False
             if ret > pos["peak_ret"]:
                 pos["peak_ret"] = ret
+                state_dirty = True
+
+            old_trail_sl_ret = pos["trail_sl_ret"]
             if pos["peak_ret"] >= c2c_pct:
                 pos["trail_sl_ret"] = max(pos["trail_sl_ret"], 0.0)
             if pos["peak_ret"] >= trail_start_pct:
                 steps = math.floor((pos["peak_ret"] - trail_start_pct) / trail_step_pct)
                 pos["trail_sl_ret"] = max(pos["trail_sl_ret"], c2c_pct + steps * trail_step_pct)
+            if pos["trail_sl_ret"] != old_trail_sl_ret:
+                state_dirty = True
+
+            if state_dirty:
+                self._save_state()
 
             exit_reason = None
             if hhmm >= EQ_EOD_EXIT:
