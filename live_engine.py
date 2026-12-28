@@ -911,9 +911,13 @@ def fetch_option_chain(spot_key: str, expiry_date: str) -> list:
 
 
 # ==============================================================================
-# 5. ORDER EXECUTION (SANDBOX + LIVE V3 AUTO-SLICING + STEP-UP GUARD)
+# 5. ORDER EXECUTION (SANDBOX + LIVE V3 AUTO-SLICING + RETRY GUARD)
 # ==============================================================================
 _ORDER_MANAGER_INSTANCE = None
+_EXIT_RETRY_STATE = {}
+_EXIT_RETRY_LOCK = threading.Lock()
+EXIT_RETRY_COOLDOWN_SEC = 60.0
+EXIT_RETRY_MAX_ATTEMPTS = 2
 
 
 def get_order_manager():
@@ -976,24 +980,16 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
                 fill_status, avg_px, reason = om.wait_for_fill(oid, timeout_sec=15, poll_interval=1.5)
                 if fill_status == "timeout_cancelled":
                     return {
-                        "status": "timeout_cancelled",
-                        "fill_price": 0.0,
-                        "filled_quantity": 0,
-                        "order_id": oid,
-                        "message": reason,
+                        "status": "timeout_cancelled", "fill_price": 0.0,
+                        "filled_quantity": 0, "order_id": oid, "message": reason,
                     }
                 return {
-                    "status": "success",
-                    "fill_price": float(avg_px or ltp),
-                    "filled_quantity": int(qty),
-                    "order_id": oid,
+                    "status": "success", "fill_price": float(avg_px or ltp),
+                    "filled_quantity": int(qty), "order_id": oid,
                 }
             return {
-                "status": "error",
-                "fill_price": 0.0,
-                "filled_quantity": 0,
-                "order_id": f"SB_ERR_{int(time.time() * 1000)}",
-                "message": str(oid),
+                "status": "error", "fill_price": 0.0, "filled_quantity": 0,
+                "order_id": f"SB_ERR_{int(time.time() * 1000)}", "message": str(oid),
             }
 
     if not is_instrument_live(instrument_key):
@@ -1039,6 +1035,31 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
         return {"status": "unresolved", "message": f"Order not filled: {fill_status} ({reason})", "order_id": order_id_or_reason}
 
     return {"status": "error", "message": "UpstoxOrderManager not available"}
+
+
+def place_guarded_order(instrument_key: str, qty: int, side: str, ltp: float, tick_size: float = 0.05, tag: str = "EXIT") -> dict:
+    key = f"{instrument_key}:{str(side).upper()}:{int(qty)}:{tag}"
+    now = time.time()
+    with _EXIT_RETRY_LOCK:
+        st = _EXIT_RETRY_STATE.get(key)
+        if st:
+            if st.get("exhausted") or now < float(st.get("cooldown_until", 0.0)):
+                rem = max(0, int(round(float(st.get("cooldown_until", 0.0)) - now)))
+                log.warning(f"[ORDER GUARD] Throttled {side} {qty} {instrument_key} ({tag}) | rem={rem}s")
+                return {"status": "throttled", "fill_price": 0.0, "filled_quantity": 0, "message": "COOLDOWN_OR_MAX_RETRIES"}
+
+    res = place_marketable_limit_order(instrument_key, qty, side, ltp, tick_size)
+    status = str((res or {}).get("status", "")).lower()
+    with _EXIT_RETRY_LOCK:
+        if status == "success":
+            _EXIT_RETRY_STATE.pop(key, None)
+        elif status in ("timeout_cancelled", "unresolved", "error"):
+            st = _EXIT_RETRY_STATE.setdefault(key, {"failures": 0, "cooldown_until": 0.0, "exhausted": False})
+            st["failures"] += 1
+            st["cooldown_until"] = time.time() + EXIT_RETRY_COOLDOWN_SEC
+            if st["failures"] >= EXIT_RETRY_MAX_ATTEMPTS:
+                st["exhausted"] = True
+    return res
 
 
 # ==============================================================================
@@ -1408,7 +1429,7 @@ class IntradayV3Engine:
                         now_ist=now_ist, indices_cfg=INDICES, fut_contracts=self.fut_contracts,
                         expiries_map=self.expiries, fetch_intraday_fn=fetch_intraday_candles,
                         fetch_chain_fn=fetch_option_chain, fetch_quotes_fn=fetch_ltp_quote,
-                        place_order_fn=place_marketable_limit_order, fetch_charges_fn=fetch_exact_trade_charges,
+                        place_order_fn=place_guarded_order, fetch_charges_fn=fetch_exact_trade_charges,
                         record_journal_fn=record_trade_journal, notify_fn=notify,
                         get_next_trade_no_fn=self._next_trade_no_for_side_engine,
                         add_day_pnl_fn=self._add_day_pnl_for_side_engine,
