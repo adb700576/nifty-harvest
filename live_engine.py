@@ -135,7 +135,7 @@ _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
 
 SESSION_MAX_RUNTIME_SEC = 21600
-INDEX_EXIT_TIME = "15:25"
+INDEX_EXIT_TIME = "15:45"
 MCX_EXIT_TIME = "23:15"
 DASHBOARD_PULSE_SEC = 10.0
 DEFAULT_ATM_DELTA = 0.50
@@ -212,7 +212,7 @@ def _safe_int(val, default: int = 0) -> int:
 
 def is_scheduled_handover_window(now_ist: datetime) -> bool:
     hhmm = now_ist.strftime("%H:%M")
-    return ("12:25" <= hhmm <= "12:50") or ("15:25" <= hhmm <= "15:40") or ("16:35" <= hhmm <= "17:05") or ("20:15" <= hhmm <= "20:50")
+    return ("12:25" <= hhmm <= "12:50") or ("15:25" <= hhmm <= "15:50") or ("16:35" <= hhmm <= "17:05") or ("20:15" <= hhmm <= "20:50")
 
 
 def is_overnight_dead_hours(now_ist: datetime) -> bool:
@@ -255,7 +255,7 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
     d_str = now_ist.strftime("%Y-%m-%d")
     info = {
         "is_holiday": False, "description": "",
-        "nse_open": True, "nse_start": "09:15", "nse_end": "15:15", "nse_exit": INDEX_EXIT_TIME,
+        "nse_open": True, "nse_start": "09:15", "nse_end": "15:40", "nse_exit": INDEX_EXIT_TIME,
         "mcx_open": True, "mcx_start": "09:15", "mcx_end": "22:00", "mcx_exit": MCX_EXIT_TIME,
         "is_muhurat": False,
     }
@@ -290,7 +290,7 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
                         info["nse_start"] = st_hhmm
                         en_dt = datetime.strptime(f"{d_str} {en_hhmm}", "%Y-%m-%d %H:%M")
                         info["nse_end"] = (en_dt - timedelta(minutes=8)).strftime("%H:%M")
-                        info["nse_exit"] = (en_dt - timedelta(minutes=3)).strftime("%H:%M")
+                        info["nse_exit"] = INDEX_EXIT_TIME
                         if st_hhmm >= "16:00":
                             info["is_muhurat"] = True
                 elif ex == "MCX":
@@ -1105,7 +1105,7 @@ class IntradayV3Engine:
         self.stop_requested = False
         self.session_sched = {
             "is_holiday": False, "description": "",
-            "nse_open": True, "nse_start": "09:15", "nse_end": "15:15", "nse_exit": INDEX_EXIT_TIME,
+            "nse_open": True, "nse_start": "09:15", "nse_end": "15:40", "nse_exit": INDEX_EXIT_TIME,
             "mcx_open": True, "mcx_start": "09:15", "mcx_end": "22:00", "mcx_exit": MCX_EXIT_TIME,
             "is_muhurat": False,
         }
@@ -1380,6 +1380,15 @@ class IntradayV3Engine:
             if (time.time() - session_start_ts) >= SESSION_MAX_RUNTIME_SEC:
                 self.shutdown_cleanly(now_ist, "SESSION HANDOVER")
                 break
+
+            if hhmm >= INDEX_EXIT_TIME and self.bitmask_32 is not None:
+                try:
+                    if hasattr(self.bitmask_32, "active_positions") and self.bitmask_32.active_positions:
+                        self.bitmask_32.active_positions.clear()
+                    if hasattr(self.bitmask_32, "active_baskets") and self.bitmask_32.active_baskets:
+                        self.bitmask_32.active_baskets.clear()
+                except Exception:
+                    pass
 
             if self.bitmask_32 is not None and self.session_sched.get("nse_open", True):
                 try:
