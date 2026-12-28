@@ -6,6 +6,7 @@
 #          + AI Stagnation Exit + AI Rally Trail + 2-Candle VWAP + EOD Exit
 # Updates: Heartbeat scan logging + restart-safe last_bear_idx/last_bull_idx
 #          + live last_net_mtm / unrealized_pnl sync + EOD force-close fallback
+#          + SANDBOX auto-take guard + hourly cap/cooldown + TG Dashboard Router
 # ==============================================================================
 import os
 import json
@@ -14,32 +15,35 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
+from telegram_router import format_basket_card, _fmt_signed_inr
+from vwap_router_patch import VWAPGuardAndRouter
+
 log = logging.getLogger("VWAP_BOT_SIDECAR")
 
 STATE_FILE = "live_journal/vwap_bot_state.json"
 
-SWING_LOOKBACK     = 5
-STRONG_BODY_ATR    = 0.45
-PULLBACK_ATR       = 0.45
-LOOKBACK_BREAK     = 6
+SWING_LOOKBACK = 5
+STRONG_BODY_ATR = 0.45
+PULLBACK_ATR = 0.45
+LOOKBACK_BREAK = 6
 
-DEFAULT_RR         = 2.0
-WIDE_SL_RR         = 1.5
-TRAIL_AT_1R        = True
+DEFAULT_RR = 2.0
+WIDE_SL_RR = 1.5
+TRAIL_AT_1R = True
 EXIT_ON_VWAP_CROSS = True
-VWAP_EXIT_CONFIRM  = 2
+VWAP_EXIT_CONFIRM = 2
 
-USE_OI_FILTER      = True   # +ve OI Buildup Filter
-OPTION_DELTA_FB    = 0.50   # Fallback only if WS V3 Greek not yet arrived
+USE_OI_FILTER = True      # +ve OI Buildup Filter
+OPTION_DELTA_FB = 0.50    # Fallback only if WS V3 Greek not yet arrived
 
 # Timeframe & Session Windows
-INDEX_ENTRY_START  = "09:20"
-INDEX_ENTRY_END    = "14:45"
-INDEX_SQUARE_OFF   = "15:15"
+INDEX_ENTRY_START = "09:20"
+INDEX_ENTRY_END = "14:45"
+INDEX_SQUARE_OFF = "15:15"
 
-MCX_ENTRY_START    = "09:20"
-MCX_ENTRY_END      = "22:00"
-MCX_SQUARE_OFF     = "23:15"
+MCX_ENTRY_START = "09:20"
+MCX_ENTRY_END = "22:00"
+MCX_SQUARE_OFF = "23:15"
 
 # NO hardcoded lot_size or strike_step! All fetched dynamically from Upstox API.
 VWAP_INDEX_CONFIGS = {
@@ -59,14 +63,29 @@ VWAP_INDEX_CONFIGS = {
 
 
 class VwapBotEngine:
-    def __init__(self, paper_mode: bool = True):
-        self.paper_mode = paper_mode
+    def __init__(self, paper_mode: bool = True, sandbox_mode: bool = False, dashboard_router=None):
+        self.paper_mode = bool(paper_mode)
+        self.sandbox_mode = bool(sandbox_mode)
         self.tg_ai_chat = None
+        self.dashboard_router = dashboard_router
+
+        self.guard = VWAPGuardAndRouter(
+            router=dashboard_router,
+            sandbox_mode=self.sandbox_mode,
+            paper_mode=self.paper_mode,
+            max_trades_per_hour=1,
+            cooldown_after_timeouts=2,
+            cooldown_seconds=3 * 3600,
+        )
+
         self.active_positions = {}   # key: sym -> pos dict
         self.last_eval_bar_ts = {}   # key: sym -> last evaluated bar timestamp
         self.last_bear_idx = {}      # key: sym -> bar count index
         self.last_bull_idx = {}      # key: sym -> bar count index
         self.last_date_str = ""
+        self.day_realized_pnl = 0.0
+        self.day_trades_count = 0
+        self.day_wins_count = 0
         self._load_state()
 
     def _save_state(self):
@@ -78,6 +97,9 @@ class VwapBotEngine:
                 "last_eval_bar_ts": self.last_eval_bar_ts,
                 "last_bear_idx": self.last_bear_idx,
                 "last_bull_idx": self.last_bull_idx,
+                "day_realized_pnl": self.day_realized_pnl,
+                "day_trades_count": self.day_trades_count,
+                "day_wins_count": self.day_wins_count,
             }
             tmp = STATE_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -97,6 +119,9 @@ class VwapBotEngine:
             self.last_eval_bar_ts = data.get("last_eval_bar_ts", {}) or {}
             self.last_bear_idx = data.get("last_bear_idx", {}) or {}
             self.last_bull_idx = data.get("last_bull_idx", {}) or {}
+            self.day_realized_pnl = float(data.get("day_realized_pnl", 0.0) or 0.0)
+            self.day_trades_count = int(data.get("day_trades_count", 0) or 0)
+            self.day_wins_count = int(data.get("day_wins_count", 0) or 0)
             log.info(
                 f"[VWAP BOT STATE LOADED] Active: {len(self.active_positions)} | "
                 f"Date: {self.last_date_str}"
@@ -111,7 +136,41 @@ class VwapBotEngine:
             self.last_eval_bar_ts.clear()
             self.last_bear_idx.clear()
             self.last_bull_idx.clear()
+            self.day_realized_pnl = 0.0
+            self.day_trades_count = 0
+            self.day_wins_count = 0
             self._save_state()
+
+    def _push_vwap_dashboard(self, force: bool = False):
+        if self.dashboard_router is None:
+            return
+        unrealized = sum(float(p.get("last_net_mtm", 0.0) or 0.0) for p in self.active_positions.values())
+        cards = []
+        for pos in self.active_positions.values():
+            if pos.get("legs"):
+                b = dict(pos)
+                b.setdefault("engine_tag", "VWAP")
+                cards.append(format_basket_card(b))
+            else:
+                mtm = float(pos.get("last_net_mtm", 0.0) or 0.0)
+                icon = "🟢" if mtm >= 0 else "🔴"
+                tag = f"{round(mtm)}+" if mtm >= 0 else f"{abs(round(mtm))}-"
+                cards.append(
+                    "\n".join([
+                        f"#{pos.get('trade_no')} {pos.get('symbol')} (VWAP | {pos.get('entry_time')})",
+                        f"  • {pos.get('contract')} ({pos.get('side')} {pos.get('qty')}) @ ₹{float(pos.get('entry_price', 0)):.2f} → LTP ₹{float(pos.get('last_trade_ltp', pos.get('entry_price', 0))):.2f} | MTM: {icon} {_fmt_signed_inr(mtm)} ({tag})",
+                        f"  └ Total MTM: {icon} {_fmt_signed_inr(mtm)} ({tag})",
+                    ])
+                )
+        self.dashboard_router.update_strategy(
+            engine="VWAP",
+            realized=self.day_realized_pnl,
+            mtm=unrealized,
+            trades=self.day_trades_count,
+            wins=self.day_wins_count,
+            cards=cards,
+            force=force,
+        )
 
     @staticmethod
     def _resample_tf(df_1m: pd.DataFrame, tf_min: int, end_time: str = "15:30") -> pd.DataFrame:
@@ -195,14 +254,14 @@ class VwapBotEngine:
         fut_tf["close_below_vwap_2"] = (fut_tf["close"] < fut_tf["vwap"]).rolling(VWAP_EXIT_CONFIRM).sum() >= VWAP_EXIT_CONFIRM
 
         fut_tf["strong_bear_cross"] = (
-            (fut_tf["close"] < fut_tf["vwap"]) &
-            (fut_tf["close"] < fut_tf["open"]) &
-            (fut_tf["body"] >= STRONG_BODY_ATR * fut_tf["atr"])
+            (fut_tf["close"] < fut_tf["vwap"])
+            & (fut_tf["close"] < fut_tf["open"])
+            & (fut_tf["body"] >= STRONG_BODY_ATR * fut_tf["atr"])
         )
         fut_tf["strong_bull_cross"] = (
-            (fut_tf["close"] > fut_tf["vwap"]) &
-            (fut_tf["close"] > fut_tf["open"]) &
-            (fut_tf["body"] >= STRONG_BODY_ATR * fut_tf["atr"])
+            (fut_tf["close"] > fut_tf["vwap"])
+            & (fut_tf["close"] > fut_tf["open"])
+            & (fut_tf["body"] >= STRONG_BODY_ATR * fut_tf["atr"])
         )
 
         return pd.merge(
@@ -218,6 +277,7 @@ class VwapBotEngine:
         register_closed_trade_fn, ws_feed=None, ai_agent=None
     ):
         if not self.active_positions:
+            self._push_vwap_dashboard()
             return
         hhmm = now_ist.strftime("%H:%M")
         query_keys = []
@@ -250,10 +310,9 @@ class VwapBotEngine:
                 if trade_ltp > float(pos.get("peak_px", trade_ltp)):
                     pos["peak_px"] = trade_ltp
 
-            side = pos["side"]  # "CE"/"BUY" (Long) or "PE"/"SELL" (Short)
+            side = pos["side"]
             is_short = side in ("PE", "SELL")
 
-            # Sync MTM for Telegram dashboard
             entry_px = float(pos.get("entry_price") or 0.0)
             units = float(pos.get("pnl_units") if is_mcx else (pos.get("qty") or pos.get("pnl_units") or 1))
             if entry_px > 0 and trade_ltp > 0:
@@ -345,6 +404,7 @@ class VwapBotEngine:
                 final_reason = f"{exit_reason}_FORCE_CLOSE"
                 log.warning(f"[VWAP BOT EOD] {sym} exit order {status}; force-closing state at ₹{exit_px:.2f}")
             else:
+                self.guard.record_order_outcome(sym, status, notify_fn)
                 continue
 
             self.active_positions.pop(sym, None)
@@ -369,6 +429,12 @@ class VwapBotEngine:
             ch = fetch_charges_fn(pos["trade_key"], buy_p, sell_p, mult, pos["seg_type"])
             net_pnl = round(gross - float(ch.get("total", 0.0)), 2)
             day_pnl = add_day_pnl_fn(net_pnl)
+
+            self.day_realized_pnl = round(self.day_realized_pnl + net_pnl, 2)
+            self.day_trades_count += 1
+            if net_pnl > 0:
+                self.day_wins_count += 1
+            self._save_state()
 
             if ai_agent is not None:
                 ai_agent.learn_from_trade(sym, net_pnl, final_reason)
@@ -405,13 +471,17 @@ class VwapBotEngine:
             record_journal_fn(row)
 
             icon = "✅" if net_pnl >= 0 else "❌"
-            notify_fn(
+            exit_msg = (
                 f"\n{icon} <b>VWAP BOT EXIT #{pos['trade_no']} • {sym}</b>\n"
                 f"📌 <code>{pos['contract']}</code> | Exit: ₹{exit_px:.2f} | Net: <b>₹{net_pnl:+,.2f}</b> | <i>{final_reason}</i>"
             )
+            notify_fn(exit_msg)
+            if self.dashboard_router is not None:
+                self.dashboard_router.send_alert("VWAP", exit_msg)
 
         if state_dirty:
             self._save_state()
+        self._push_vwap_dashboard()
 
     def run_cycle(
         self, now_ist, indices_cfg, fut_contracts, expiries_map,
@@ -435,7 +505,7 @@ class VwapBotEngine:
             is_mcx = vcfg.get("type") == "MCX_FUT"
             tf_min = int(vcfg.get("tf_min", 15 if is_mcx else 5))
             e_start = MCX_ENTRY_START if is_mcx else INDEX_ENTRY_START
-            e_end   = MCX_ENTRY_END if is_mcx else INDEX_ENTRY_END
+            e_end = MCX_ENTRY_END if is_mcx else INDEX_ENTRY_END
 
             cfg = indices_cfg.get(sym, {})
             fut_info = fut_contracts.get(sym, {})
@@ -472,6 +542,10 @@ class VwapBotEngine:
                 if bool(closed_row["strong_bull_cross"]):
                     self.last_bull_idx[sym] = closed_idx
                 self._save_state()
+                continue
+
+            can_enter, _ = self.guard.can_enter_symbol(sym, notify_fn)
+            if not can_enter:
                 continue
 
             lb_bear = self.last_bear_idx.get(sym, -999)
@@ -534,8 +608,13 @@ class VwapBotEngine:
 
             if active_tg_chat is not None:
                 perm_msg = f"⚡ <b>{sym}</b> मध्ये चांगला <b>{ai_side}</b> सेटअप आला आहे (<code>{ai_reason}</code>). मी ट्रेड घेत आहे!"
-                if not active_tg_chat.ask_trade_permission_auto(perm_msg, timeout_sec=60):
-                    log.info(f"[VWAP BOT {sym}] Trade skipped by user on Telegram.")
+                reply = getattr(active_tg_chat, "last_reply", None)
+                if self.sandbox_mode or self.paper_mode:
+                    allow = self.guard.resolve_timeout_decision(reply)
+                else:
+                    allow = bool(active_tg_chat.ask_trade_permission_auto(perm_msg, timeout_sec=60))
+                if not allow:
+                    log.info(f"[VWAP BOT {sym}] Trade skipped (SANDBOX/PAPER auto-take off or user skipped).")
                     continue
 
             if is_mcx:
@@ -545,7 +624,9 @@ class VwapBotEngine:
                 trade_key = fut_key
                 order_ltp = spot_entry
                 res = place_order_fn(trade_key, lot_qty, side, order_ltp, tick_sz)
-                if res.get("status") != "success":
+                status = str((res or {}).get("status", "")).lower()
+                self.guard.record_order_outcome(sym, status, notify_fn)
+                if status != "success":
                     continue
                 fill_px = float(res["fill_price"])
                 t_no = get_next_trade_no_fn()
@@ -569,7 +650,9 @@ class VwapBotEngine:
                 if ws_feed is not None:
                     ws_feed.subscribe([trade_key], mode="full")
                 res = place_order_fn(trade_key, lot_qty, "BUY", opt["ltp"], tick_sz)
-                if res.get("status") != "success":
+                status = str((res or {}).get("status", "")).lower()
+                self.guard.record_order_outcome(sym, status, notify_fn)
+                if status != "success":
                     continue
                 fill_px = float(res["fill_price"])
                 t_no = get_next_trade_no_fn()
@@ -623,14 +706,18 @@ class VwapBotEngine:
                 "entry_time": now_ist.strftime("%H:%M:%S"),
             }
             self._save_state()
+            self._push_vwap_dashboard(force=True)
 
             rally_tag = " | <b>RALLY HOLD</b>" if extend_rally else f" | Target (1:{rr}): {spot_target:.2f}"
-            notify_fn(
+            entry_msg = (
                 f"\n⚡ <b>VWAP BOT ({tf_min}m) ENTRY #{t_no} • {sym}</b>\n"
                 f"📌 <b>Contract:</b> <code>{contract_label}</code> x{lot_qty} @ <b>₹{fill_px:.2f}</b>\n"
                 f"🎯 <b>Entry:</b> {spot_entry:.2f} | <b>SL:</b> {spot_sl:.2f}{rally_tag}\n"
                 f"🧠 <b>AI:</b> <code>{ai_reason}</code>"
             )
+            notify_fn(entry_msg)
+            if self.dashboard_router is not None:
+                self.dashboard_router.send_alert("VWAP", entry_msg)
 
         self._manage_positions(
             now_ist, b_full_map, b_latest_map, fetch_quotes_fn, place_order_fn,
