@@ -55,6 +55,12 @@ except ImportError:
     HAS_TG_AI_CHAT = False
 
 try:
+    from telegram_router import TelegramDashboardRouter, format_basket_card, _fmt_signed_inr
+    HAS_TG_ROUTER = True
+except ImportError:
+    HAS_TG_ROUTER = False
+
+try:
     from order_manager import UpstoxOrderManager
     HAS_ORDER_MANAGER = True
 except ImportError:
@@ -98,6 +104,13 @@ log = logging.getLogger("V7_BITMASK_ENGINE")
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+TG_MAIN_CHAT_ID = os.getenv("TG_MAIN_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+TG_32BIT_CHAT_ID = os.getenv("TG_32BIT_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+TG_VWAP_CHAT_ID = os.getenv("TG_VWAP_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+TG_MCX_CHAT_ID = os.getenv("TG_MCX_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+TG_EQ_CHAT_ID = os.getenv("TG_EQ_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
 GSHEET_ID = os.getenv("GSHEET_ID", "17NC91VerU4oDJK2b78shPE3KML0P-VVR8sj7v4iu0AU").strip()
 PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
@@ -977,7 +990,7 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
                 tag="SANDBOX_TEST", skip_margin_check=True, product="I", auto_slice=False,
             )
             if ok:
-                fill_status, avg_px, reason = om.wait_for_fill(oid, timeout_sec=15, poll_interval=1.5)
+                fill_status, avg_px, reason = om.wait_for_fill(oid, timeout_sec=30, poll_interval=1.5)
                 if fill_status == "timeout_cancelled":
                     return {
                         "status": "timeout_cancelled", "fill_price": 0.0,
@@ -1072,18 +1085,41 @@ class IntradayV3Engine:
         self.mcx_warmup_15m = {}
         self.ws_feed = None
 
+        self.dashboard_router = (
+            TelegramDashboardRouter(
+                bot_token=TELEGRAM_BOT_TOKEN,
+                routes={
+                    "MAIN": TG_MAIN_CHAT_ID,
+                    "32B": TG_32BIT_CHAT_ID,
+                    "VWAP": TG_VWAP_CHAT_ID,
+                    "MCX": TG_MCX_CHAT_ID,
+                    "EQUITY": TG_EQ_CHAT_ID,
+                },
+                edit_in_place=True,
+            )
+            if HAS_TG_ROUTER else None
+        )
+
         self.bitmask_32 = (
             Composite32BitDualShiftEngine(
                 access_token=UPSTOX_ACCESS_TOKEN,
                 tg_token=TELEGRAM_BOT_TOKEN,
-                tg_chat_id=TELEGRAM_CHAT_ID,
+                tg_chat_id=TG_32BIT_CHAT_ID,
                 paper_mode=PAPER_MODE,
+                dashboard_router=self.dashboard_router,
             )
             if HAS_BITMASK_32 else None
         )
         self.mcx_12bit = MCX12BitEngine(paper_mode=PAPER_MODE) if HAS_MCX_12BIT else None
         self.eq_2sell = Equity2SellEngine(access_token=UPSTOX_ACCESS_TOKEN, paper_mode=PAPER_MODE) if HAS_EQ_2SELL else None
-        self.vwap_bot = VwapBotEngine(paper_mode=PAPER_MODE) if HAS_VWAP_BOT else None
+        self.vwap_bot = (
+            VwapBotEngine(
+                paper_mode=PAPER_MODE,
+                sandbox_mode=SANDBOX_MODE and bool(SANDBOX_ACCESS_TOKEN),
+                dashboard_router=self.dashboard_router,
+            )
+            if HAS_VWAP_BOT else None
+        )
         self.ai_agent = AITradingAgent(paper_mode=PAPER_MODE) if HAS_AI_AGENT else None
         self.tg_ai_chat = (
             TelegramAIChat(engine=self, tg_token=TELEGRAM_BOT_TOKEN, tg_chat_id=TELEGRAM_CHAT_ID)
@@ -1109,6 +1145,61 @@ class IntradayV3Engine:
             "mcx_open": True, "mcx_start": "09:15", "mcx_end": "22:00", "mcx_exit": MCX_EXIT_TIME,
             "is_muhurat": False,
         }
+
+    def _sync_mcx_and_equity_dashboards(self, force: bool = False):
+        if self.dashboard_router is None:
+            return
+
+        # MCX 12-Bit summary
+        mcx_pos = getattr(self.mcx_12bit, "active_positions", {}) or {}
+        mcx_mtm = sum(float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0) for p in mcx_pos.values())
+        mcx_closed = [t for t in self.closed_trades if str(t.get("setup", "")).upper().find("MCX") >= 0]
+        mcx_realized = sum(float(t.get("pnl", 0.0) or 0.0) for t in mcx_closed)
+        mcx_wins = sum(1 for t in mcx_closed if float(t.get("pnl", 0.0) or 0.0) > 0)
+        mcx_cards = []
+        for p in mcx_pos.values():
+            if p.get("legs"):
+                b = dict(p)
+                b.setdefault("engine_tag", "MCX")
+                mcx_cards.append(format_basket_card(b))
+            else:
+                mtm = float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0)
+                ic = "🟢" if mtm >= 0 else "🔴"
+                tag = f"{round(mtm)}+" if mtm >= 0 else f"{abs(round(mtm))}-"
+                mcx_cards.append(f"#{p.get('trade_no')} {p.get('symbol')} (MCX) → {ic} {_fmt_signed_inr(mtm)} ({tag})")
+
+        self.dashboard_router.update_strategy(
+            engine="MCX",
+            realized=mcx_realized,
+            mtm=mcx_mtm,
+            trades=len(mcx_closed),
+            wins=mcx_wins,
+            cards=mcx_cards,
+            force=force,
+        )
+
+        # Equity 2-SELL summary
+        eq_pos = getattr(self.eq_2sell, "active_positions", {}) or {}
+        eq_mtm = sum(float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0) for p in eq_pos.values())
+        eq_closed = [t for t in self.closed_trades if str(t.get("setup", "")).upper().find("EQ") >= 0]
+        eq_realized = sum(float(t.get("pnl", 0.0) or 0.0) for t in eq_closed)
+        eq_wins = sum(1 for t in eq_closed if float(t.get("pnl", 0.0) or 0.0) > 0)
+        eq_cards = []
+        for p in eq_pos.values():
+            mtm = float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0)
+            ic = "🟢" if mtm >= 0 else "🔴"
+            tag = f"{round(mtm)}+" if mtm >= 0 else f"{abs(round(mtm))}-"
+            eq_cards.append(f"#{p.get('trade_no')} {p.get('symbol')} (EQUITY) → {ic} {_fmt_signed_inr(mtm)} ({tag})")
+
+        self.dashboard_router.update_strategy(
+            engine="EQUITY",
+            realized=eq_realized,
+            mtm=eq_mtm,
+            trades=len(eq_closed),
+            wins=eq_wins,
+            cards=eq_cards,
+            force=force,
+        )
 
     def _next_trade_no_for_side_engine(self) -> int:
         with self.pos_lock:
@@ -1274,7 +1365,11 @@ class IntradayV3Engine:
         self.bot_status_text = "MARKET CLOSED"
         self.render_live_dashboard(now_ist.strftime("%H:%M"))
         if self.bitmask_32 is not None:
+            self.bitmask_32.clear_active_baskets_eod(now_ist, force=False)
             self.bitmask_32.upsert_32bit_pinned_dashboard(now_ist)
+        self._sync_mcx_and_equity_dashboards(force=True)
+        if self.dashboard_router is not None:
+            self.dashboard_router.publish_main_dashboard(force=True)
         if reason_label != "SESSION HANDOVER":
             notify(
                 f"\n🔴 <b>SESSION CLOSED ({reason_label})</b>  |  <code>{now_ist.strftime('%H:%M')} IST</code>\n"
@@ -1307,7 +1402,7 @@ class IntradayV3Engine:
         self.load_today_state_from_journal()
         self.init_contracts()
         self.start_ws_feed()
-        if self.tg_ai_chat is not None:
+        if self.tg_ai_chat is not None and not getattr(self.tg_ai_chat, "polling_started", False):
             self.tg_ai_chat.start()
         self.bot_status_text = "BOT LIVE"
         session_start_ts = time.time()
@@ -1448,6 +1543,8 @@ class IntradayV3Engine:
                     )
                 except Exception as vb_err:
                     log.warning(f"[VWAP BOT ENGINE] Cycle warning: {vb_err}")
+
+            self._sync_mcx_and_equity_dashboards()
 
             if hhmm >= "23:20":
                 self.shutdown_cleanly(now_ist, "EOD CLOSED")
