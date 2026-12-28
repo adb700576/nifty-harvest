@@ -5,7 +5,8 @@
 #         + Dynamic % SL/TP Scaling (Backtest-Proven: +₹47,005.79 vs Fixed ₹)
 #         + Duplicate Exit Protection (Restart-Safe trade_no guard)
 #         + Insufficient Balance Telegram Alert + Top-Up Guard
-#         + Dedicated Separate Pinned Telegram Dashboard + Auto CSV/GSheet Sync
+#         + Dedicated Separate Pinned Telegram Dashboard + Router + EOD Reset
+#         + Leg-Wise MTM Breakdown + Auto CSV/GSheet Sync
 # ==============================================================================
 import os
 import json
@@ -17,6 +18,7 @@ import pandas as pd
 from datetime import datetime, timedelta, timezone
 
 from auto_lot_manager import evaluate_lots_and_margin, record_bucket_pnl
+from telegram_router import format_basket_card, _fmt_signed_inr
 
 IST = timezone(timedelta(hours=5, minutes=30))
 log = logging.getLogger("BITMASK_32_V4")
@@ -32,6 +34,7 @@ S1_EXIT_HHMM = "15:15"
 S2_TP_PCT = 0.0025   # +0.25%
 S2_SL_PCT = -0.0025  # -0.25%
 S2_NEXTDAY_EXIT_HHMM = "09:30"
+EOD_CLEAR_HHMM = "15:45"
 
 BITMASK_STATE_FILE = "live_journal/bitmask_32_state.json"
 BITMASK_DASHBOARD_STATE_FILE = "live_journal/dashboard_state_32bit.json"
@@ -46,14 +49,23 @@ BITMASK_SYMBOLS = {
 class Composite32BitDualShiftEngine:
     """
     Side-car module invoked from main IntradayV3Engine.
-    Maintains its own separate pinned Telegram dashboard for 32-Bit Dual-Shift Engine.
+    Maintains its own separate pinned Telegram dashboard for 32-Bit Dual-Shift Engine
+    and optionally mirrors summary/cards into TelegramDashboardRouter ("32B" + "MAIN").
     """
 
-    def __init__(self, access_token: str, tg_token: str = "", tg_chat_id: str = "", paper_mode: bool = True):
+    def __init__(
+        self,
+        access_token: str,
+        tg_token: str = "",
+        tg_chat_id: str = "",
+        paper_mode: bool = True,
+        dashboard_router=None,
+    ):
         self.access_token = access_token
         self.tg_token = tg_token or os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         self.tg_chat_id = tg_chat_id or os.getenv("TELEGRAM_CHAT_ID", "").strip()
-        self.paper_mode = paper_mode
+        self.paper_mode = bool(paper_mode)
+        self.dashboard_router = dashboard_router
 
         self.s1_triggered_dates = {}
         self.s2_triggered_dates = {}
@@ -123,13 +135,37 @@ class Composite32BitDualShiftEngine:
             self.active_baskets = data.get("active_baskets", {})
             if data.get("date") == datetime.now(IST).strftime("%Y-%m-%d"):
                 self.closed_today = data.get("closed_today", [])
-            # Drop any basket whose trade_no is already recorded in closed_today
             closed_nos = {int(t.get("trade_no", -1)) for t in self.closed_today if t.get("trade_no") is not None}
             for b_id in list(self.active_baskets.keys()):
                 if int(self.active_baskets[b_id].get("trade_no", -2)) in closed_nos:
                     self.active_baskets.pop(b_id, None)
         except Exception as e:
             log.warning(f"[32BIT STATE] Load error: {e}")
+
+    def clear_active_baskets_eod(self, now_ist: datetime, force: bool = False) -> bool:
+        hhmm = now_ist.strftime("%H:%M")
+        if not force and hhmm < EOD_CLEAR_HHMM:
+            return False
+        if not self.active_baskets:
+            return False
+        log.info(f"[32BIT EOD] Clearing {len(self.active_baskets)} stale active baskets at {hhmm} IST.")
+        self.active_baskets.clear()
+        self._save_state()
+        return True
+
+    @staticmethod
+    def _compute_basket_leg_mtm(basket: dict) -> float:
+        legs = basket.get("legs") or []
+        if not legs:
+            return float(basket.get("last_net_mtm", 0.0) or 0.0)
+        total = 0.0
+        for lg in legs:
+            qty = int(lg.get("qty", 1))
+            entry = float(lg.get("entry_price", 0.0))
+            ltp = float(lg.get("last_ltp", entry))
+            tx = str(lg.get("tx_side", "BUY")).upper()
+            total += (ltp - entry) * qty if tx == "BUY" else (entry - ltp) * qty
+        return round(total, 2)
 
     @staticmethod
     def compute_dynamic_levels(shift: str, spot_now: float, lot_qty: int, lots: int):
@@ -143,7 +179,33 @@ class Composite32BitDualShiftEngine:
             sl_inr = round(float(spot_now) * S2_SL_PCT * OPT_DELTA * total_qty, 2)
         return tp_inr, sl_inr
 
+    def _push_router_dashboard(self, force: bool = False):
+        if self.dashboard_router is None:
+            return
+        live_mtm = round(sum(float(b.get("last_net_mtm", 0.0)) for b in self.active_baskets.values()), 2)
+        realized = round(sum(float(t.get("pnl", 0.0)) for t in self.closed_today), 2)
+        wins = sum(1 for t in self.closed_today if float(t.get("pnl", 0.0)) > 0)
+        tot_c = len(self.closed_today)
+
+        cards = []
+        for b in self.active_baskets.values():
+            item = dict(b)
+            item.setdefault("engine_tag", "32B")
+            cards.append(format_basket_card(item))
+
+        self.dashboard_router.update_strategy(
+            engine="32B",
+            realized=realized,
+            mtm=live_mtm,
+            trades=tot_c,
+            wins=wins,
+            cards=cards,
+            force=force,
+        )
+
     def upsert_32bit_pinned_dashboard(self, now_ist: datetime):
+        self._push_router_dashboard()
+
         if not self.tg_token or not self.tg_chat_id:
             return
         hhmm = now_ist.strftime("%H:%M")
@@ -165,20 +227,16 @@ class Composite32BitDualShiftEngine:
         lines = [
             f"{dot} <b>32-BIT DUAL-SHIFT ENGINE (v4.3 DYN-PCT)</b> | <code>{hhmm} IST</code> | <code>{mode_lbl}</code>",
             f"────────────────────────────",
-            f"💰 <b>32-Bit Net P&amp;L:</b> {net_icon} <b>₹{day_net:+,.2f}</b> (VIX: <code>{self.latest_vix:.2f}</code>)",
-            f"• Realized: <b>₹{realized:+,.2f}</b> | Live MTM: <b>₹{live_mtm:+,.2f}</b> | Trades: <b>{tot_c}</b> ({wins}W/{tot_c - wins}L • {wr}%)",
+            f"💰 <b>32-Bit Net P&amp;L:</b> {net_icon} <b>{_fmt_signed_inr(day_net)}</b> (VIX: <code>{self.latest_vix:.2f}</code>)",
+            f"• Realized: <b>{_fmt_signed_inr(realized)}</b> | Live MTM: <b>{_fmt_signed_inr(live_mtm)}</b> | Trades: <b>{tot_c}</b> ({wins}W/{tot_c - wins}L • {wr}%)",
         ]
 
         if self.active_baskets:
             lines.extend(["", f"🔥 <b>OPEN 32-BIT BASKETS ({len(self.active_baskets)})</b>"])
             for b in self.active_baskets.values():
-                mtm = float(b.get("last_net_mtm", 0.0))
-                b_icon = "🟢" if mtm >= 0 else "🔴"
-                b_lots = int(b.get("lots", 1))
-                legs_s = "+".join(f"{l['strike']}{l['opt_type']}" for l in b.get("legs", []))
-                lines.append(
-                    f"• <b>#{b['trade_no']} {b['symbol']} ({b_lots}L)</b> [<code>{b['rule_tag']}</code>] <code>{legs_s}</code> → {b_icon} <b>₹{mtm:+,.2f}</b>"
-                )
+                item = dict(b)
+                item.setdefault("engine_tag", "32B")
+                lines.append(f"<code>{format_basket_card(item)}</code>")
 
         lines.extend(["", f"📡 <b>32-BIT SNAPSHOT STATUS (S1: 10:00 AM | S2: 13:00 PM)</b>"])
         for sym in ("NIFTY", "SENSEX", "BANKNIFTY"):
@@ -195,7 +253,7 @@ class Composite32BitDualShiftEngine:
             for t in self.closed_today[-6:]:
                 ic = "✅" if float(t["pnl"]) >= 0 else "❌"
                 lines.append(
-                    f"• <b>#{t['trade_no']} {t['symbol']}</b> <code>{t['contract']}</code> {ic} <b>₹{float(t['pnl']):+,.2f}</b> (<i>{t['exit_reason']}</i>)"
+                    f"• <b>#{t['trade_no']} {t['symbol']}</b> <code>{t['contract']}</code> {ic} <b>{_fmt_signed_inr(float(t['pnl']))}</b> (<i>{t['exit_reason']}</i>)"
                 )
 
         text = "\n".join(lines)[:3950]
@@ -427,6 +485,9 @@ class Composite32BitDualShiftEngine:
         today_str = now_ist.strftime("%Y-%m-%d")
         hhmm = now_ist.strftime("%H:%M")
 
+        # EOD clean reset for stale baskets
+        self.clear_active_baskets_eod(now_ist, force=False)
+
         # 1. Monitor active 32-bit baskets using Dynamic % SL/TP
         if self.active_baskets:
             all_leg_keys = [
@@ -517,7 +578,6 @@ class Composite32BitDualShiftEngine:
 
                 status_txt = f"S1:{ind_8} | S2:{snap['sell_4']}"
 
-                # --- SHIFT 1 (10:00 AM OPTION BUYING) ---
                 if in_s1_window and self.s1_triggered_dates.get(sym) != today_str:
                     self.s1_triggered_dates[sym] = today_str
                     self._save_state()
@@ -554,7 +614,6 @@ class Composite32BitDualShiftEngine:
                         else:
                             status_txt = f"S1_NO_MATCH ({ind_8})"
 
-                # --- SHIFT 2 (13:00 PM BULL PUT SPREAD) ---
                 if in_s2_window and self.s2_triggered_dates.get(sym) != today_str:
                     self.s2_triggered_dates[sym] = today_str
                     self._save_state()
@@ -585,7 +644,7 @@ class Composite32BitDualShiftEngine:
                     "status": status_txt,
                 }
 
-        # 3. Update Separate Pinned Telegram Dashboard
+        # 3. Update Separate Pinned Telegram Dashboard + Router
         self.upsert_32bit_pinned_dashboard(now_ist)
 
     def _open_basket(
@@ -605,7 +664,6 @@ class Composite32BitDualShiftEngine:
                 return
             resolved_legs.append(lg)
 
-        # --- AUTO LOT SCALING & INSUFFICIENT MARGIN GUARD ---
         cost_1lot = round(sum(lg["ltp"] * lg["qty"] for lg in resolved_legs if lg["tx_side"] == "BUY"), 2)
         can_trade, lots, status_msg = evaluate_lots_and_margin(
             index_name=sym,
@@ -639,9 +697,10 @@ class Composite32BitDualShiftEngine:
 
         tp_inr, sl_inr = self.compute_dynamic_levels(shift, spot_now, base_lot_qty, lots)
         t_no = get_next_trade_no_fn()
-        self.active_baskets[basket_id] = {
+        basket_obj = {
             "trade_no": t_no,
             "symbol": sym,
+            "engine_tag": "32B",
             "shift": shift,
             "rule_tag": rule_tag,
             "strat_name": strat_name,
@@ -657,21 +716,22 @@ class Composite32BitDualShiftEngine:
             "legs": filled_legs,
             "last_net_mtm": 0.0,
         }
+        self.active_baskets[basket_id] = basket_obj
         self._save_state()
+        self._push_router_dashboard(force=True)
 
         sl_pct_lbl = abs(S1_SL_PCT if shift == "SHIFT1_10AM" else S2_SL_PCT) * 100
         tp_pct_lbl = (S1_TP_PCT if shift == "SHIFT1_10AM" else S2_TP_PCT) * 100
-        legs_txt = " + ".join(
-            f"{l['tx_side']} {l['strike']}{l['opt_type']} x{l['qty']} @ ₹{l['entry_price']:.2f}"
-            for l in filled_legs
-        )
-        notify_fn(
+        entry_msg = (
             f"\n🧬 <b>32-BIT ENGINE ENTRY #{t_no} • {sym} ({shift} | {lots} Lot{'s' if lots > 1 else ''})</b>\n"
             f"📌 <b>Rule:</b> <code>{rule_tag}</code> → <b>{strat_name}</b>\n"
-            f"📊 <b>Legs:</b> <code>{legs_txt}</code>\n"
+            f"<code>{format_basket_card(basket_obj)}</code>\n"
             f"🛡️ <b>SL (-{sl_pct_lbl:.2f}%):</b> ₹{sl_inr:,.0f} | <b>TP (+{tp_pct_lbl:.2f}%):</b> +₹{tp_inr:,.0f}\n"
             f"🔢 <b>32-Bit Mask:</b> <code>{mask_32}</code>"
         )
+        notify_fn(entry_msg)
+        if self.dashboard_router is not None:
+            self.dashboard_router.send_alert("32B", entry_msg)
 
     def _close_basket(
         self, basket_id, exit_reason, now_ist,
@@ -682,7 +742,6 @@ class Composite32BitDualShiftEngine:
         if not b:
             return
 
-        # --- DUPLICATE EXIT GUARD ---
         t_no = b.get("trade_no")
         if any(t.get("trade_no") == t_no for t in self.closed_today):
             log.warning(f"[32BIT STATE] Trade #{t_no} already closed today; clearing stale basket {basket_id}.")
@@ -690,7 +749,6 @@ class Composite32BitDualShiftEngine:
             self._save_state()
             return
 
-        # Pop immediately & persist before placing exit orders to prevent duplicate exits on restart
         self.active_baskets.pop(basket_id, None)
         self._save_state()
 
@@ -720,7 +778,6 @@ class Composite32BitDualShiftEngine:
         net_pnl = round(tot_gross - tot_chg, 2)
         day_pnl_after = add_day_pnl_fn(net_pnl)
 
-        # --- UPDATE INDEPENDENT BUCKET CAPITAL ---
         record_bucket_pnl(b["symbol"], net_pnl)
 
         b_lots = max(int(b.get("lots", 1)), 1)
@@ -753,13 +810,17 @@ class Composite32BitDualShiftEngine:
         }
         self.closed_today.append(journal_row)
         self._save_state()
+        self._push_router_dashboard(force=True)
 
         if register_closed_trade_fn is not None:
             register_closed_trade_fn(journal_row)
         record_journal_fn(journal_row)
 
         icon = "✅" if net_pnl >= 0 else "❌"
-        notify_fn(
+        exit_msg = (
             f"\n{icon} <b>32-BIT EXIT #{t_no} • {b['symbol']} ({b_lots}L)</b> ({b['rule_tag']})\n"
-            f"📊 <b>Exit:</b> <code>{' | '.join(leg_summaries)}</code> | <b>Net P&amp;L:</b> <b>₹{net_pnl:+,.2f}</b> | <i>{exit_reason}</i>"
+            f"📊 <b>Exit:</b> <code>{' | '.join(leg_summaries)}</code> | <b>Net P&amp;L:</b> <b>{_fmt_signed_inr(net_pnl)}</b> | <i>{exit_reason}</i>"
         )
+        notify_fn(exit_msg)
+        if self.dashboard_router is not None:
+            self.dashboard_router.send_alert("32B", exit_msg)
