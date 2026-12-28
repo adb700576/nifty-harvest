@@ -33,6 +33,9 @@ class TelegramAIChat:
         self.tg_token = (tg_token or TG_BOT_TOKEN).strip()
         self.tg_chat_id = str(tg_chat_id or TG_CHAT_ID).strip()
         self.last_update_id = 0
+        self.last_reply: str | None = None
+        self.polling_started = False
+        self.single_poller_locked = False
         self._running = False
         self._in_permission_wait = False
         self._lock = threading.Lock()
@@ -42,9 +45,10 @@ class TelegramAIChat:
         if not self.tg_token or not self.tg_chat_id:
             log.warning("[TG AI CHAT] Telegram token/chat_id missing. Chat disabled.")
             return
-        if self._running:
+        if self._running or self.polling_started:
             return
         self._running = True
+        self.polling_started = True
         self._ensure_polling_ready()
         self._flush_old_updates()
         threading.Thread(target=self._poll_loop, daemon=True, name="TelegramAIChat").start()
@@ -56,6 +60,7 @@ class TelegramAIChat:
 
     def stop(self):
         self._running = False
+        self.polling_started = False
 
     def _get_upstox_token(self) -> str:
         tok = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
@@ -310,6 +315,7 @@ class TelegramAIChat:
                         text = (msg.get("text") or "").strip()
                         if chat_id != self.tg_chat_id or not text:
                             continue
+                        self.last_reply = text
                         res = self._interpret_reply_with_ai(text, summary_text)
                         if res["intent"] == "SKIP":
                             self._send_reply(res["reply"])
@@ -354,6 +360,7 @@ class TelegramAIChat:
                     text = (msg.get("text") or "").strip()
                     if not text or chat_id != self.tg_chat_id:
                         continue
+                    self.last_reply = text
                     reply = self._chat_with_gemini(text)
                     self._send_reply(reply)
             except Exception as e:
