@@ -973,10 +973,27 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
                 tag="SANDBOX_TEST", skip_margin_check=True, product="I", auto_slice=False,
             )
             if ok:
-                om.wait_for_fill(oid, timeout_sec=15, poll_interval=1.5)
+                fill_status, avg_px, reason = om.wait_for_fill(oid, timeout_sec=15, poll_interval=1.5)
+                if fill_status == "timeout_cancelled":
+                    return {
+                        "status": "timeout_cancelled",
+                        "fill_price": 0.0,
+                        "filled_quantity": 0,
+                        "order_id": oid,
+                        "message": reason,
+                    }
+                return {
+                    "status": "success",
+                    "fill_price": float(avg_px or ltp),
+                    "filled_quantity": int(qty),
+                    "order_id": oid,
+                }
             return {
-                "status": "success", "fill_price": float(ltp),
-                "filled_quantity": int(qty), "order_id": oid if ok else f"SB_ERR_{int(time.time() * 1000)}",
+                "status": "error",
+                "fill_price": 0.0,
+                "filled_quantity": 0,
+                "order_id": f"SB_ERR_{int(time.time() * 1000)}",
+                "message": str(oid),
             }
 
     if not is_instrument_live(instrument_key):
@@ -1206,6 +1223,7 @@ class IntradayV3Engine:
     def render_live_dashboard(self, hhmm: str):
         if not HAS_TG_DASHBOARD:
             return
+        effective_paper = PAPER_MODE or (SANDBOX_MODE and bool(SANDBOX_ACCESS_TOKEN))
         with self.dashboard_lock:
             render_v7_dashboard(
                 engine=self,
@@ -1214,7 +1232,7 @@ class IntradayV3Engine:
                 tg_token=TELEGRAM_BOT_TOKEN,
                 tg_chat_id=TELEGRAM_CHAT_ID,
                 engine_version=ENGINE_VERSION,
-                paper_mode=PAPER_MODE,
+                paper_mode=effective_paper,
             )
 
     def start_heartbeat_thread(self):
