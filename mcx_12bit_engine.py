@@ -3,7 +3,7 @@
 # Strategy : 1 Best BUY + 1 Best SELL per Commodity (10 Rules Total)
 # Logic    : 8-Bit Technicals + PDH/PDL + Futures OI Buildup + Vol Surge + Pivot
 # Risk     : Dynamic % on Notional Value (SL -0.20% | C2C +0.15% -> 0 | TP +0.35%)
-# Safety   : Persistent JSON State + Duplicate Symbol Lock + 60m Post-Exit Cooldown
+# Safety   : Persistent JSON State (incl. Trailed SL) + Duplicate Symbol Lock + 60m Cooldown
 # ==============================================================================
 import os
 import json
@@ -245,14 +245,23 @@ class MCX12BitEngine:
             trail_start_inr = pos["trail_start_inr"]
             trail_step_inr = pos["trail_step_inr"]
 
+            state_dirty = False
             if net_now > pos["peak_pnl"]:
                 pos["peak_pnl"] = net_now
+                state_dirty = True
+
+            old_trail_sl = pos["trail_sl"]
             if pos["peak_pnl"] >= c2c_trigger_inr:
                 pos["trail_sl"] = max(pos["trail_sl"], 0.0)
             if pos["peak_pnl"] >= trail_start_inr:
                 steps = math.floor((pos["peak_pnl"] - trail_start_inr) / trail_step_inr)
                 base_lock = max(round(trail_start_inr - trail_step_inr, 2), 0.0)
                 pos["trail_sl"] = max(pos["trail_sl"], base_lock + steps * trail_step_inr)
+            if pos["trail_sl"] != old_trail_sl:
+                state_dirty = True
+
+            if state_dirty:
+                self._save_state()
 
             exit_reason = None
             if hhmm >= MCX_EOD_EXIT:
