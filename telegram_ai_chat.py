@@ -26,6 +26,10 @@ UPSTOX_SPOT_KEYS = {
     "SENSEX":     "BSE_INDEX|SENSEX",
 }
 
+POLL_BACKOFF_MIN = 3.0
+POLL_BACKOFF_MAX = 60.0
+POLL_LOG_INTERVAL_SEC = 60.0
+
 
 class TelegramAIChat:
     def __init__(self, engine=None, tg_token: str = None, tg_chat_id: str = None):
@@ -41,6 +45,22 @@ class TelegramAIChat:
         self._lock = threading.Lock()
         self._last_409_log_ts = 0.0
 
+        # Resilient polling & HTTP session state
+        self._poll_session = requests.Session()
+        self._send_session = requests.Session()
+        self._poll_backoff = POLL_BACKOFF_MIN
+        self._poll_fail_count = 0
+        self._last_poll_err_log = 0.0
+
+    def _reset_session(self, attr_name: str):
+        sess = getattr(self, attr_name, None)
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        setattr(self, attr_name, requests.Session())
+
     def start(self):
         if not self.tg_token or not self.tg_chat_id:
             log.warning("[TG AI CHAT] Telegram token/chat_id missing. Chat disabled.")
@@ -49,6 +69,8 @@ class TelegramAIChat:
             return
         self._running = True
         self.polling_started = True
+        self._poll_backoff = POLL_BACKOFF_MIN
+        self._poll_fail_count = 0
         self._ensure_polling_ready()
         self._flush_old_updates()
         threading.Thread(target=self._poll_loop, daemon=True, name="TelegramAIChat").start()
@@ -61,6 +83,13 @@ class TelegramAIChat:
     def stop(self):
         self._running = False
         self.polling_started = False
+        for attr in ("_poll_session", "_send_session"):
+            sess = getattr(self, attr, None)
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
     def _get_upstox_token(self) -> str:
         tok = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
@@ -162,7 +191,7 @@ class TelegramAIChat:
 
     def _ensure_polling_ready(self):
         try:
-            r = requests.get(
+            r = self._poll_session.get(
                 f"https://api.telegram.org/bot{self.tg_token}/deleteWebhook",
                 params={"drop_pending_updates": False},
                 timeout=8,
@@ -170,42 +199,61 @@ class TelegramAIChat:
             if not r.get("ok"):
                 log.warning(f"[TG AI CHAT] deleteWebhook warning: {r}")
         except Exception as e:
+            self._reset_session("_poll_session")
             log.warning(f"[TG AI CHAT] deleteWebhook error: {e}")
 
     def _flush_old_updates(self):
         try:
-            r = requests.get(
+            r = self._poll_session.get(
                 f"https://api.telegram.org/bot{self.tg_token}/getUpdates",
                 params={"timeout": 1},
-                timeout=5,
+                timeout=8,
             ).json()
             if not r.get("ok"):
                 log.warning(f"[TG AI CHAT] Flush getUpdates failed: {r}")
                 return
             results = r.get("result") or []
             if results:
-                self.last_update_id = results[-1]["update_id"]
+                self.last_update_id = int(results[-1]["update_id"])
                 log.info(f"[TG AI CHAT] Flushed {len(results)} old update(s). Last ID: {self.last_update_id}")
         except Exception as e:
+            self._reset_session("_poll_session")
             log.warning(f"[TG AI CHAT] Flush error: {e}")
 
     def _send_reply(self, text: str):
         if not self.tg_token or not self.tg_chat_id or not text:
             return
-        try:
-            resp = requests.post(
-                f"https://api.telegram.org/bot{self.tg_token}/sendMessage",
-                json={"chat_id": self.tg_chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True},
-                timeout=10,
-            ).json()
-            if not resp.get("ok"):
-                requests.post(
+        for attempt in range(2):
+            try:
+                resp = self._send_session.post(
                     f"https://api.telegram.org/bot{self.tg_token}/sendMessage",
-                    json={"chat_id": self.tg_chat_id, "text": text, "disable_web_page_preview": True},
+                    json={
+                        "chat_id": self.tg_chat_id,
+                        "text": text,
+                        "parse_mode": "HTML",
+                        "disable_web_page_preview": True,
+                    },
                     timeout=10,
-                )
-        except Exception as e:
-            log.warning(f"[TG AI CHAT] Send failed: {e}")
+                ).json()
+                if resp.get("ok"):
+                    return
+                fallback = self._send_session.post(
+                    f"https://api.telegram.org/bot{self.tg_token}/sendMessage",
+                    json={
+                        "chat_id": self.tg_chat_id,
+                        "text": text,
+                        "disable_web_page_preview": True,
+                    },
+                    timeout=10,
+                ).json()
+                if fallback.get("ok"):
+                    return
+            except Exception as e:
+                self._reset_session("_send_session")
+                if attempt == 1:
+                    log.warning(f"[TG AI CHAT] Send failed: {e}")
+                else:
+                    time.sleep(1.0)
 
     def send_proactive_update(self, text: str):
         self._send_reply(text)
@@ -293,6 +341,36 @@ class TelegramAIChat:
         except Exception:
             return {"intent": "TAKE", "reply": "Proceeding with auto-execution."}
 
+    def _process_updates(self, updates: list):
+        for upd in updates or []:
+            try:
+                upd_id = int(upd["update_id"])
+            except Exception:
+                continue
+            self.last_update_id = max(self.last_update_id, upd_id)
+            msg = upd.get("message") or {}
+            chat_id = str((msg.get("chat") or {}).get("id", ""))
+            text = (msg.get("text") or "").strip()
+            if not text or chat_id != self.tg_chat_id:
+                continue
+            self.last_reply = text
+            reply = self._chat_with_gemini(text)
+            self._send_reply(reply)
+
+    def _record_poll_error(self, exc: Exception):
+        self._poll_fail_count += 1
+        self._reset_session("_poll_session")
+        now_ts = time.monotonic()
+        if (now_ts - self._last_poll_err_log) >= POLL_LOG_INTERVAL_SEC:
+            self._last_poll_err_log = now_ts
+            log.warning(
+                f"[TG AI CHAT] Poll flap #{self._poll_fail_count} "
+                f"(backoff {self._poll_backoff:.0f}s): {type(exc).__name__}"
+            )
+        sleep_for = self._poll_backoff
+        self._poll_backoff = min(self._poll_backoff * 1.7, POLL_BACKOFF_MAX)
+        time.sleep(sleep_for)
+
     def ask_trade_permission_auto(self, summary_text: str, timeout_sec: int = 60) -> bool:
         if not self.tg_token or not self.tg_chat_id:
             return True
@@ -301,15 +379,17 @@ class TelegramAIChat:
         try:
             self._send_reply(f"{summary_text}\n\n<i>No response within {timeout_sec}s will proceed with auto-execution.</i>")
             start_ts = time.time()
+            perm_backoff = 2.0
             while (time.time() - start_ts) < timeout_sec:
                 try:
-                    resp = requests.get(
+                    resp = self._poll_session.get(
                         f"https://api.telegram.org/bot{self.tg_token}/getUpdates",
                         params={"timeout": 5, "offset": self.last_update_id + 1},
-                        timeout=8,
+                        timeout=12,
                     ).json()
+                    perm_backoff = 2.0
                     for upd in (resp.get("result") or []):
-                        self.last_update_id = upd["update_id"]
+                        self.last_update_id = max(self.last_update_id, int(upd["update_id"]))
                         msg = upd.get("message") or {}
                         chat_id = str((msg.get("chat") or {}).get("id", ""))
                         text = (msg.get("text") or "").strip()
@@ -324,7 +404,10 @@ class TelegramAIChat:
                             self._send_reply(res["reply"])
                             return True
                 except Exception:
-                    time.sleep(1)
+                    self._reset_session("_poll_session")
+                    sleep_for = min(perm_backoff, max(0.5, timeout_sec - (time.time() - start_ts)))
+                    time.sleep(sleep_for)
+                    perm_backoff = min(perm_backoff * 1.5, 10.0)
             self._send_reply("No response received within timeout. Proceeding with auto-execution.")
             return True
         finally:
@@ -337,32 +420,28 @@ class TelegramAIChat:
                 time.sleep(0.5)
                 continue
             try:
-                resp = requests.get(
+                resp = self._poll_session.get(
                     f"https://api.telegram.org/bot{self.tg_token}/getUpdates",
                     params={"timeout": 10, "offset": self.last_update_id + 1},
-                    timeout=15,
+                    timeout=20,
                 ).json()
                 if not resp.get("ok"):
                     if resp.get("error_code") == 409:
-                        now_ts = time.time()
-                        if now_ts - self._last_409_log_ts >= 60:
+                        now_ts = time.monotonic()
+                        if now_ts - self._last_409_log_ts >= POLL_LOG_INTERVAL_SEC:
                             self._last_409_log_ts = now_ts
-                            log.warning("[TG AI CHAT] 409 Conflict (duplicate poller active). Backing off 15s...")
-                        time.sleep(15)
+                            log.warning("[TG AI CHAT] 409 Conflict (duplicate poller active). Backing off 30s...")
+                        time.sleep(30.0)
                     else:
                         log.warning(f"[TG AI CHAT] getUpdates error: {resp}")
-                        time.sleep(3)
+                        time.sleep(5.0)
                     continue
-                for upd in (resp.get("result") or []):
-                    self.last_update_id = upd["update_id"]
-                    msg = upd.get("message") or {}
-                    chat_id = str((msg.get("chat") or {}).get("id", ""))
-                    text = (msg.get("text") or "").strip()
-                    if not text or chat_id != self.tg_chat_id:
-                        continue
-                    self.last_reply = text
-                    reply = self._chat_with_gemini(text)
-                    self._send_reply(reply)
+
+                if self._poll_fail_count > 0:
+                    log.info(f"[TG AI CHAT] Poll restored after {self._poll_fail_count} error(s).")
+                    self._poll_fail_count = 0
+                    self._poll_backoff = POLL_BACKOFF_MIN
+
+                self._process_updates(resp.get("result") or [])
             except Exception as e:
-                log.warning(f"[TG AI CHAT] Poll loop error: {e}")
-                time.sleep(2)
+                self._record_poll_error(e)
