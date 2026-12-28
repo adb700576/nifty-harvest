@@ -4,7 +4,7 @@
 # - Zero google_search quota errors: fetches LIVE Spot, Expiry, PCR & OI from Upstox API
 # - Strict, concise, institutional tone (Marathi / English / Hinglish)
 # - Zero hallucination: answers strictly from verified Upstox + Engine snapshot
-# - Auto-Take trade permission + detailed logging + model fallback
+# - Auto-Take trade permission + detailed logging + model fallback + 409 backoff
 # ==============================================================================
 import os
 import time
@@ -40,6 +40,7 @@ class TelegramAIChat:
         self._running = False
         self._in_permission_wait = False
         self._lock = threading.Lock()
+        self._last_409_log_ts = 0.0
 
     def start(self):
         """Starts background Telegram listener for two-way chat."""
@@ -92,7 +93,6 @@ class TelegramAIChat:
             return "Upstox API: ACCESS_TOKEN not available."
 
         lines = []
-        # 1) Live Spot Quotes for all indices
         try:
             keys_csv = ",".join(UPSTOX_SPOT_KEYS.values())
             r = requests.get(
@@ -104,10 +104,8 @@ class TelegramAIChat:
             data = r.get("data") or {}
             spot_parts = []
             for sym, ik in UPSTOX_SPOT_KEYS.items():
-                # Upstox quote response key replaces '|' with ':'
                 q = data.get(ik) or data.get(ik.replace("|", ":")) or {}
                 ltp = q.get("last_price")
-                ohlc = q.get("ohlc") or {}
                 net_chg = q.get("net_change")
                 if ltp is not None:
                     chg_str = f" ({net_chg:+.2f})" if isinstance(net_chg, (int, float)) else ""
@@ -117,7 +115,6 @@ class TelegramAIChat:
         except Exception as e:
             log.warning(f"[TG AI CHAT] Upstox quote fetch error: {e}")
 
-        # 2) Live Next Expiry + Option Chain PCR / OI (for NIFTY & BANKNIFTY)
         if include_chain:
             today_str = datetime.now(IST).strftime("%Y-%m-%d")
             for sym in ("NIFTY", "BANKNIFTY"):
@@ -138,7 +135,6 @@ class TelegramAIChat:
                     next_exp = exps[0]
                     is_today = " (TODAY IS EXPIRY)" if next_exp == today_str else ""
 
-                    # Fetch Option Chain for next expiry to compute exact PCR & OI
                     rch = requests.get(
                         "https://api.upstox.com/v2/option/chain",
                         params={"instrument_key": ik, "expiry_date": next_exp},
@@ -406,8 +402,16 @@ class TelegramAIChat:
                     timeout=15,
                 ).json()
                 if not resp.get("ok"):
-                    log.warning(f"[TG AI CHAT] getUpdates error: {resp}")
-                    time.sleep(3)
+                    err_code = resp.get("error_code")
+                    if err_code == 409:
+                        now_ts = time.time()
+                        if now_ts - self._last_409_log_ts >= 60:
+                            self._last_409_log_ts = now_ts
+                            log.warning("[TG AI CHAT] 409 Conflict (duplicate poller active). Backing off 15s...")
+                        time.sleep(15)
+                    else:
+                        log.warning(f"[TG AI CHAT] getUpdates error: {resp}")
+                        time.sleep(3)
                     continue
                 for upd in (resp.get("result") or []):
                     self.last_update_id = upd["update_id"]
