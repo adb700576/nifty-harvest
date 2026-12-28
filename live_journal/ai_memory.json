@@ -1,10 +1,10 @@
 {
-  "total_trades_learned": 1,
+  "total_trades_learned": 2,
   "min_entry_score": 65,
   "stagnation_minutes": 18,
   "regime_weights": {
     "TRENDING": 22,
-    "PULLBACK": 10,
+    "PULLBACK": 12,
     "CONSOLIDATED": -25
   },
   "regime_stats": {
@@ -14,9 +14,9 @@
       "net_pnl": 237.07
     },
     "PULLBACK": {
-      "wins": 0,
+      "wins": 1,
       "losses": 0,
-      "net_pnl": 0.0
+      "net_pnl": 6043.87
     },
     "CONSOLIDATED": {
       "wins": 0,
@@ -32,6 +32,14 @@
       "score": 100,
       "net_pnl": 237.07,
       "reason": "AI_STALL_EXIT (18m | 0.14R | Flow=STALLED)"
+    },
+    {
+      "date": "2026-12-28 10:09",
+      "symbol": "BANKNIFTY",
+      "regime": "PULLBACK",
+      "score": 65,
+      "net_pnl": 6043.87,
+      "reason": "VWAP_SQ_OFF_1515_FORCE_CLOSE"
     }
   ]
 }
