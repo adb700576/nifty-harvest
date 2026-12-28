@@ -1,10 +1,10 @@
 # ==============================================================================
 # FILE: telegram_ai_chat.py
-# Professional Two-Way Telegram AI Co-Pilot (Powered by Gemini API)
+# Professional Two-Way Telegram AI Co-Pilot (100% Free Upstox API + Gemini)
+# - Zero google_search quota errors: fetches LIVE Spot, Expiry, PCR & OI from Upstox API
 # - Strict, concise, institutional tone (Marathi / English / Hinglish)
-# - Zero hallucination: injects exact IST date/day + live engine snapshot
-# - Automatic Google Search Grounding for market levels, PCR, OI, expiry & news
-# - Auto-Take trade permission + detailed logging + model fallback (3.5-flash-lite / 3.8-flash)
+# - Zero hallucination: answers strictly from verified Upstox + Engine snapshot
+# - Auto-Take trade permission + detailed logging + model fallback
 # ==============================================================================
 import os
 import time
@@ -21,6 +21,14 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL   = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 TG_BOT_TOKEN   = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT_ID     = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
+
+UPSTOX_SPOT_KEYS = {
+    "NIFTY":      "NSE_INDEX|Nifty 50",
+    "BANKNIFTY":  "NSE_INDEX|Nifty Bank",
+    "FINNIFTY":   "NSE_INDEX|Nifty Fin Service",
+    "MIDCPNIFTY": "NSE_INDEX|NIFTY MID SELECT",
+    "SENSEX":     "BSE_INDEX|SENSEX",
+}
 
 
 class TelegramAIChat:
@@ -46,14 +54,127 @@ class TelegramAIChat:
         threading.Thread(target=self._poll_loop, daemon=True, name="TelegramAIChat").start()
         log.info(
             f"[TG AI CHAT] Started Two-Way Gemini Telegram Co-Pilot "
-            f"(model={GEMINI_MODEL}, chat_id={self.tg_chat_id}, key={'SET' if GEMINI_API_KEY else 'MISSING'})."
+            f"(model={GEMINI_MODEL}, data=UPSTOX_LIVE_FREE, chat_id={self.tg_chat_id}, "
+            f"key={'SET' if GEMINI_API_KEY else 'MISSING'})."
         )
 
     def stop(self):
         self._running = False
 
+    def _get_upstox_token(self) -> str:
+        tok = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+        if tok:
+            return tok
+        for path in ("ACCESS_TOKEN.txt", "../ACCESS_TOKEN.txt"):
+            if os.path.isfile(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        val = f.read().strip()
+                        if val:
+                            return val
+                except Exception:
+                    pass
+        return ""
+
+    def _upstox_headers(self) -> dict:
+        tok = self._get_upstox_token()
+        if not tok:
+            return {}
+        return {
+            "Authorization": f"Bearer {tok}",
+            "Accept": "application/json",
+        }
+
+    def _fetch_upstox_live_market(self, include_chain: bool = False) -> str:
+        """Fetches real-time Spot LTP, next Expiry, Total CE/PE OI & PCR from Upstox API."""
+        headers = self._upstox_headers()
+        if not headers:
+            return "Upstox API: ACCESS_TOKEN not available."
+
+        lines = []
+        # 1) Live Spot Quotes for all indices
+        try:
+            keys_csv = ",".join(UPSTOX_SPOT_KEYS.values())
+            r = requests.get(
+                "https://api.upstox.com/v2/market-quote/quotes",
+                params={"instrument_key": keys_csv},
+                headers=headers,
+                timeout=8,
+            ).json()
+            data = r.get("data") or {}
+            spot_parts = []
+            for sym, ik in UPSTOX_SPOT_KEYS.items():
+                # Upstox quote response key replaces '|' with ':'
+                q = data.get(ik) or data.get(ik.replace("|", ":")) or {}
+                ltp = q.get("last_price")
+                ohlc = q.get("ohlc") or {}
+                net_chg = q.get("net_change")
+                if ltp is not None:
+                    chg_str = f" ({net_chg:+.2f})" if isinstance(net_chg, (int, float)) else ""
+                    spot_parts.append(f"{sym}: {ltp:.2f}{chg_str}")
+            if spot_parts:
+                lines.append("LIVE SPOT -> " + " | ".join(spot_parts))
+        except Exception as e:
+            log.warning(f"[TG AI CHAT] Upstox quote fetch error: {e}")
+
+        # 2) Live Next Expiry + Option Chain PCR / OI (for NIFTY & BANKNIFTY)
+        if include_chain:
+            today_str = datetime.now(IST).strftime("%Y-%m-%d")
+            for sym in ("NIFTY", "BANKNIFTY"):
+                ik = UPSTOX_SPOT_KEYS[sym]
+                try:
+                    rc = requests.get(
+                        "https://api.upstox.com/v2/option/contract",
+                        params={"instrument_key": ik},
+                        headers=headers,
+                        timeout=8,
+                    ).json()
+                    exps = sorted({
+                        c.get("expiry") for c in (rc.get("data") or [])
+                        if c.get("expiry") and c.get("expiry") >= today_str
+                    })
+                    if not exps:
+                        continue
+                    next_exp = exps[0]
+                    is_today = " (TODAY IS EXPIRY)" if next_exp == today_str else ""
+
+                    # Fetch Option Chain for next expiry to compute exact PCR & OI
+                    rch = requests.get(
+                        "https://api.upstox.com/v2/option/chain",
+                        params={"instrument_key": ik, "expiry_date": next_exp},
+                        headers=headers,
+                        timeout=10,
+                    ).json()
+                    rows = rch.get("data") or []
+                    ce_oi = 0.0
+                    pe_oi = 0.0
+                    ce_oi_chg = 0.0
+                    pe_oi_chg = 0.0
+                    for row in rows:
+                        cm = (row.get("call_options") or {}).get("market_data") or {}
+                        pm = (row.get("put_options") or {}).get("market_data") or {}
+                        ce_oi += float(cm.get("oi") or 0)
+                        pe_oi += float(pm.get("oi") or 0)
+                        ce_prev = float(cm.get("prev_oi") or 0)
+                        pe_prev = float(pm.get("prev_oi") or 0)
+                        if ce_prev > 0:
+                            ce_oi_chg += (float(cm.get("oi") or 0) - ce_prev)
+                        if pe_prev > 0:
+                            pe_oi_chg += (float(pm.get("oi") or 0) - pe_prev)
+
+                    pcr = round(pe_oi / ce_oi, 2) if ce_oi > 0 else 0.0
+                    lines.append(
+                        f"{sym} EXPIRY: {next_exp}{is_today} | "
+                        f"PCR: {pcr:.2f} | "
+                        f"CE OI: {ce_oi:,.0f} (Chg: {ce_oi_chg:+,.0f}) | "
+                        f"PE OI: {pe_oi:,.0f} (Chg: {pe_oi_chg:+,.0f})"
+                    )
+                except Exception as e:
+                    log.warning(f"[TG AI CHAT] Upstox chain error ({sym}): {e}")
+
+        return "\n".join(lines) if lines else "Upstox live market data temporarily unavailable."
+
     def _ensure_polling_ready(self):
-        """Removes any stale webhook so getUpdates polling always works."""
         try:
             r = requests.get(
                 f"https://api.telegram.org/bot{self.tg_token}/deleteWebhook",
@@ -107,16 +228,13 @@ class TelegramAIChat:
             log.warning(f"[TG AI CHAT] Send failed: {e}")
 
     def send_proactive_update(self, text: str):
-        """One-way proactive live update to Telegram."""
         self._send_reply(text)
 
-    def _build_live_context(self) -> str:
-        """Collects verified live snapshot from engine/positions/ai_agent."""
+    def _build_live_context(self, include_chain: bool = False) -> str:
         now_ist = datetime.now(IST)
         parts = [f"Current IST Time: {now_ist.strftime('%A, %d %B %Y %H:%M IST')}"]
 
         if self.engine is not None:
-            # 1) VWAP Bot Positions
             vb = getattr(self.engine, "vwap_bot", None)
             if vb is not None:
                 pos = getattr(vb, "active_positions", {}) or {}
@@ -129,27 +247,26 @@ class TelegramAIChat:
                 else:
                     parts.append("VWAP Open Positions: None")
 
-            # 2) AI Agent Regimes
             agent = getattr(self.engine, "ai_agent", None)
             if agent is not None:
                 regimes = getattr(agent, "last_regimes", None)
                 if regimes:
                     parts.append(f"AI Regimes: {regimes}")
 
-            # 3) Live Feed / Index 32-Bit snapshot if attached
             day_pnl = getattr(self.engine, "day_pnl", None)
             if day_pnl is not None:
                 parts.append(f"Day Net P&L: {day_pnl}")
 
-        return " | ".join(parts)
+        upstox_ctx = self._fetch_upstox_live_market(include_chain=include_chain)
+        parts.append(upstox_ctx)
+        return "\n".join(parts)
 
-    def _call_gemini(self, payload: dict, timeout: int = 18) -> str:
-        """Calls Gemini with automatic fallback and clear error logging."""
+    def _call_gemini(self, payload: dict, timeout: int = 15) -> str:
         if not GEMINI_API_KEY:
             raise ValueError("GEMINI_API_KEY is missing")
 
         models_to_try = [GEMINI_MODEL]
-        for fb in ("gemini-3.8-flash", "gemini-3.5-flash-lite"):
+        for fb in ("gemini-3.5-flash-lite", "gemini-3.8-flash"):
             if fb not in models_to_try:
                 models_to_try.append(fb)
 
@@ -168,64 +285,28 @@ class TelegramAIChat:
                 last_err = str(e)
         raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
 
-    def check_market_web_sentiment(self, query: str) -> str:
-        """Uses Gemini Google Search Grounding for verified real-time market facts."""
-        if not GEMINI_API_KEY:
-            return "GEMINI_API_KEY missing."
-        now_str = datetime.now(IST).strftime("%A, %d %B %Y %H:%M IST")
-        payload = {
-            "contents": [{
-                "role": "user",
-                "parts": [{
-                    "text": (
-                        f"Current date and time: {now_str}.\n"
-                        f"User query: {query}\n\n"
-                        "Search reliable Indian market sources (NSE, BSE, Moneycontrol, Economic Times, LiveMint) "
-                        "for verified, current information.\n"
-                        "Rules:\n"
-                        "- Be professional, direct, and concise (3-5 lines max).\n"
-                        "- No slang, no 'boss/bhai', no jokes, no emojis.\n"
-                        "- State ONLY verified facts from search results. If exact live PCR, OI change, or intraday "
-                        "level is not found in search, explicitly state 'Exact live data not available via web search.'"
-                    )
-                }]
-            }],
-            "tools": [{"google_search": {}}],
-        }
-        try:
-            return self._call_gemini(payload, timeout=20)
-        except Exception as e:
-            log.error(f"[TG AI CHAT] Web search failed: {e}")
-            return f"Web data fetch failed: {e}"
-
     def _chat_with_gemini(self, user_text: str) -> str:
         if not GEMINI_API_KEY:
             return "GEMINI_API_KEY is not configured."
 
         low = user_text.lower()
-        needs_web = any(
+        need_chain = any(
             w in low
-            for w in (
-                "news", "sentiment", "setiment", "moneycontrol", "war",
-                "hdfc", "icici", "sbi", "बातमी", "सेटिमेंट",
-                "nifty", "banknifty", "sensex", "pcr", "oi", "expiry",
-                "up", "down", "red", "green", "level", "price", "market",
-            )
+            for w in ("pcr", "oi", "expiry", "option", "chain", "call", "put", "ce", "pe", "up", "down", "red", "green")
         )
-        if needs_web:
-            return self.check_market_web_sentiment(user_text)
+        live_ctx = self._build_live_context(include_chain=need_chain)
 
-        live_ctx = self._build_live_context()
         prompt = (
             "You are a professional, institutional-grade Indian F&O trading system assistant on Telegram.\n"
-            "Strict style rules:\n"
+            "Strict rules:\n"
             "- Tone: calm, factual, concise, and professional (English or clean Marathi/Hinglish matching the user).\n"
             "- NEVER use slang, 'boss', 'bhai', 'arre', jokes, or emojis.\n"
-            "- NEVER invent, guess, or estimate market prices, Nifty levels, PCR, OI change, or expiry dates.\n"
-            "- If a metric is not present in the Live System Snapshot below, explicitly say it is not available.\n\n"
-            f"Live System Snapshot:\n{live_ctx}\n\n"
+            "- Use ONLY the verified numbers from the Live Upstox & System Snapshot below.\n"
+            "- NEVER invent, guess, or estimate prices, PCR, OI change, or expiry dates.\n"
+            "- If a metric is missing from the snapshot, explicitly state it is not available.\n\n"
+            f"Live Upstox & System Snapshot:\n{live_ctx}\n\n"
             f"User Message: \"{user_text}\"\n\n"
-            "Respond clearly in 2-4 concise sentences."
+            "Respond clearly in 2-5 concise lines."
         )
         payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
         try:
@@ -235,7 +316,6 @@ class TelegramAIChat:
             return "AI service is temporarily unavailable. Please retry in a moment."
 
     def _interpret_reply_with_ai(self, user_text: str, trade_context: str) -> dict:
-        """Interprets trade permission replies ('ok', '1', 'take', 'skip', 'no')."""
         if not GEMINI_API_KEY:
             low = user_text.lower()
             if any(w in low for w in ("no", "nako", "stop", "skip", "थांब", "नको", "2", "cancel")):
@@ -268,11 +348,6 @@ class TelegramAIChat:
             return {"intent": "TAKE", "reply": "Intent service delayed. Proceeding with auto-execution."}
 
     def ask_trade_permission_auto(self, summary_text: str, timeout_sec: int = 60) -> bool:
-        """
-        Asks permission on Telegram:
-        - Explicit TAKE / SKIP reply -> interpreted via Gemini.
-        - Timeout without reply -> Auto-Take (returns True).
-        """
         if not self.tg_token or not self.tg_chat_id:
             return True
 
