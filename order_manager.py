@@ -5,6 +5,15 @@ BASE_URL = "https://api.upstox.com"
 HFT_BASE_URL = "https://api-hft.upstox.com"
 SANDBOX_BASE_URL = "https://api-sandbox.upstox.com"
 
+EXIT_ALLOWED_TAGS = {
+    "EMERGENCY_EXIT",
+    "KILL_SWITCH_EXIT",
+    "SL_EXIT",
+    "TARGET_EXIT",
+    "EOD_EXIT",
+    "RESTING_TARGET",
+}
+
 
 class UpstoxOrderManager:
     def __init__(
@@ -14,6 +23,7 @@ class UpstoxOrderManager:
         notify_fn=None,
         enable_v3: bool = True,
         use_sandbox: bool = False,
+        max_consecutive_failures: int = 3,
     ):
         self.use_sandbox = bool(use_sandbox)
         self.base_url = SANDBOX_BASE_URL if self.use_sandbox else BASE_URL
@@ -27,12 +37,24 @@ class UpstoxOrderManager:
         self.notify = notify_fn or (lambda msg: print(msg))
         self.enable_v3 = enable_v3
         self.kill_switch_active = False
+        self.consecutive_failures = 0
+        self.max_consecutive_failures = int(max_consecutive_failures)
 
     # ---------------------------------------------------------
     # HELPER: Round price to 0.05 tick size
     # ---------------------------------------------------------
     def _clean_tick(self, price: float) -> float:
         return max(0.05, round(round(float(price) * 20) / 20, 2))
+
+    def _record_failure(self, context: str):
+        self.consecutive_failures += 1
+        if self.consecutive_failures >= self.max_consecutive_failures and not self.kill_switch_active:
+            self.activate_kill_switch(
+                reason=f"Auto-triggered after {self.consecutive_failures} consecutive order failures ({context})"
+            )
+
+    def _reset_failures(self):
+        self.consecutive_failures = 0
 
     # ---------------------------------------------------------
     # 0. AVAILABLE FUNDS & REQUIRED MARGIN CHECK (ऑर्डरपूर्वी)
@@ -75,11 +97,10 @@ class UpstoxOrderManager:
                 required = float(data.get("data", {}).get("required_margin") or 0.0)
                 if available >= required:
                     return True, required, available
-                else:
-                    self.notify(
-                        f"⛔ INSUFFICIENT MARGIN | लागणारे: ₹{required:,.2f} | उपलब्ध: ₹{available:,.2f} | ऑर्डर थांबवली!"
-                    )
-                    return False, required, available
+                self.notify(
+                    f"⛔ INSUFFICIENT MARGIN | लागणारे: ₹{required:,.2f} | उपलब्ध: ₹{available:,.2f} | ऑर्डर थांबवली!"
+                )
+                return False, required, available
         except Exception as e:
             self.notify(f"⚠️ Margin API check failed (continuing to broker check): {e}")
 
@@ -99,13 +120,14 @@ class UpstoxOrderManager:
         product: str = "I",
         auto_slice: bool = True,
     ):
-        if self.kill_switch_active and tag not in ("EMERGENCY_EXIT", "KILL_SWITCH_EXIT"):
-            msg = f"🛑 KILL SWITCH ACTIVE — नवीन ऑर्डर ब्लॉक केली: {side} {qty} {instrument_token}"
+        side_u = str(side).upper()
+        if self.kill_switch_active and tag not in EXIT_ALLOWED_TAGS:
+            msg = f"🛑 KILL SWITCH ACTIVE — नवीन ऑर्डर ब्लॉक केली: {side_u} {qty} {instrument_token}"
             self.notify(msg)
             return False, msg
 
         if not skip_margin_check:
-            ok_margin, req, avail = self.check_margin_for_order(instrument_token, qty, side, price, product)
+            ok_margin, req, avail = self.check_margin_for_order(instrument_token, qty, side_u, price, product)
             if not ok_margin:
                 return False, f"Insufficient margin (Req: {req}, Avail: {avail})"
 
@@ -113,10 +135,9 @@ class UpstoxOrderManager:
 
         if self.paper_mode and not self.use_sandbox:
             fake_id = f"PAPER-{tag}-{int(time.time())}"
-            self.notify(f"📝 [PAPER] LIMIT {side} {qty} @ {clean_price} | {instrument_token} | ID: {fake_id}")
+            self.notify(f"📝 [PAPER] LIMIT {side_u} {qty} @ {clean_price} | {instrument_token} | ID: {fake_id}")
             return True, fake_id
 
-        # Sandbox मध्ये नेहमी V2 endpoint वापरा, Live मध्ये V3 HFT Auto-Slicing
         use_v3_endpoint = self.enable_v3 and not self.use_sandbox
         if use_v3_endpoint:
             url = f"{self.hft_url}/v3/order/place"
@@ -128,7 +149,7 @@ class UpstoxOrderManager:
                 "tag": tag,
                 "instrument_token": instrument_token,
                 "order_type": "LIMIT",
-                "transaction_type": side.upper(),
+                "transaction_type": side_u,
                 "disclosed_quantity": 0,
                 "trigger_price": 0,
                 "is_amo": False,
@@ -144,7 +165,7 @@ class UpstoxOrderManager:
                 "tag": tag,
                 "instrument_token": instrument_token,
                 "order_type": "LIMIT",
-                "transaction_type": side.upper(),
+                "transaction_type": side_u,
                 "disclosed_quantity": 0,
                 "trigger_price": 0,
                 "is_amo": False,
@@ -162,21 +183,23 @@ class UpstoxOrderManager:
                 latency = data.get("metadata", {}).get("latency", "N/A")
                 self.notify(
                     f"🚀 ऑर्डर प्लेस झाली ({mode_label} | {latency}ms): "
-                    f"{side} {qty} @ {clean_price} | ID: {order_id}"
+                    f"{side_u} {qty} @ {clean_price} | ID: {order_id}"
                 )
                 return True, order_id
 
             errors = data.get("errors", [])
             reason = errors[0].get("message") if errors else str(data)
-            self.notify(f"❌ [{mode_label}] ऑर्डर API कडून रिजेक्ट झाली: {side} {qty} @ {clean_price} | कारण: {reason}")
+            self.notify(f"❌ [{mode_label}] ऑर्डर API कडून रिजेक्ट झाली: {side_u} {qty} @ {clean_price} | कारण: {reason}")
+            self._record_failure(f"REJECT:{tag}:{instrument_token}")
             return False, reason
 
         except Exception as e:
             self.notify(f"🚨 [{mode_label}] ऑर्डर एरर: {e}")
+            self._record_failure(f"EXCEPTION:{tag}:{instrument_token}")
             return False, str(e)
 
     # ---------------------------------------------------------
-    # 2. GET SINGLE ORDER STATUS & WAIT FOR FILL (60s default)
+    # 2. GET SINGLE ORDER STATUS & WAIT FOR FILL
     # ---------------------------------------------------------
     def get_order_status(self, order_id: str):
         if (self.paper_mode and not self.use_sandbox) or str(order_id).startswith("PAPER-"):
@@ -196,7 +219,7 @@ class UpstoxOrderManager:
             print(f"[Order Status Error] {e}")
         return "unknown", 0.0, ""
 
-    def wait_for_fill(self, order_id: str, timeout_sec: int = 60, poll_interval: float = 1.5):
+    def wait_for_fill(self, order_id: str, timeout_sec: int = 30, poll_interval: float = 1.5):
         if (self.paper_mode and not self.use_sandbox) or str(order_id).startswith("PAPER-"):
             return "complete", 0.0, "Paper trade auto-filled"
 
@@ -207,16 +230,19 @@ class UpstoxOrderManager:
             if status == "complete":
                 tag = "[SANDBOX] " if self.use_sandbox else ""
                 self.notify(f"✅ {tag}ऑर्डर पूर्ण झाली | ID: {order_id} | Avg Price: {avg_price}")
+                self._reset_failures()
                 return "complete", avg_price, "Filled"
 
             if status in ("rejected", "cancelled"):
                 self.notify(f"❌ ऑर्डर {status.upper()} | ID: {order_id} | कारण: {msg}")
+                self._record_failure(f"STATUS_{status.upper()}:{order_id}")
                 return status, 0.0, msg
 
             time.sleep(poll_interval)
 
         self.notify(f"⏳ ऑर्डर टाइमआउट ({timeout_sec}s) | ID: {order_id} कॅन्सल करत आहे...")
         self.cancel_order(order_id)
+        self._record_failure(f"TIMEOUT:{order_id}")
         return "timeout_cancelled", 0.0, f"{timeout_sec} सेकंदात ऑर्डर पूर्ण झाली नाही"
 
     # ---------------------------------------------------------
@@ -279,21 +305,25 @@ class UpstoxOrderManager:
                     exit_side = "SELL" if net_qty > 0 else "BUY"
                     qty = abs(net_qty)
                     ltp = self.get_ltp(token) or float(pos.get("last_price") or 0.0)
-                    buffer = -max(1.0, ltp * 0.015) if exit_side == "SELL" else max(1.0, ltp * 0.015)
+                    buffer = -max(1.0, ltp * 0.03) if exit_side == "SELL" else max(1.0, ltp * 0.03)
                     exit_price = self._clean_tick(ltp + buffer)
 
-                    ok, _ = self.place_limit_order(
+                    ok, oid = self.place_limit_order(
                         token, exit_side, qty, exit_price, tag=tag, skip_margin_check=True, product=product
                     )
                     if ok:
-                        closed += 1
-            self.notify(f"✅ {tag} पूर्ण: {closed} पोझिशन्ससाठी Exit ऑर्डर टाकल्या.")
+                        st, _, _ = self.wait_for_fill(oid, timeout_sec=30)
+                        if st == "complete":
+                            closed += 1
+            self.notify(f"✅ {tag} पूर्ण: {closed} पोझिशन्स बंद झाल्या.")
             return True
         except Exception as e:
             self.notify(f"🚨 emergency_exit_all error: {e}")
             return False
 
     def activate_kill_switch(self, reason: str = "Manual / Max Loss Trigger"):
+        if self.kill_switch_active:
+            return
         self.kill_switch_active = True
         self.notify(f"🛑🛑🛑 KILL SWITCH ACTIVATED! कारण: {reason}")
         self.cancel_all_open_orders()
@@ -301,13 +331,14 @@ class UpstoxOrderManager:
 
     def reset_kill_switch(self):
         self.kill_switch_active = False
+        self.consecutive_failures = 0
         self.notify("🟢 Kill Switch रिसेट केला. नवीन ऑर्डर्स पुन्हा सुरू आहेत.")
 
     # ---------------------------------------------------------
     # 5. GET LIVE LTP & EXACT CHARGES/P&L (For EOD Report)
     # ---------------------------------------------------------
     def get_ltp(self, instrument_token: str) -> float:
-        url = f"{BASE_URL}/v2/market-quote/ltp"
+        url = f"{self.base_url}/v2/market-quote/ltp"
         try:
             resp = requests.get(url, headers=self.headers, params={"instrument_key": instrument_token}, timeout=5)
             data = resp.json()
@@ -381,12 +412,12 @@ class UpstoxOrderManager:
             if hit_tr and ((self.paper_mode and not self.use_sandbox) or not target_order_id):
                 self.notify(f"🎯 TARGET HIT (Fallback/Paper) @ LTP {ltp}")
                 if not self.paper_mode or self.use_sandbox:
-                    buffer = -max(0.5, ltp * 0.005) if exit_side == "SELL" else max(0.5, ltp * 0.005)
+                    buffer = -max(0.5, ltp * 0.01) if exit_side == "SELL" else max(0.5, ltp * 0.01)
                     ok, eid = self.place_limit_order(
                         instrument_token, exit_side, qty, ltp + buffer, tag="TARGET_EXIT", skip_margin_check=True, product=product
                     )
                     if ok:
-                        st, avg, err = self.wait_for_fill(eid, timeout_sec=15)
+                        st, avg, err = self.wait_for_fill(eid, timeout_sec=30)
                         return {"reason": "TARGET_HIT", "status": st, "exit_price": avg or ltp, "error": err}
                 return {"reason": "TARGET_HIT", "status": "complete", "exit_price": ltp}
 
@@ -395,13 +426,13 @@ class UpstoxOrderManager:
                 if target_order_id:
                     self.cancel_order(target_order_id)
 
-                buffer = -max(1.0, ltp * 0.015) if exit_side == "SELL" else max(1.0, ltp * 0.015)
+                buffer = -max(1.0, ltp * 0.03) if exit_side == "SELL" else max(1.0, ltp * 0.03)
                 sl_exit_price = self._clean_tick(ltp + buffer)
                 ok, sl_id = self.place_limit_order(
                     instrument_token, exit_side, qty, sl_exit_price, tag="SL_EXIT", skip_margin_check=True, product=product
                 )
                 if ok:
-                    st, avg, err = self.wait_for_fill(sl_id, timeout_sec=15)
+                    st, avg, err = self.wait_for_fill(sl_id, timeout_sec=30)
                     return {"reason": "SL_HIT", "status": st, "exit_price": avg or ltp, "error": err}
                 return {"reason": "SL_HIT", "status": "exit_failed", "exit_price": 0.0, "error": sl_id}
 
