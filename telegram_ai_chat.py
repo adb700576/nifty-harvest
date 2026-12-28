@@ -1,19 +1,22 @@
 # ==============================================================================
 # FILE: telegram_ai_chat.py
-# Autonomous Two-Way Telegram AI Co-Pilot (Powered by Gemini API)
-# - Natural Marathi/Hinglish chat with live engine/tick context
-# - Auto-Take trade permission (understands "hmm", "1", "ok", "थांब", etc.)
-# - Google Search Grounding for live Moneycontrol/market sentiment
-# - Detailed logging + Auto webhook delete + Model fallback (3.5-flash-lite / 3.0-flash)
+# Professional Two-Way Telegram AI Co-Pilot (Powered by Gemini API)
+# - Strict, concise, institutional tone (Marathi / English / Hinglish)
+# - Zero hallucination: injects exact IST date/day + live engine snapshot
+# - Automatic Google Search Grounding for market levels, PCR, OI, expiry & news
+# - Auto-Take trade permission + detailed logging + model fallback
 # ==============================================================================
 import os
 import time
 import threading
 import logging
+from datetime import datetime
+import pytz
 import requests
 
 log = logging.getLogger("TG_AI_CHAT")
 
+IST = pytz.timezone("Asia/Kolkata")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL   = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 TG_BOT_TOKEN   = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -31,7 +34,7 @@ class TelegramAIChat:
         self._lock = threading.Lock()
 
     def start(self):
-        """Starts background Telegram listener for natural two-way chat."""
+        """Starts background Telegram listener for two-way chat."""
         if not self.tg_token or not self.tg_chat_id:
             log.warning("[TG AI CHAT] Telegram token/chat_id missing. Chat disabled.")
             return
@@ -50,7 +53,7 @@ class TelegramAIChat:
         self._running = False
 
     def _ensure_polling_ready(self):
-        """Removes any stale webhook so getUpdates polling always receives messages."""
+        """Removes any stale webhook so getUpdates polling always works."""
         try:
             r = requests.get(
                 f"https://api.telegram.org/bot{self.tg_token}/deleteWebhook",
@@ -104,13 +107,16 @@ class TelegramAIChat:
             log.warning(f"[TG AI CHAT] Send failed: {e}")
 
     def send_proactive_update(self, text: str):
-        """One-way proactive Marathi/Hinglish live update to Telegram."""
+        """One-way proactive live update to Telegram."""
         self._send_reply(text)
 
     def _build_live_context(self) -> str:
-        """Collects compact live snapshot from engine/positions/ai_agent."""
-        parts = []
+        """Collects verified live snapshot from engine/positions/ai_agent."""
+        now_ist = datetime.now(IST)
+        parts = [f"Current IST Time: {now_ist.strftime('%A, %d %B %Y %H:%M IST')}"]
+
         if self.engine is not None:
+            # 1) VWAP Bot Positions
             vb = getattr(self.engine, "vwap_bot", None)
             if vb is not None:
                 pos = getattr(vb, "active_positions", {}) or {}
@@ -119,17 +125,25 @@ class TelegramAIChat:
                         f"{sym} ({p.get('side')} @ {p.get('entry_price')}, SL {p.get('current_sl')})"
                         for sym, p in pos.items()
                     )
-                    parts.append(f"Open Positions: {p_str}")
+                    parts.append(f"VWAP Open Positions: {p_str}")
                 else:
-                    parts.append("Open Positions: None")
+                    parts.append("VWAP Open Positions: None")
+
+            # 2) AI Agent Regimes
             agent = getattr(self.engine, "ai_agent", None)
             if agent is not None:
                 regimes = getattr(agent, "last_regimes", None)
                 if regimes:
-                    parts.append(f"Regimes: {regimes}")
-        return " | ".join(parts) if parts else "No live engine context attached."
+                    parts.append(f"AI Regimes: {regimes}")
 
-    def _call_gemini(self, payload: dict, timeout: int = 15) -> str:
+            # 3) Live Feed / Index 32-Bit snapshot if attached
+            day_pnl = getattr(self.engine, "day_pnl", None)
+            if day_pnl is not None:
+                parts.append(f"Day Net P&L: {day_pnl}")
+
+        return " | ".join(parts)
+
+    def _call_gemini(self, payload: dict, timeout: int = 18) -> str:
         """Calls Gemini with automatic fallback and clear error logging."""
         if not GEMINI_API_KEY:
             raise ValueError("GEMINI_API_KEY is missing")
@@ -153,72 +167,87 @@ class TelegramAIChat:
                 last_err = str(e)
         raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
 
-    def check_market_web_sentiment(self, query: str = "NIFTY BankNifty latest sentiment Moneycontrol news today") -> str:
-        """Uses Gemini API Google Search Grounding (no Chrome needed)."""
+    def check_market_web_sentiment(self, query: str) -> str:
+        """Uses Gemini Google Search Grounding for verified real-time market facts."""
         if not GEMINI_API_KEY:
             return "GEMINI_API_KEY missing."
+        now_str = datetime.now(IST).strftime("%A, %d %B %Y %H:%M IST")
         payload = {
             "contents": [{
                 "role": "user",
                 "parts": [{
                     "text": (
-                        f"Search Moneycontrol, Economic Times, LiveMint and major Indian trading sites for: {query}. "
-                        "Give a short, direct Marathi/Hinglish summary for an intraday trader: "
-                        "1) Overall Sentiment (Bullish / Bearish / Neutral) "
-                        "2) Any sudden negative news, war risk, or heavyweights (HDFC/ICICI/SBI) alert "
-                        "3) Clear trading bias (CE / PE / Wait)."
+                        f"Current date and time: {now_str}.\n"
+                        f"User query: {query}\n\n"
+                        "Search reliable Indian market sources (NSE, BSE, Moneycontrol, Economic Times, LiveMint) "
+                        "for verified, current information.\n"
+                        "Rules:\n"
+                        "- Be professional, direct, and concise (3-5 lines max).\n"
+                        "- No slang, no 'boss/bhai', no jokes, no emojis.\n"
+                        "- State ONLY verified facts from search results. If exact live PCR, OI change, or intraday "
+                        "level is not found in search, explicitly state 'Exact live data not available via web search.'"
                     )
                 }]
             }],
             "tools": [{"google_search": {}}],
         }
         try:
-            return self._call_gemini(payload, timeout=18)
+            return self._call_gemini(payload, timeout=20)
         except Exception as e:
             log.error(f"[TG AI CHAT] Web search failed: {e}")
-            return f"आत्ता वेब सेंटिमेंट चेक करता आलं नाही: {e}"
+            return f"Web data fetch failed: {e}"
 
     def _chat_with_gemini(self, user_text: str) -> str:
         if not GEMINI_API_KEY:
-            return "GEMINI_API_KEY सेट नाहीये, त्यामुळे आत्ता मी AI रिप्लाय देऊ शकत नाही."
+            return "GEMINI_API_KEY is not configured."
 
-        live_ctx = self._build_live_context()
+        low = user_text.lower()
         needs_web = any(
-            w in user_text.lower()
-            for w in ("news", "sentiment", "setiment", "moneycontrol", "war", "hdfc", "icici", "sbi", "बातमी", "सेटिमेंट")
+            w in low
+            for w in (
+                "news", "sentiment", "setiment", "moneycontrol", "war",
+                "hdfc", "icici", "sbi", "बातमी", "सेटिमेंट",
+                "nifty", "banknifty", "sensex", "pcr", "oi", "expiry",
+                "up", "down", "red", "green", "level", "price", "market",
+            )
         )
         if needs_web:
             return self.check_market_web_sentiment(user_text)
 
+        live_ctx = self._build_live_context()
         prompt = (
-            "You are an autonomous, mature Indian intraday F&O AI Trading Co-Pilot talking to your trader on Telegram.\n"
-            "Speak naturally, warmly, and concisely in Marathi/Hinglish (no robotic templates, no extra disclaimers).\n"
-            f"Live System Snapshot: {live_ctx}\n"
+            "You are a professional, institutional-grade Indian F&O trading system assistant on Telegram.\n"
+            "Strict style rules:\n"
+            "- Tone: calm, factual, concise, and professional (English or clean Marathi/Hinglish matching the user).\n"
+            "- NEVER use slang, 'boss', 'bhai', 'arre', jokes, or emojis.\n"
+            "- NEVER invent, guess, or estimate market prices, Nifty levels, PCR, OI change, or expiry dates.\n"
+            "- If a metric is not present in the Live System Snapshot below, explicitly say it is not available.\n\n"
+            f"Live System Snapshot:\n{live_ctx}\n\n"
             f"User Message: \"{user_text}\"\n\n"
-            "Reply directly in 2-4 crisp sentences like a smart trading partner."
+            "Respond clearly in 2-4 concise sentences."
         )
         payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
         try:
             return self._call_gemini(payload, timeout=15)
         except Exception as e:
             log.error(f"[TG AI CHAT] Gemini chat error: {e}")
-            return "आत्ता AI कडून रिप्लाय यायला थोडा उशीर होतोय, जरा पुन्हा विचार."
+            return "AI service is temporarily unavailable. Please retry in a moment."
 
     def _interpret_reply_with_ai(self, user_text: str, trade_context: str) -> dict:
-        """Understands natural replies ('hmm', '1', 'ok', 'घे', 'थांब') via Gemini."""
+        """Interprets trade permission replies ('ok', '1', 'take', 'skip', 'no')."""
         if not GEMINI_API_KEY:
             low = user_text.lower()
-            if any(w in low for w in ("no", "nako", "stop", "skip", "थांब", "नको", "2")):
-                return {"intent": "SKIP", "reply": "ठीक आहे, हा ट्रेड मी स्किप केला आहे."}
-            return {"intent": "TAKE", "reply": "ओके, घेतोय ट्रेड!"}
+            if any(w in low for w in ("no", "nako", "stop", "skip", "थांब", "नको", "2", "cancel")):
+                return {"intent": "SKIP", "reply": "Trade skipped as instructed."}
+            return {"intent": "TAKE", "reply": "Proceeding with trade execution."}
 
         prompt = (
             f"Trade Setup Context: {trade_context}\n"
             f"User replied on Telegram: \"{user_text}\"\n\n"
-            "Identify user's intent in one word on the FIRST line: TAKE, SKIP, or UNCLEAR.\n"
-            "On the SECOND line, write a short, natural Marathi/Hinglish reply like a trading buddy.\n"
+            "Identify user's intent on the FIRST line with one word only: TAKE, SKIP, or UNCLEAR.\n"
+            "On the SECOND line, write one short, professional confirmation sentence (no slang, no emojis).\n"
             "Examples:\n"
-            "- 'hmm', 'ok', '1', 'ghe', 'go', 'chalel', 'bgh tujhya hishobane' -> TAKE\n"
+            "- 'ok', '1', 'yes', 'take', 'ghe', 'go', 'hmm' -> TAKE\n"
             "- 'no', 'nako', 'thamb', 'skip', 'nahi', 'cancel', '2' -> SKIP\n"
             "No markdown, no extra lines."
         )
@@ -229,19 +258,19 @@ class TelegramAIChat:
             first = lines[0].upper() if lines else "UNCLEAR"
             reply = lines[1] if len(lines) > 1 else ""
             if "SKIP" in first:
-                return {"intent": "SKIP", "reply": reply or "ठीक आहे, हा ट्रेड मी स्किप केला आहे."}
+                return {"intent": "SKIP", "reply": reply or "Trade skipped as instructed."}
             if "TAKE" in first:
-                return {"intent": "TAKE", "reply": reply or "ओके, घेतोय ट्रेड!"}
-            return {"intent": "UNCLEAR", "reply": reply}
+                return {"intent": "TAKE", "reply": reply or "Proceeding with trade execution."}
+            return {"intent": "UNCLEAR", "reply": reply or "Please reply with TAKE (1) or SKIP (2)."}
         except Exception as e:
             log.warning(f"[TG AI CHAT] Intent parse error: {e}")
-            return {"intent": "TAKE", "reply": "AI थोडा स्लो होता, म्हणून मी ऑटो-एन्ट्री घेत आहे."}
+            return {"intent": "TAKE", "reply": "Intent service delayed. Proceeding with auto-execution."}
 
     def ask_trade_permission_auto(self, summary_text: str, timeout_sec: int = 60) -> bool:
         """
-        Asks permission naturally on Telegram:
-        - Any reply ('hmm', 'ok', '1', 'थांब') -> Gemini interprets intent.
-        - No reply (timeout) -> Auto-Take (returns True).
+        Asks permission on Telegram:
+        - Explicit TAKE / SKIP reply -> interpreted via Gemini.
+        - Timeout without reply -> Auto-Take (returns True).
         """
         if not self.tg_token or not self.tg_chat_id:
             return True
@@ -251,7 +280,7 @@ class TelegramAIChat:
         try:
             self._send_reply(
                 f"{summary_text}\n\n"
-                f"<i>({timeout_sec} सेकंदांत काहीच रिप्लाय नाही आला तर मी स्वतः घेतोय.)</i>"
+                f"<i>No response within {timeout_sec}s will proceed with auto-execution.</i>"
             )
             start_ts = time.time()
             while (time.time() - start_ts) < timeout_sec:
@@ -283,7 +312,7 @@ class TelegramAIChat:
                     log.warning(f"[TG AI CHAT] Permission poll error: {e}")
                     time.sleep(1)
 
-            self._send_reply("रिप्लाय आला नाही, म्हणून मी ऑटो-एन्ट्री घेतली आहे!")
+            self._send_reply("No response received within timeout. Proceeding with auto-execution.")
             return True
         finally:
             with self._lock:
@@ -312,7 +341,10 @@ class TelegramAIChat:
                     if not text:
                         continue
                     if chat_id != self.tg_chat_id:
-                        log.warning(f"[TG AI CHAT] Ignored message from unauthorized chat_id={chat_id} (expected={self.tg_chat_id})")
+                        log.warning(
+                            f"[TG AI CHAT] Ignored message from unauthorized chat_id={chat_id} "
+                            f"(expected={self.tg_chat_id})"
+                        )
                         continue
                     log.info(f"[TG AI CHAT] Incoming: '{text}'")
                     reply = self._chat_with_gemini(text)
