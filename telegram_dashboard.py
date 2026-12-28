@@ -2,6 +2,7 @@
 # FILE: telegram_dashboard.py
 # Clean & Detailed Live Telegram Dashboard for V7.4_BITMASK_VWAP_WS3_AI
 # Features: VWAP + MCX + 32-Bit + EQ Open Positions, Safe P&L, MTM Fallback, Spot SL
+#           + Leg-Wise MTM Breakdown for Multi-Leg Baskets
 # ==============================================================================
 import json
 import os
@@ -28,6 +29,11 @@ def _si(val, default: int = 0) -> int:
         return int(float(val))
     except (ValueError, TypeError):
         return default
+
+
+def _signed_tag(val: float) -> str:
+    r = round(val)
+    return f"{r}+" if r >= 0 else f"{abs(r)}-"
 
 
 def _safe_html(text: str, max_len: int = 3950) -> str:
@@ -144,12 +150,16 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
         if not isinstance(pos_dict, dict) or not pos_dict:
             return
 
-        keys = [
-            str(p.get("instrument_key") or p.get("token") or "")
-            for p in pos_dict.values()
-            if isinstance(p, dict) and (p.get("instrument_key") or p.get("token"))
-        ]
-        quotes = fetch_quotes_fn(keys) if (keys and callable(fetch_quotes_fn)) else {}
+        keys = []
+        for p in pos_dict.values():
+            if not isinstance(p, dict):
+                continue
+            if p.get("instrument_key") or p.get("token"):
+                keys.append(str(p.get("instrument_key") or p.get("token")))
+            for leg in (p.get("legs") or []):
+                if isinstance(leg, dict) and leg.get("instrument_key"):
+                    keys.append(str(leg["instrument_key"]))
+        quotes = fetch_quotes_fn(list(dict.fromkeys(keys))) if (keys and callable(fetch_quotes_fn)) else {}
 
         for raw_key, p in pos_dict.items():
             if not isinstance(p, dict):
@@ -166,15 +176,34 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
                 continue
             seen_open_keys.add(dedup_key)
 
-            # Multi-leg baskets (Index 32-Bit)
-            if "legs" in p and isinstance(p["legs"], list):
-                mtm = _sf(p.get("last_net_mtm"), 0.0)
-                running_pnl_total = round(running_pnl_total + mtm, 2)
-                p_icon = "🟢" if mtm >= 0 else "🔴"
-                legs_s = "+".join(f"{l.get('strike')}{l.get('opt_type')}" for l in p["legs"])
+            # Multi-leg baskets (Index 32-Bit / Straddles / Spreads)
+            if "legs" in p and isinstance(p["legs"], list) and p["legs"]:
+                leg_lines = []
+                basket_mtm = 0.0
+                for leg in p["legs"]:
+                    if not isinstance(leg, dict):
+                        continue
+                    ik = str(leg.get("instrument_key") or "")
+                    q = quotes.get(ik) or quotes.get(ik.replace("|", ":")) or {}
+                    ep = _sf(leg.get("entry_price"), 0.0)
+                    ltp = _sf(q.get("last_price") or q.get("ltp") or leg.get("last_ltp"), ep)
+                    qty = _si(leg.get("qty"), 1)
+                    tx = str(leg.get("tx_side", "BUY")).upper()
+                    leg_mtm = round(((ltp - ep) if tx == "BUY" else (ep - ltp)) * qty, 2)
+                    basket_mtm = round(basket_mtm + leg_mtm, 2)
+                    lic = "🟢" if leg_mtm >= 0 else "🔴"
+                    lbl = f"{leg.get('strike', '')}{leg.get('opt_type', '')}"
+                    leg_lines.append(
+                        f"  • <code>{lbl}</code> ({tx} {qty}) @ ₹{ep:.2f} → ₹{ltp:.2f} | "
+                        f"{lic} <b>₹{leg_mtm:+,.2f}</b> ({_signed_tag(leg_mtm)})"
+                    )
+                p["last_net_mtm"] = basket_mtm
+                running_pnl_total = round(running_pnl_total + basket_mtm, 2)
+                p_icon = "🟢" if basket_mtm >= 0 else "🔴"
                 open_lines.append(
-                    f"• <b>#{tno} {sym}</b> ({tag} | {etime}) • <code>{legs_s}</code>\n"
-                    f"  MTM: {p_icon} <b>₹{mtm:+,.2f}</b>"
+                    f"• <b>#{tno} {sym}</b> ({tag} | {etime})\n"
+                    + "\n".join(leg_lines)
+                    + f"\n  └ Total MTM: {p_icon} <b>₹{basket_mtm:+,.2f}</b> ({_signed_tag(basket_mtm)})"
                 )
                 continue
 
@@ -227,7 +256,7 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
                     f"• <b>#{tno} {sym} {side_label}</b> ({tag} | {etime})\n"
                     f"  In: <code>{ep:,.1f}</code> → LTP: <code>{ltp:,.1f}</code> | Peak: <code>{peak_px:,.1f}</code>\n"
                     f"  {sl_label}: <code>{sl_px:,.1f}</code> | TP: <code>{tp_px:,.1f}</code>\n"
-                    f"  MTM: {p_icon} <b>₹{upnl:+,.2f}</b> | {sl_badge}"
+                    f"  MTM: {p_icon} <b>₹{upnl:+,.2f}</b> ({_signed_tag(upnl)}) | {sl_badge}"
                 )
             else:
                 fallback_mtm = _sf(p.get("last_net_mtm") or p.get("unrealized_pnl"), 0.0)
@@ -236,7 +265,7 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
                     p_icon = "🟢" if fallback_mtm >= 0 else "🔴"
                     open_lines.append(
                         f"• <b>#{tno} {sym} {side_label}</b> ({tag}) | In: <code>₹{ep:,.1f}</code> | "
-                        f"MTM: {p_icon} <b>₹{fallback_mtm:+,.2f}</b> | {sl_badge}"
+                        f"MTM: {p_icon} <b>₹{fallback_mtm:+,.2f}</b> ({_signed_tag(fallback_mtm)}) | {sl_badge}"
                     )
                 else:
                     open_lines.append(
