@@ -49,15 +49,6 @@ def format_basket_card(basket: dict) -> str:
 
 class TelegramDashboardRouter:
     def __init__(self, bot_token: str, routes: dict, edit_in_place: bool = True):
-        """
-        routes = {
-            "MAIN": chat_id_main,
-            "32B": chat_id_32bit,
-            "VWAP": chat_id_vwap,
-            "MCX": chat_id_mcx,
-            "EQUITY": chat_id_equity,
-        }
-        """
         self.bot_token = bot_token
         self.base_url = f"https://api.telegram.org/bot{bot_token}" if bot_token else ""
         self.routes = {k.upper(): str(v) for k, v in (routes or {}).items() if v}
@@ -81,6 +72,8 @@ class TelegramDashboardRouter:
             data = resp.json()
             if resp.status_code == 200 and data.get("ok"):
                 return data.get("result")
+            if "message is not modified" in str(data.get("description", "")).lower():
+                return {"not_modified": True}
         except Exception as e:
             print(f"[TG Router {method} Error] {e}")
         return None
@@ -108,6 +101,7 @@ class TelegramDashboardRouter:
                     "chat_id": chat_id,
                     "message_id": msg_id,
                     "text": text,
+                    "parse_mode": "HTML",
                     "disable_web_page_preview": True,
                 },
             )
@@ -119,6 +113,7 @@ class TelegramDashboardRouter:
             {
                 "chat_id": chat_id,
                 "text": text,
+                "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             },
         )
@@ -126,7 +121,6 @@ class TelegramDashboardRouter:
             self._message_ids[key] = sent["message_id"]
 
     def send_alert(self, engine: str, text: str):
-        """नवीन ऑर्डर/एक्झिट/किल-स्विच अलर्ट नेहमी वेगळा मेसेज म्हणून पाठवतो."""
         engine = engine.upper()
         chat_id = self.routes.get(engine)
         if not chat_id or not self.base_url:
@@ -136,6 +130,7 @@ class TelegramDashboardRouter:
             {
                 "chat_id": chat_id,
                 "text": text,
+                "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             },
         )
@@ -165,11 +160,11 @@ class TelegramDashboardRouter:
         wr = (wins / trades * 100.0) if trades else 0.0
         net = realized + mtm
         body = [
-            f"📊 {engine} DASHBOARD",
-            f"Net: {_fmt_signed_inr(net)} (Realized: {_fmt_signed_inr(realized)} | MTM: {_fmt_signed_inr(mtm)})",
+            f"📊 <b>{engine} DASHBOARD</b>",
+            f"Net: <b>{_fmt_signed_inr(net)}</b> (Realized: {_fmt_signed_inr(realized)} | MTM: {_fmt_signed_inr(mtm)})",
             f"Trades: {trades} | WR: {wr:.0f}%",
             "─" * 26,
-            "\n\n".join(cards) if cards else "🟡 RUNNING: None",
+            "\n\n".join(cards) if cards else "🟡 <b>RUNNING:</b> <i>None</i>",
         ]
         self._push(engine, "\n".join(body), force=force)
         self.publish_main_dashboard(force=force)
@@ -191,12 +186,12 @@ class TelegramDashboardRouter:
         wr = (tot_wins / tot_trades * 100.0) if tot_trades else 0.0
 
         msg = [
-            "🏦 MAIN P&L DASHBOARD (ALL STRATEGIES)",
-            f"Day Net: {_fmt_signed_inr(tot_net)} | Realized: {_fmt_signed_inr(tot_realized)} | MTM: {_fmt_signed_inr(tot_mtm)}",
+            "🏦 <b>MAIN P&amp;L DASHBOARD (ALL STRATEGIES)</b>",
+            f"Day Net: <b>{_fmt_signed_inr(tot_net)}</b> | Realized: {_fmt_signed_inr(tot_realized)} | MTM: {_fmt_signed_inr(tot_mtm)}",
             f"Trades: {tot_trades} ({tot_wins}W) | WR: {wr:.0f}%",
             "─" * 28,
-            f"📈 Index (32B + VWAP): {_fmt_signed_inr(idx_net)}",
-            f"🛢️ MCX (12-Bit):        {_fmt_signed_inr(mcx_net)}",
-            f"📉 Equity (2-SELL):     {_fmt_signed_inr(eq_net)}",
+            f"📈 Index (32B + VWAP): <b>{_fmt_signed_inr(idx_net)}</b>",
+            f"🛢️ MCX (12-Bit):        <b>{_fmt_signed_inr(mcx_net)}</b>",
+            f"📉 Equity (2-SELL):     <b>{_fmt_signed_inr(eq_net)}</b>",
         ]
         self._push("MAIN", "\n".join(msg), force=force)
