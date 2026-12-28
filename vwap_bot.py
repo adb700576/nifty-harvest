@@ -5,6 +5,7 @@
 # Exits  : 1:1 Trail to Exact Brokerage-Covered BE (Upstox Charge API + Live Δ)
 #          + AI Stagnation Exit + AI Rally Trail + 2-Candle VWAP + EOD Exit
 # Updates: Heartbeat scan logging + restart-safe last_bear_idx/last_bull_idx
+#          + live last_net_mtm / unrealized_pnl sync for dashboard
 # ==============================================================================
 import os
 import json
@@ -221,16 +222,22 @@ class VwapBotEngine:
         hhmm = now_ist.strftime("%H:%M")
         query_keys = []
         for pos in self.active_positions.values():
-            query_keys.append(pos["spot_key"])
-            query_keys.append(pos["trade_key"])
-        quotes = fetch_quotes_fn(list(dict.fromkeys(query_keys)))
+            if pos.get("spot_key"):
+                query_keys.append(pos["spot_key"])
+            if pos.get("trade_key"):
+                query_keys.append(pos["trade_key"])
+        quotes = fetch_quotes_fn(list(dict.fromkeys(query_keys))) if query_keys else {}
 
+        state_dirty = False
         for sym, pos in list(self.active_positions.items()):
             is_mcx = pos.get("seg_type") == "MCX_FUT"
             sq_off = MCX_SQUARE_OFF if is_mcx else INDEX_SQUARE_OFF
 
-            spot_ltp = float(quotes.get(pos["spot_key"], {}).get("last_price") or pos.get("last_spot", pos["spot_entry"]))
-            trade_ltp = float(quotes.get(pos["trade_key"], {}).get("last_price") or pos.get("last_trade_ltp", pos["entry_price"]))
+            spot_q = quotes.get(pos.get("spot_key", "")) or quotes.get(str(pos.get("spot_key", "")).replace("|", ":")) or {}
+            trade_q = quotes.get(pos.get("trade_key", "")) or quotes.get(str(pos.get("trade_key", "")).replace("|", ":")) or {}
+
+            spot_ltp = float(spot_q.get("last_price") or pos.get("last_spot") or pos.get("spot_entry") or 0.0)
+            trade_ltp = float(trade_q.get("last_price") or pos.get("last_trade_ltp") or pos.get("entry_price") or 0.0)
             if spot_ltp <= 0 or trade_ltp <= 0:
                 continue
 
@@ -242,8 +249,18 @@ class VwapBotEngine:
             side = pos["side"]  # "CE"/"BUY" (Long) or "PE"/"SELL" (Short)
             is_short = side in ("PE", "SELL")
 
+            # Sync MTM for Telegram dashboard
+            entry_px = float(pos.get("entry_price") or 0.0)
+            units = float(pos.get("pnl_units") if is_mcx else (pos.get("qty") or pos.get("pnl_units") or 1))
+            if entry_px > 0:
+                diff = (entry_px - trade_ltp) if (is_mcx and side == "SELL") else (trade_ltp - entry_px)
+                mtm_val = round(diff * units, 2)
+                pos["last_net_mtm"] = mtm_val
+                pos["unrealized_pnl"] = mtm_val
+                state_dirty = True
+
             # 1) 1:1 Trail to Exact Brokerage-Covered BE
-            if TRAIL_AT_1R and not pos["trailed"]:
+            if TRAIL_AT_1R and not pos.get("trailed", False):
                 hit_1r = (spot_ltp <= pos["trail_trigger"]) if is_short else (spot_ltp >= pos["trail_trigger"])
                 if hit_1r:
                     est_chg = float(pos.get("est_charges", 0.0))
@@ -258,6 +275,7 @@ class VwapBotEngine:
                     pos["be_sl_price"] = (pos["spot_entry"] - brok_buf) if is_short else (pos["spot_entry"] + brok_buf)
                     pos["current_sl"] = pos["be_sl_price"]
                     pos["trailed"] = True
+                    state_dirty = True
                     self._save_state()
                     notify_fn(
                         f"🛡️ <b>[VWAP BOT] TRAIL TO BE+BROK • {sym}</b>\n"
@@ -276,6 +294,7 @@ class VwapBotEngine:
                     exit_reason = dec["reason"]
                 elif dec["action"] == "TRAIL_SL":
                     pos["current_sl"] = dec["new_sl"]
+                    state_dirty = True
                     self._save_state()
                     notify_fn(f"📈 <b>[AI AGENT] {sym}</b> → {dec['reason']} | SL: <code>{pos['current_sl']:.2f}</code>")
 
@@ -283,7 +302,7 @@ class VwapBotEngine:
             if not exit_reason:
                 latest_bar = b_latest_map.get(sym)
                 vwap_exit_hit = False
-                if EXIT_ON_VWAP_CROSS and pos["trailed"] and latest_bar is not None:
+                if EXIT_ON_VWAP_CROSS and pos.get("trailed", False) and latest_bar is not None:
                     if is_short and bool(latest_bar.get("close_above_vwap_2", False)):
                         vwap_exit_hit = True
                     elif (not is_short) and bool(latest_bar.get("close_below_vwap_2", False)):
@@ -293,14 +312,14 @@ class VwapBotEngine:
                     exit_reason = f"VWAP_SQ_OFF_{sq_off.replace(':', '')}"
                 elif is_short:
                     if spot_ltp >= pos["current_sl"]:
-                        exit_reason = "VWAP_TRAIL_BE_BROK" if pos["trailed"] else "VWAP_SL_HIT"
+                        exit_reason = "VWAP_TRAIL_BE_BROK" if pos.get("trailed", False) else "VWAP_SL_HIT"
                     elif (not pos.get("extend_rally")) and spot_ltp <= pos["spot_target"]:
                         exit_reason = f"VWAP_TARGET_1:{pos['rr']}"
                     elif vwap_exit_hit:
                         exit_reason = "VWAP_EXIT_2C"
                 else:
                     if spot_ltp <= pos["current_sl"]:
-                        exit_reason = "VWAP_TRAIL_BE_BROK" if pos["trailed"] else "VWAP_SL_HIT"
+                        exit_reason = "VWAP_TRAIL_BE_BROK" if pos.get("trailed", False) else "VWAP_SL_HIT"
                     elif (not pos.get("extend_rally")) and spot_ltp >= pos["spot_target"]:
                         exit_reason = f"VWAP_TARGET_1:{pos['rr']}"
                     elif vwap_exit_hit:
@@ -316,6 +335,7 @@ class VwapBotEngine:
 
             exit_px = float(res["fill_price"])
             self.active_positions.pop(sym, None)
+            state_dirty = False
             self._save_state()
 
             if (not is_mcx) and ws_feed is not None:
@@ -373,6 +393,9 @@ class VwapBotEngine:
                 f"\n{icon} <b>VWAP BOT EXIT #{pos['trade_no']} • {sym}</b>\n"
                 f"📌 <code>{pos['contract']}</code> | Exit: ₹{exit_px:.2f} | Net: <b>₹{net_pnl:+,.2f}</b> | <i>{exit_reason}</i>"
             )
+
+        if state_dirty:
+            self._save_state()
 
     def run_cycle(
         self, now_ist, indices_cfg, fut_contracts, expiries_map,
@@ -477,7 +500,6 @@ class VwapBotEngine:
             if fut_risk <= vcfg["min_risk"]:
                 continue
 
-            # AI Agent Entry Gate
             ai_side = "PE" if is_short_sig else "CE"
             extend_rally = False
             ai_reason = "NO_AI"
@@ -494,7 +516,6 @@ class VwapBotEngine:
             tick_sz = float(cfg.get("tick_size") or 0.05)
             rr = WIDE_SL_RR if fut_risk > vcfg["wide_sl"] else DEFAULT_RR
 
-            # Telegram Two-Way AI Permission Gate (Auto-Take after 60s if no reply)
             if active_tg_chat is not None:
                 perm_msg = f"⚡ <b>{sym}</b> मध्ये चांगला <b>{ai_side}</b> सेटअप आला आहे (<code>{ai_reason}</code>). मी ट्रेड घेत आहे!"
                 if not active_tg_chat.ask_trade_permission_auto(perm_msg, timeout_sec=60):
@@ -502,7 +523,6 @@ class VwapBotEngine:
                     continue
 
             if is_mcx:
-                # --- MCX 15-MIN FUTURES EXECUTION ---
                 if lot_qty <= 0 or pnl_units <= 0:
                     continue
                 side = "SELL" if is_short_sig else "BUY"
@@ -518,7 +538,6 @@ class VwapBotEngine:
                 live_delta = 1.0
                 contract_label = f"{side} {fut_info.get('trading_symbol', sym + ' FUT')}"
             else:
-                # --- INDEX 5-MIN ATM OPTION EXECUTION ---
                 step = int(cfg.get("step") or 0)
                 valid_exps = expiries_map.get(sym, [])
                 if step <= 0 or lot_qty <= 0 or not valid_exps:
@@ -571,6 +590,8 @@ class VwapBotEngine:
                 "entry_price": fill_px,
                 "last_trade_ltp": fill_px,
                 "peak_px": fill_px,
+                "last_net_mtm": 0.0,
+                "unrealized_pnl": 0.0,
                 "entry_delta": live_delta,
                 "est_charges": est_charges,
                 "spot_entry": spot_entry,
