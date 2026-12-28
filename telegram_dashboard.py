@@ -1,7 +1,7 @@
 # ==============================================================================
 # FILE: telegram_dashboard.py
 # Clean & Detailed Live Telegram Dashboard for V7.4_BITMASK_VWAP_WS3_AI
-# Features: VWAP + MCX + 32-Bit + EQ Open Positions, Safe P&L, Segment Summary
+# Features: VWAP + MCX + 32-Bit + EQ Open Positions, Safe P&L, MTM Fallback, Spot SL
 # ==============================================================================
 import json
 import os
@@ -166,6 +166,7 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
                 continue
             seen_open_keys.add(dedup_key)
 
+            # Multi-leg baskets (Index 32-Bit)
             if "legs" in p and isinstance(p["legs"], list):
                 mtm = _sf(p.get("last_net_mtm"), 0.0)
                 running_pnl_total = round(running_pnl_total + mtm, 2)
@@ -177,7 +178,10 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
                 )
                 continue
 
+            # Single-leg positions (VWAP Bot, MCX 12-Bit & Equity 2-SELL)
             side = str(p.get("side", "")).upper()
+            opt_type = str(p.get("opt_type") or p.get("option_type") or "").upper()
+            side_label = f"{side} {opt_type}".strip()
             ep = _sf(p.get("entry_price") or p.get("entry_px"), 0.0)
             units = _sf(p.get("pnl_units") or p.get("qty"), 1.0)
             ik = str(p.get("instrument_key") or p.get("token") or "")
@@ -200,6 +204,8 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
             if tp_px == 0 and ep > 0:
                 tp_px = round(ep * (0.9965 if side == "SELL" else 1.0035), 2)
 
+            sl_label = "Spot SL" if (ep > 0 and sl_px > ep * 5) else "SL"
+
             tsl = p.get("trail_sl_pnl") if p.get("trail_sl_pnl") is not None else p.get("trail_sl")
             if tsl is not None:
                 tsl_v = _sf(tsl, -1.0)
@@ -208,9 +214,9 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
                 elif tsl_v > 0:
                     sl_badge = f"🔒 <b>TRAIL ₹{tsl_v:+,.0f}</b>"
                 else:
-                    sl_badge = f"SL: ₹{sl_px:,.1f}"
+                    sl_badge = f"{sl_label}: ₹{sl_px:,.1f}"
             else:
-                sl_badge = f"SL: ₹{sl_px:,.1f}"
+                sl_badge = f"{sl_label}: ₹{sl_px:,.1f}"
 
             if ltp > 0 and ep > 0:
                 diff = (ltp - ep) if side == "BUY" else (ep - ltp)
@@ -218,15 +224,24 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
                 running_pnl_total = round(running_pnl_total + upnl, 2)
                 p_icon = "🟢" if upnl >= 0 else "🔴"
                 open_lines.append(
-                    f"• <b>#{tno} {sym} {side}</b> ({tag} | {etime})\n"
+                    f"• <b>#{tno} {sym} {side_label}</b> ({tag} | {etime})\n"
                     f"  In: <code>{ep:,.1f}</code> → LTP: <code>{ltp:,.1f}</code> | Peak: <code>{peak_px:,.1f}</code>\n"
-                    f"  SL: <code>{sl_px:,.1f}</code> | TP: <code>{tp_px:,.1f}</code>\n"
+                    f"  {sl_label}: <code>{sl_px:,.1f}</code> | TP: <code>{tp_px:,.1f}</code>\n"
                     f"  MTM: {p_icon} <b>₹{upnl:+,.2f}</b> | {sl_badge}"
                 )
             else:
-                open_lines.append(
-                    f"• <b>#{tno} {sym} {side}</b> ({tag}) | In: <code>₹{ep:,.1f}</code> | {sl_badge}"
-                )
+                fallback_mtm = _sf(p.get("last_net_mtm") or p.get("unrealized_pnl"), 0.0)
+                if fallback_mtm != 0.0:
+                    running_pnl_total = round(running_pnl_total + fallback_mtm, 2)
+                    p_icon = "🟢" if fallback_mtm >= 0 else "🔴"
+                    open_lines.append(
+                        f"• <b>#{tno} {sym} {side_label}</b> ({tag}) | In: <code>₹{ep:,.1f}</code> | "
+                        f"MTM: {p_icon} <b>₹{fallback_mtm:+,.2f}</b> | {sl_badge}"
+                    )
+                else:
+                    open_lines.append(
+                        f"• <b>#{tno} {sym} {side_label}</b> ({tag}) | In: <code>₹{ep:,.1f}</code> | {sl_badge}"
+                    )
 
     _calc_open(getattr(engine, "vwap_bot", None), "VWAP")
     _calc_open(getattr(engine, "mcx_12bit", None), "MCX")
