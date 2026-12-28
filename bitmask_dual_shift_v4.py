@@ -3,6 +3,7 @@
 # Standalone Side-Engine for 32-Bit Composite Dual-Shift Strategy (v4.3 DYN-PCT)
 # Includes: Auto Lot Scaling (NIFTY 15k | BN 30k | SENSEX 15k)
 #         + Dynamic % SL/TP Scaling (Backtest-Proven: +₹47,005.79 vs Fixed ₹)
+#         + Duplicate Exit Protection (Restart-Safe trade_no guard)
 #         + Insufficient Balance Telegram Alert + Top-Up Guard
 #         + Dedicated Separate Pinned Telegram Dashboard + Auto CSV/GSheet Sync
 # ==============================================================================
@@ -122,6 +123,11 @@ class Composite32BitDualShiftEngine:
             self.active_baskets = data.get("active_baskets", {})
             if data.get("date") == datetime.now(IST).strftime("%Y-%m-%d"):
                 self.closed_today = data.get("closed_today", [])
+            # Drop any basket whose trade_no is already recorded in closed_today
+            closed_nos = {int(t.get("trade_no", -1)) for t in self.closed_today if t.get("trade_no") is not None}
+            for b_id in list(self.active_baskets.keys()):
+                if int(self.active_baskets[b_id].get("trade_no", -2)) in closed_nos:
+                    self.active_baskets.pop(b_id, None)
         except Exception as e:
             log.warning(f"[32BIT STATE] Load error: {e}")
 
@@ -676,6 +682,18 @@ class Composite32BitDualShiftEngine:
         if not b:
             return
 
+        # --- DUPLICATE EXIT GUARD ---
+        t_no = b.get("trade_no")
+        if any(t.get("trade_no") == t_no for t in self.closed_today):
+            log.warning(f"[32BIT STATE] Trade #{t_no} already closed today; clearing stale basket {basket_id}.")
+            self.active_baskets.pop(basket_id, None)
+            self._save_state()
+            return
+
+        # Pop immediately & persist before placing exit orders to prevent duplicate exits on restart
+        self.active_baskets.pop(basket_id, None)
+        self._save_state()
+
         ordered_legs = sorted(b["legs"], key=lambda x: 0 if x["tx_side"] == "SELL" else 1)
         tot_gross, tot_brk, tot_tax, tot_chg = 0.0, 0.0, 0.0, 0.0
         leg_summaries = []
@@ -705,11 +723,9 @@ class Composite32BitDualShiftEngine:
         # --- UPDATE INDEPENDENT BUCKET CAPITAL ---
         record_bucket_pnl(b["symbol"], net_pnl)
 
-        self.active_baskets.pop(basket_id, None)
-
         b_lots = max(int(b.get("lots", 1)), 1)
         journal_row = {
-            "trade_no": b["trade_no"],
+            "trade_no": t_no,
             "date": now_ist.strftime("%Y-%m-%d"),
             "entry_time": b["entry_time"],
             "exit_time": now_ist.strftime("%H:%M:%S"),
@@ -744,6 +760,6 @@ class Composite32BitDualShiftEngine:
 
         icon = "✅" if net_pnl >= 0 else "❌"
         notify_fn(
-            f"\n{icon} <b>32-BIT EXIT #{b['trade_no']} • {b['symbol']} ({b_lots}L)</b> ({b['rule_tag']})\n"
+            f"\n{icon} <b>32-BIT EXIT #{t_no} • {b['symbol']} ({b_lots}L)</b> ({b['rule_tag']})\n"
             f"📊 <b>Exit:</b> <code>{' | '.join(leg_summaries)}</code> | <b>Net P&amp;L:</b> <b>₹{net_pnl:+,.2f}</b> | <i>{exit_reason}</i>"
         )
