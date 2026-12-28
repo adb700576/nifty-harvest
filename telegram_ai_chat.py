@@ -1,10 +1,6 @@
 # ==============================================================================
 # FILE: telegram_ai_chat.py
 # Professional Two-Way Telegram AI Co-Pilot (100% Free Upstox API + Gemini)
-# - Zero google_search quota errors: fetches LIVE Spot, Expiry, PCR & OI from Upstox API
-# - Strict, concise, institutional tone (Marathi / English / Hinglish)
-# - Zero hallucination: answers strictly from verified Upstox + Engine snapshot
-# - Auto-Take trade permission + detailed logging + model fallback + 409 backoff
 # ==============================================================================
 import os
 import time
@@ -43,7 +39,6 @@ class TelegramAIChat:
         self._last_409_log_ts = 0.0
 
     def start(self):
-        """Starts background Telegram listener for two-way chat."""
         if not self.tg_token or not self.tg_chat_id:
             log.warning("[TG AI CHAT] Telegram token/chat_id missing. Chat disabled.")
             return
@@ -81,13 +76,9 @@ class TelegramAIChat:
         tok = self._get_upstox_token()
         if not tok:
             return {}
-        return {
-            "Authorization": f"Bearer {tok}",
-            "Accept": "application/json",
-        }
+        return {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
 
     def _fetch_upstox_live_market(self, include_chain: bool = False) -> str:
-        """Fetches real-time Spot LTP, next Expiry, Total CE/PE OI & PCR from Upstox API."""
         headers = self._upstox_headers()
         if not headers:
             return "Upstox API: ACCESS_TOKEN not available."
@@ -134,7 +125,6 @@ class TelegramAIChat:
                         continue
                     next_exp = exps[0]
                     is_today = " (TODAY IS EXPIRY)" if next_exp == today_str else ""
-
                     rch = requests.get(
                         "https://api.upstox.com/v2/option/chain",
                         params={"instrument_key": ik, "expiry_date": next_exp},
@@ -142,10 +132,7 @@ class TelegramAIChat:
                         timeout=10,
                     ).json()
                     rows = rch.get("data") or []
-                    ce_oi = 0.0
-                    pe_oi = 0.0
-                    ce_oi_chg = 0.0
-                    pe_oi_chg = 0.0
+                    ce_oi = pe_oi = ce_oi_chg = pe_oi_chg = 0.0
                     for row in rows:
                         cm = (row.get("call_options") or {}).get("market_data") or {}
                         pm = (row.get("put_options") or {}).get("market_data") or {}
@@ -157,11 +144,9 @@ class TelegramAIChat:
                             ce_oi_chg += (float(cm.get("oi") or 0) - ce_prev)
                         if pe_prev > 0:
                             pe_oi_chg += (float(pm.get("oi") or 0) - pe_prev)
-
                     pcr = round(pe_oi / ce_oi, 2) if ce_oi > 0 else 0.0
                     lines.append(
-                        f"{sym} EXPIRY: {next_exp}{is_today} | "
-                        f"PCR: {pcr:.2f} | "
+                        f"{sym} EXPIRY: {next_exp}{is_today} | PCR: {pcr:.2f} | "
                         f"CE OI: {ce_oi:,.0f} (Chg: {ce_oi_chg:+,.0f}) | "
                         f"PE OI: {pe_oi:,.0f} (Chg: {pe_oi_chg:+,.0f})"
                     )
@@ -205,16 +190,10 @@ class TelegramAIChat:
         try:
             resp = requests.post(
                 f"https://api.telegram.org/bot{self.tg_token}/sendMessage",
-                json={
-                    "chat_id": self.tg_chat_id,
-                    "text": text,
-                    "parse_mode": "HTML",
-                    "disable_web_page_preview": True,
-                },
+                json={"chat_id": self.tg_chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True},
                 timeout=10,
             ).json()
             if not resp.get("ok"):
-                log.warning(f"[TG AI CHAT] HTML send failed ({resp.get('description')}), retrying plain text...")
                 requests.post(
                     f"https://api.telegram.org/bot{self.tg_token}/sendMessage",
                     json={"chat_id": self.tg_chat_id, "text": text, "disable_web_page_preview": True},
@@ -229,7 +208,6 @@ class TelegramAIChat:
     def _build_live_context(self, include_chain: bool = False) -> str:
         now_ist = datetime.now(IST)
         parts = [f"Current IST Time: {now_ist.strftime('%A, %d %B %Y %H:%M IST')}"]
-
         if self.engine is not None:
             vb = getattr(self.engine, "vwap_bot", None)
             if vb is not None:
@@ -242,30 +220,22 @@ class TelegramAIChat:
                     parts.append(f"VWAP Open Positions: {p_str}")
                 else:
                     parts.append("VWAP Open Positions: None")
-
             agent = getattr(self.engine, "ai_agent", None)
-            if agent is not None:
-                regimes = getattr(agent, "last_regimes", None)
-                if regimes:
-                    parts.append(f"AI Regimes: {regimes}")
-
+            if agent is not None and getattr(agent, "last_regimes", None):
+                parts.append(f"AI Regimes: {agent.last_regimes}")
             day_pnl = getattr(self.engine, "day_pnl", None)
             if day_pnl is not None:
                 parts.append(f"Day Net P&L: {day_pnl}")
-
-        upstox_ctx = self._fetch_upstox_live_market(include_chain=include_chain)
-        parts.append(upstox_ctx)
+        parts.append(self._fetch_upstox_live_market(include_chain=include_chain))
         return "\n".join(parts)
 
     def _call_gemini(self, payload: dict, timeout: int = 15) -> str:
         if not GEMINI_API_KEY:
             raise ValueError("GEMINI_API_KEY is missing")
-
         models_to_try = [GEMINI_MODEL]
         for fb in ("gemini-3.5-flash-lite", "gemini-3.8-flash"):
             if fb not in models_to_try:
                 models_to_try.append(fb)
-
         last_err = None
         for model_name in models_to_try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
@@ -273,43 +243,27 @@ class TelegramAIChat:
                 r = requests.post(url, json=payload, timeout=timeout).json()
                 if "candidates" in r and r["candidates"]:
                     return r["candidates"][0]["content"]["parts"][0]["text"].strip()
-                err_msg = r.get("error", {}).get("message", str(r)[:250])
-                log.warning(f"[TG AI CHAT] Model '{model_name}' error: {err_msg}")
-                last_err = err_msg
+                last_err = r.get("error", {}).get("message", str(r)[:250])
             except Exception as e:
-                log.warning(f"[TG AI CHAT] Model '{model_name}' exception: {e}")
                 last_err = str(e)
         raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
 
     def _chat_with_gemini(self, user_text: str) -> str:
         if not GEMINI_API_KEY:
             return "GEMINI_API_KEY is not configured."
-
         low = user_text.lower()
-        need_chain = any(
-            w in low
-            for w in ("pcr", "oi", "expiry", "option", "chain", "call", "put", "ce", "pe", "up", "down", "red", "green")
-        )
+        need_chain = any(w in low for w in ("pcr", "oi", "expiry", "option", "chain", "call", "put", "ce", "pe"))
         live_ctx = self._build_live_context(include_chain=need_chain)
-
         prompt = (
-            "You are a professional, institutional-grade Indian F&O trading system assistant on Telegram.\n"
-            "Strict rules:\n"
-            "- Tone: calm, factual, concise, and professional (English or clean Marathi/Hinglish matching the user).\n"
-            "- NEVER use slang, 'boss', 'bhai', 'arre', jokes, or emojis.\n"
-            "- Use ONLY the verified numbers from the Live Upstox & System Snapshot below.\n"
-            "- NEVER invent, guess, or estimate prices, PCR, OI change, or expiry dates.\n"
-            "- If a metric is missing from the snapshot, explicitly state it is not available.\n\n"
+            "You are a professional Indian F&O trading system assistant on Telegram.\n"
             f"Live Upstox & System Snapshot:\n{live_ctx}\n\n"
-            f"User Message: \"{user_text}\"\n\n"
-            "Respond clearly in 2-5 concise lines."
+            f"User Message: \"{user_text}\"\n\nRespond clearly in 2-5 concise lines."
         )
-        payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
         try:
-            return self._call_gemini(payload, timeout=15)
+            return self._call_gemini({"contents": [{"role": "user", "parts": [{"text": prompt}]}]}, timeout=15)
         except Exception as e:
             log.error(f"[TG AI CHAT] Gemini chat error: {e}")
-            return "AI service is temporarily unavailable. Please retry in a moment."
+            return "AI service is temporarily unavailable."
 
     def _interpret_reply_with_ai(self, user_text: str, trade_context: str) -> dict:
         if not GEMINI_API_KEY:
@@ -317,20 +271,12 @@ class TelegramAIChat:
             if any(w in low for w in ("no", "nako", "stop", "skip", "थांब", "नको", "2", "cancel")):
                 return {"intent": "SKIP", "reply": "Trade skipped as instructed."}
             return {"intent": "TAKE", "reply": "Proceeding with trade execution."}
-
         prompt = (
-            f"Trade Setup Context: {trade_context}\n"
-            f"User replied on Telegram: \"{user_text}\"\n\n"
-            "Identify user's intent on the FIRST line with one word only: TAKE, SKIP, or UNCLEAR.\n"
-            "On the SECOND line, write one short, professional confirmation sentence (no slang, no emojis).\n"
-            "Examples:\n"
-            "- 'ok', '1', 'yes', 'take', 'ghe', 'go', 'hmm' -> TAKE\n"
-            "- 'no', 'nako', 'thamb', 'skip', 'nahi', 'cancel', '2' -> SKIP\n"
-            "No markdown, no extra lines."
+            f"Trade Setup Context: {trade_context}\nUser replied: \"{user_text}\"\n"
+            "First line: TAKE, SKIP, or UNCLEAR. Second line: one short confirmation sentence."
         )
-        payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
         try:
-            raw = self._call_gemini(payload, timeout=12)
+            raw = self._call_gemini({"contents": [{"role": "user", "parts": [{"text": prompt}]}]}, timeout=12)
             lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
             first = lines[0].upper() if lines else "UNCLEAR"
             reply = lines[1] if len(lines) > 1 else ""
@@ -338,22 +284,17 @@ class TelegramAIChat:
                 return {"intent": "SKIP", "reply": reply or "Trade skipped as instructed."}
             if "TAKE" in first:
                 return {"intent": "TAKE", "reply": reply or "Proceeding with trade execution."}
-            return {"intent": "UNCLEAR", "reply": reply or "Please reply with TAKE (1) or SKIP (2)."}
-        except Exception as e:
-            log.warning(f"[TG AI CHAT] Intent parse error: {e}")
-            return {"intent": "TAKE", "reply": "Intent service delayed. Proceeding with auto-execution."}
+            return {"intent": "UNCLEAR", "reply": reply or "Reply with TAKE (1) or SKIP (2)."}
+        except Exception:
+            return {"intent": "TAKE", "reply": "Proceeding with auto-execution."}
 
     def ask_trade_permission_auto(self, summary_text: str, timeout_sec: int = 60) -> bool:
         if not self.tg_token or not self.tg_chat_id:
             return True
-
         with self._lock:
             self._in_permission_wait = True
         try:
-            self._send_reply(
-                f"{summary_text}\n\n"
-                f"<i>No response within {timeout_sec}s will proceed with auto-execution.</i>"
-            )
+            self._send_reply(f"{summary_text}\n\n<i>No response within {timeout_sec}s will proceed with auto-execution.</i>")
             start_ts = time.time()
             while (time.time() - start_ts) < timeout_sec:
                 try:
@@ -369,8 +310,6 @@ class TelegramAIChat:
                         text = (msg.get("text") or "").strip()
                         if chat_id != self.tg_chat_id or not text:
                             continue
-
-                        log.info(f"[TG AI CHAT] Permission reply received: '{text}'")
                         res = self._interpret_reply_with_ai(text, summary_text)
                         if res["intent"] == "SKIP":
                             self._send_reply(res["reply"])
@@ -378,12 +317,8 @@ class TelegramAIChat:
                         if res["intent"] == "TAKE":
                             self._send_reply(res["reply"])
                             return True
-                        if res["reply"]:
-                            self._send_reply(res["reply"])
-                except Exception as e:
-                    log.warning(f"[TG AI CHAT] Permission poll error: {e}")
+                except Exception:
                     time.sleep(1)
-
             self._send_reply("No response received within timeout. Proceeding with auto-execution.")
             return True
         finally:
@@ -402,8 +337,7 @@ class TelegramAIChat:
                     timeout=15,
                 ).json()
                 if not resp.get("ok"):
-                    err_code = resp.get("error_code")
-                    if err_code == 409:
+                    if resp.get("error_code") == 409:
                         now_ts = time.time()
                         if now_ts - self._last_409_log_ts >= 60:
                             self._last_409_log_ts = now_ts
@@ -418,17 +352,9 @@ class TelegramAIChat:
                     msg = upd.get("message") or {}
                     chat_id = str((msg.get("chat") or {}).get("id", ""))
                     text = (msg.get("text") or "").strip()
-                    if not text:
+                    if not text or chat_id != self.tg_chat_id:
                         continue
-                    if chat_id != self.tg_chat_id:
-                        log.warning(
-                            f"[TG AI CHAT] Ignored message from unauthorized chat_id={chat_id} "
-                            f"(expected={self.tg_chat_id})"
-                        )
-                        continue
-                    log.info(f"[TG AI CHAT] Incoming: '{text}'")
                     reply = self._chat_with_gemini(text)
-                    log.info(f"[TG AI CHAT] Replying ({len(reply)} chars)...")
                     self._send_reply(reply)
             except Exception as e:
                 log.warning(f"[TG AI CHAT] Poll loop error: {e}")
