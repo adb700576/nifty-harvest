@@ -4,7 +4,7 @@
 # - Natural Marathi/Hinglish chat with live engine/tick context
 # - Auto-Take trade permission (understands "hmm", "1", "ok", "थांब", etc.)
 # - Google Search Grounding for live Moneycontrol/market sentiment
-# - Detailed logging + Auto webhook delete + Model fallback
+# - Detailed logging + Auto webhook delete + Model fallback (3.5-flash-lite / 3.0-flash)
 # ==============================================================================
 import os
 import time
@@ -15,7 +15,7 @@ import requests
 log = logging.getLogger("TG_AI_CHAT")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL   = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL   = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 TG_BOT_TOKEN   = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT_ID     = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
 
@@ -94,7 +94,6 @@ class TelegramAIChat:
                 timeout=10,
             ).json()
             if not resp.get("ok"):
-                # Retry once without HTML parse_mode in case AI output has raw < or >
                 log.warning(f"[TG AI CHAT] HTML send failed ({resp.get('description')}), retrying plain text...")
                 requests.post(
                     f"https://api.telegram.org/bot{self.tg_token}/sendMessage",
@@ -136,8 +135,8 @@ class TelegramAIChat:
             raise ValueError("GEMINI_API_KEY is missing")
 
         models_to_try = [GEMINI_MODEL]
-        if "gemini-2.0-flash" not in models_to_try:
-            models_to_try.append("gemini-2.0-flash")
+        if "gemini-3.0-flash" not in models_to_try:
+            models_to_try.append("gemini-3.0-flash")
 
         last_err = None
         for model_name in models_to_try:
