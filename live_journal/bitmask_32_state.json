@@ -1,43 +1,53 @@
 {
-  "date": "2026-12-24",
+  "date": "2026-12-28",
   "s1_triggered_dates": {
-    "NIFTY": "2026-12-24",
-    "SENSEX": "2026-12-24",
-    "BANKNIFTY": "2026-12-24"
+    "NIFTY": "2026-12-28",
+    "SENSEX": "2026-12-28",
+    "BANKNIFTY": "2026-12-28"
   },
   "s2_triggered_dates": {
     "NIFTY": "2026-12-24",
     "SENSEX": "2026-12-24",
     "BANKNIFTY": "2026-12-24"
   },
-  "active_baskets": {},
-  "closed_today": [
-    {
+  "active_baskets": {
+    "NIFTY__SHIFT1_10AM__20261228": {
       "trade_no": 1,
-      "date": "2026-12-24",
-      "entry_time": "12:58:04",
-      "exit_time": "09:30:01",
-      "symbol": "BANKNIFTY",
-      "contract": "62300PE+62600PE",
-      "side": "Bull Put Spread",
-      "qty": 120,
-      "pnl_units": 120,
-      "entry_price": 518.7,
-      "exit_price": 339.15,
-      "peak_price": 339.15,
-      "max_r": 0.0,
-      "points": 21.75,
-      "sl": -4709.78,
-      "target": 4709.78,
-      "exit_reason": "32BIT_NEXTDAY_0930",
-      "gross_pnl": 1305.0,
-      "brokerage": 120.0,
-      "taxes_other": 83.5,
-      "charges": 203.5,
-      "pnl": 1101.5,
-      "day_pnl": 1101.5,
-      "setup": "32BIT_R5_SELL_0010",
-      "code_version": "32BIT_V4.3_DYN_PCT"
+      "symbol": "NIFTY",
+      "shift": "SHIFT1_10AM",
+      "rule_tag": "R2_11010010_ATR_VIX11.5",
+      "strat_name": "Long Straddle",
+      "mask_32": "0000000000000100_1010010111010010",
+      "expiry": "2026-12-29",
+      "lots": 1,
+      "spot_entry": 25180.95,
+      "tp_inr": 2864.33,
+      "sl_inr": -2045.95,
+      "entry_date": "2026-12-28",
+      "entry_time": "10:00:04",
+      "tick_size": 0.05,
+      "legs": [
+        {
+          "instrument_key": "NSE_FO|63821",
+          "strike": 25200,
+          "opt_type": "CE",
+          "tx_side": "BUY",
+          "qty": 65,
+          "entry_price": 99.4,
+          "last_ltp": 99.4
+        },
+        {
+          "instrument_key": "NSE_FO|63822",
+          "strike": 25200,
+          "opt_type": "PE",
+          "tx_side": "BUY",
+          "qty": 65,
+          "entry_price": 70.2,
+          "last_ltp": 70.2
+        }
+      ],
+      "last_net_mtm": 0.0
     }
-  ]
+  },
+  "closed_today": []
 }
