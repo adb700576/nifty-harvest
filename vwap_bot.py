@@ -5,7 +5,7 @@
 # Exits  : 1:1 Trail to Exact Brokerage-Covered BE (Upstox Charge API + Live Δ)
 #          + AI Stagnation Exit + AI Rally Trail + 2-Candle VWAP + EOD Exit
 # Updates: Heartbeat scan logging + restart-safe last_bear_idx/last_bull_idx
-#          + live last_net_mtm / unrealized_pnl sync for dashboard
+#          + live last_net_mtm / unrealized_pnl sync + EOD force-close fallback
 # ==============================================================================
 import os
 import json
@@ -232,19 +232,23 @@ class VwapBotEngine:
         for sym, pos in list(self.active_positions.items()):
             is_mcx = pos.get("seg_type") == "MCX_FUT"
             sq_off = MCX_SQUARE_OFF if is_mcx else INDEX_SQUARE_OFF
+            force_eod_close = hhmm >= sq_off
 
             spot_q = quotes.get(pos.get("spot_key", "")) or quotes.get(str(pos.get("spot_key", "")).replace("|", ":")) or {}
             trade_q = quotes.get(pos.get("trade_key", "")) or quotes.get(str(pos.get("trade_key", "")).replace("|", ":")) or {}
 
             spot_ltp = float(spot_q.get("last_price") or pos.get("last_spot") or pos.get("spot_entry") or 0.0)
             trade_ltp = float(trade_q.get("last_price") or pos.get("last_trade_ltp") or pos.get("entry_price") or 0.0)
-            if spot_ltp <= 0 or trade_ltp <= 0:
+
+            if (spot_ltp <= 0 or trade_ltp <= 0) and not force_eod_close:
                 continue
 
-            pos["last_spot"] = spot_ltp
-            pos["last_trade_ltp"] = trade_ltp
-            if trade_ltp > float(pos.get("peak_px", trade_ltp)):
-                pos["peak_px"] = trade_ltp
+            if spot_ltp > 0:
+                pos["last_spot"] = spot_ltp
+            if trade_ltp > 0:
+                pos["last_trade_ltp"] = trade_ltp
+                if trade_ltp > float(pos.get("peak_px", trade_ltp)):
+                    pos["peak_px"] = trade_ltp
 
             side = pos["side"]  # "CE"/"BUY" (Long) or "PE"/"SELL" (Short)
             is_short = side in ("PE", "SELL")
@@ -252,7 +256,7 @@ class VwapBotEngine:
             # Sync MTM for Telegram dashboard
             entry_px = float(pos.get("entry_price") or 0.0)
             units = float(pos.get("pnl_units") if is_mcx else (pos.get("qty") or pos.get("pnl_units") or 1))
-            if entry_px > 0:
+            if entry_px > 0 and trade_ltp > 0:
                 diff = (entry_px - trade_ltp) if (is_mcx and side == "SELL") else (trade_ltp - entry_px)
                 mtm_val = round(diff * units, 2)
                 pos["last_net_mtm"] = mtm_val
@@ -260,7 +264,7 @@ class VwapBotEngine:
                 state_dirty = True
 
             # 1) 1:1 Trail to Exact Brokerage-Covered BE
-            if TRAIL_AT_1R and not pos.get("trailed", False):
+            if (not force_eod_close) and TRAIL_AT_1R and not pos.get("trailed", False) and spot_ltp > 0:
                 hit_1r = (spot_ltp <= pos["trail_trigger"]) if is_short else (spot_ltp >= pos["trail_trigger"])
                 if hit_1r:
                     est_chg = float(pos.get("est_charges", 0.0))
@@ -285,7 +289,7 @@ class VwapBotEngine:
             # 2) AI Agent Tick-by-Tick Monitor
             exit_reason = None
             ai_side_key = "PE" if is_short else "CE"
-            if ai_agent is not None:
+            if (not force_eod_close) and ai_agent is not None and spot_ltp > 0:
                 ai_pos_view = {**pos, "side": ai_side_key}
                 dec = ai_agent.manage_active_trade(
                     sym, ai_pos_view, spot_ltp, pos.get("fut_key", ""), now_ist, b_full_map.get(sym)
@@ -298,7 +302,7 @@ class VwapBotEngine:
                     self._save_state()
                     notify_fn(f"📈 <b>[AI AGENT] {sym}</b> → {dec['reason']} | SL: <code>{pos['current_sl']:.2f}</code>")
 
-            # 3) Standard Exits
+            # 3) Standard / EOD Exits
             if not exit_reason:
                 latest_bar = b_latest_map.get(sym)
                 vwap_exit_hit = False
@@ -308,7 +312,7 @@ class VwapBotEngine:
                     elif (not is_short) and bool(latest_bar.get("close_below_vwap_2", False)):
                         vwap_exit_hit = True
 
-                if hhmm >= sq_off:
+                if force_eod_close:
                     exit_reason = f"VWAP_SQ_OFF_{sq_off.replace(':', '')}"
                 elif is_short:
                     if spot_ltp >= pos["current_sl"]:
@@ -329,17 +333,29 @@ class VwapBotEngine:
                 continue
 
             close_action = "BUY" if (is_mcx and side == "SELL") else "SELL"
-            res = place_order_fn(pos["trade_key"], pos["qty"], close_action, trade_ltp, pos["tick_size"])
-            if res.get("status") != "success":
+            fallback_exit_px = trade_ltp if trade_ltp > 0 else float(pos.get("last_trade_ltp") or pos.get("entry_price") or 0.0)
+            res = place_order_fn(pos["trade_key"], pos["qty"], close_action, fallback_exit_px, pos["tick_size"])
+            status = str((res or {}).get("status", "")).lower()
+
+            if status == "success":
+                exit_px = float(res.get("fill_price") or fallback_exit_px)
+                final_reason = exit_reason
+            elif force_eod_close and status in ("timeout_cancelled", "throttled", "error", "unresolved"):
+                exit_px = fallback_exit_px
+                final_reason = f"{exit_reason}_FORCE_CLOSE"
+                log.warning(f"[VWAP BOT EOD] {sym} exit order {status}; force-closing state at ₹{exit_px:.2f}")
+            else:
                 continue
 
-            exit_px = float(res["fill_price"])
             self.active_positions.pop(sym, None)
             state_dirty = False
             self._save_state()
 
             if (not is_mcx) and ws_feed is not None:
-                ws_feed.unsubscribe([pos["trade_key"]])
+                try:
+                    ws_feed.unsubscribe([pos["trade_key"]])
+                except Exception:
+                    pass
 
             mult = int(pos["pnl_units"])
             if is_mcx and side == "SELL":
@@ -351,11 +367,11 @@ class VwapBotEngine:
 
             gross = round(pts * mult, 2)
             ch = fetch_charges_fn(pos["trade_key"], buy_p, sell_p, mult, pos["seg_type"])
-            net_pnl = round(gross - ch["total"], 2)
+            net_pnl = round(gross - float(ch.get("total", 0.0)), 2)
             day_pnl = add_day_pnl_fn(net_pnl)
 
             if ai_agent is not None:
-                ai_agent.learn_from_trade(sym, net_pnl, exit_reason)
+                ai_agent.learn_from_trade(sym, net_pnl, final_reason)
 
             row = {
                 "trade_no": pos["trade_no"],
@@ -374,11 +390,11 @@ class VwapBotEngine:
                 "points": pts,
                 "sl": round(pos["current_sl"], 2),
                 "target": round(pos["spot_target"], 2),
-                "exit_reason": exit_reason,
+                "exit_reason": final_reason,
                 "gross_pnl": gross,
-                "brokerage": ch["brokerage"],
-                "taxes_other": ch["taxes_other"],
-                "charges": ch["total"],
+                "brokerage": ch.get("brokerage", 0.0),
+                "taxes_other": ch.get("taxes_other", 0.0),
+                "charges": ch.get("total", 0.0),
                 "pnl": net_pnl,
                 "day_pnl": day_pnl,
                 "setup": f"VWAP_{'15M_MCX' if is_mcx else '5M_IDX'}_{side}",
@@ -391,7 +407,7 @@ class VwapBotEngine:
             icon = "✅" if net_pnl >= 0 else "❌"
             notify_fn(
                 f"\n{icon} <b>VWAP BOT EXIT #{pos['trade_no']} • {sym}</b>\n"
-                f"📌 <code>{pos['contract']}</code> | Exit: ₹{exit_px:.2f} | Net: <b>₹{net_pnl:+,.2f}</b> | <i>{exit_reason}</i>"
+                f"📌 <code>{pos['contract']}</code> | Exit: ₹{exit_px:.2f} | Net: <b>₹{net_pnl:+,.2f}</b> | <i>{final_reason}</i>"
             )
 
         if state_dirty:
