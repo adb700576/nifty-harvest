@@ -7,6 +7,7 @@
 # Updates: Heartbeat scan logging + restart-safe last_bear_idx/last_bull_idx
 #          + live last_net_mtm / unrealized_pnl sync + EOD force-close fallback
 #          + SANDBOX auto-take guard + hourly cap/cooldown + TG Dashboard Router
+#          + Universal Chop/Consolidation & One-Way Trend Guards
 # ==============================================================================
 import os
 import json
@@ -35,6 +36,13 @@ VWAP_EXIT_CONFIRM = 2
 
 USE_OI_FILTER = True      # +ve OI Buildup Filter
 OPTION_DELTA_FB = 0.50    # Fallback only if WS V3 Greek not yet arrived
+
+# Universal Consolidation / One-Way Guard Thresholds
+CHOP_VWAP_DIST_ATR_MIN = 0.35
+CHOP_RANGE_ATR_MIN = 0.85
+ONE_WAY_DROP_PCT_MAX = -4.0
+ONE_WAY_RALLY_PCT_IDX = 0.5
+ONE_WAY_RALLY_PCT_MCX = 2.0
 
 # Timeframe & Session Windows
 INDEX_ENTRY_START = "09:20"
@@ -575,6 +583,34 @@ class VwapBotEngine:
             if bool(closed_row["strong_bull_cross"]):
                 self.last_bull_idx[sym] = closed_idx
                 self._save_state()
+
+            # 1) Universal Consolidation / Chop Guard (सर्व सिंबॉल्ससाठी)
+            atr_val = max(float(closed_row["atr"]), 1e-6)
+            vwap_val = float(closed_row["vwap"])
+            close_val = float(closed_row["close"])
+            bar_range = float(closed_row["high"]) - float(closed_row["low"])
+            vwap_dist_atr = abs(close_val - vwap_val) / atr_val
+            range_atr = bar_range / atr_val
+
+            if vwap_dist_atr < CHOP_VWAP_DIST_ATR_MIN or range_atr < CHOP_RANGE_ATR_MIN:
+                log.info(
+                    f"[VWAP CHOP SKIP] {sym} compressed | dist_atr={vwap_dist_atr:.2f}, range_atr={range_atr:.2f}"
+                )
+                continue
+
+            # 2) Universal Day Change % (इंट्राडे सुरुवातीपासून)
+            day_open = float(fut_1m["open"].iloc[0]) if (fut_1m is not None and not fut_1m.empty) else close_val
+            day_chg_pct = ((close_val - day_open) / max(day_open, 1e-6)) * 100.0
+            rally_threshold = ONE_WAY_RALLY_PCT_MCX if is_mcx else ONE_WAY_RALLY_PCT_IDX
+
+            # 3) Universal One-Way Trend Guards
+            if day_chg_pct <= ONE_WAY_DROP_PCT_MAX and close_val < vwap_val and is_long_sig:
+                log.info(f"[ONE-WAY GUARD] Blocked {sym} BUY during {day_chg_pct:.2f}% drop")
+                continue
+
+            if day_chg_pct >= rally_threshold and close_val > vwap_val and is_short_sig:
+                log.info(f"[ONE-WAY GUARD] Blocked {sym} SELL/PE during +{day_chg_pct:.2f}% rally")
+                continue
 
             if not (is_short_sig or is_long_sig):
                 continue
