@@ -377,4 +377,85 @@ class UpstoxOrderManager:
         try:
             resp = requests.get(url, headers=self.headers, params=params, timeout=10)
             data = resp.json()
-            if resp.status_code ==
+            if resp.status_code == 200 and data.get("status") == "success":
+                return data.get("data", {})
+        except Exception as e:
+            self.notify(f"⚠️ Charges fetch error: {e}")
+        return {}
+
+    # ---------------------------------------------------------
+    # 6. RESTING TARGET + SOFTWARE SL (OCO MONITOR)
+    # ---------------------------------------------------------
+    def monitor_position_oco(
+        self,
+        instrument_token: str,
+        side: str,
+        qty: int,
+        target: float,
+        sl: float,
+        product: str = "I",
+        check_every: float = 1.5,
+    ):
+        exit_side = "SELL" if side.upper() == "BUY" else "BUY"
+        target_price = self._clean_tick(target)
+
+        ok_tr, target_order_id = self.place_limit_order(
+            instrument_token,
+            exit_side,
+            qty,
+            target_price,
+            tag="RESTING_TARGET",
+            skip_margin_check=True,
+            product=product,
+        )
+        if not ok_tr:
+            self.notify(f"⚠️ Resting Target ऑर्डर टाकता आली नाही ({target_order_id}). फक्त सॉफ्टवेअर मॉनिटरिंग सुरू राहील.")
+            target_order_id = None
+        else:
+            self.notify(f"📌 Resting Target एक्सचेंजवर सेट केले: {exit_side} {qty} @ {target_price} | ID: {target_order_id}")
+
+        while not self.kill_switch_active:
+            if target_order_id and (not self.paper_mode or self.use_sandbox):
+                tr_status, tr_avg, _ = self.get_order_status(target_order_id)
+                if tr_status == "complete":
+                    self.notify(f"🎯🎯 TARGET HIT (Exchange Filled!) @ Avg {tr_avg} | ID: {target_order_id}")
+                    return {"reason": "TARGET_HIT", "status": "complete", "exit_price": tr_avg}
+
+            ltp = self.get_ltp(instrument_token)
+            if ltp <= 0:
+                time.sleep(check_every)
+                continue
+
+            hit_tr = (ltp >= target) if side.upper() == "BUY" else (ltp <= target)
+            hit_sl = (ltp <= sl) if side.upper() == "BUY" else (ltp >= sl)
+
+            if hit_tr and ((self.paper_mode and not self.use_sandbox) or not target_order_id):
+                self.notify(f"🎯 TARGET HIT (Fallback/Paper) @ LTP {ltp}")
+                if not self.paper_mode or self.use_sandbox:
+                    buffer = -max(0.5, ltp * 0.01) if exit_side == "SELL" else max(0.5, ltp * 0.01)
+                    ok, eid = self.place_limit_order(
+                        instrument_token, exit_side, qty, ltp + buffer, tag="TARGET_EXIT", skip_margin_check=True, product=product
+                    )
+                    if ok:
+                        st, avg, err = self.wait_for_fill(eid, timeout_sec=30)
+                        return {"reason": "TARGET_HIT", "status": st, "exit_price": avg or ltp, "error": err}
+                return {"reason": "TARGET_HIT", "status": "complete", "exit_price": ltp}
+
+            if hit_sl:
+                self.notify(f"🛑 SL HIT @ LTP {ltp} | आधी Target ऑर्डर कॅन्सल करून EXIT करत आहे...")
+                if target_order_id:
+                    self.cancel_order(target_order_id)
+
+                buffer = -max(1.0, ltp * 0.03) if exit_side == "SELL" else max(1.0, ltp * 0.03)
+                sl_exit_price = self._clean_tick(ltp + buffer)
+                ok, sl_id = self.place_limit_order(
+                    instrument_token, exit_side, qty, sl_exit_price, tag="SL_EXIT", skip_margin_check=True, product=product
+                )
+                if ok:
+                    st, avg, err = self.wait_for_fill(sl_id, timeout_sec=30)
+                    return {"reason": "SL_HIT", "status": st, "exit_price": avg or ltp, "error": err}
+                return {"reason": "SL_HIT", "status": "exit_failed", "exit_price": 0.0, "error": sl_id}
+
+            time.sleep(check_every)
+
+        return {"reason": "KILL_SWITCH", "status": "stopped", "exit_price": 0.0, "error": "Kill switch activated"}
