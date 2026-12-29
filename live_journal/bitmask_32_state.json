@@ -1,43 +1,15 @@
 {
-  "date": "2026-12-28",
+  "date": "2026-12-29",
   "s1_triggered_dates": {
     "NIFTY": "2026-12-28",
     "SENSEX": "2026-12-28",
     "BANKNIFTY": "2026-12-28"
   },
   "s2_triggered_dates": {
-    "NIFTY": "2026-12-28",
-    "SENSEX": "2026-12-28",
-    "BANKNIFTY": "2026-12-28"
+    "NIFTY": "2026-12-29",
+    "SENSEX": "2026-12-29",
+    "BANKNIFTY": "2026-12-29"
   },
   "active_baskets": {},
-  "closed_today": [
-    {
-      "trade_no": 1,
-      "date": "2026-12-28",
-      "entry_time": "10:00:04",
-      "exit_time": "10:46:46",
-      "symbol": "NIFTY",
-      "contract": "25200CE+25200PE",
-      "side": "Long Straddle",
-      "qty": 130,
-      "pnl_units": 130,
-      "entry_price": 169.6,
-      "exit_price": 228.85,
-      "peak_price": 228.85,
-      "max_r": 0.0,
-      "points": 59.25,
-      "sl": -2045.95,
-      "target": 2864.33,
-      "exit_reason": "32BIT_TP_35BPS",
-      "gross_pnl": 3851.25,
-      "brokerage": 120.0,
-      "taxes_other": 55.11,
-      "charges": 175.11,
-      "pnl": 3676.14,
-      "day_pnl": 3676.14,
-      "setup": "32BIT_R2_11010010_ATR_VIX11.5",
-      "code_version": "32BIT_V4.3_DYN_PCT"
-    }
-  ]
+  "closed_today": []
 }
