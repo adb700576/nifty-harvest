@@ -1122,7 +1122,7 @@ class IntradayV3Engine:
         )
         self.ai_agent = AITradingAgent(paper_mode=PAPER_MODE) if HAS_AI_AGENT else None
         self.tg_ai_chat = (
-            TelegramAIChat(engine=self, tg_token=TELEGRAM_BOT_TOKEN, tg_chat_id=TELEGRAM_CHAT_ID)
+            TelegramAIChat(engine=self, tg_token=TELEGRAM_BOT_TOKEN, tg_chat_id=TG_MAIN_CHAT_ID)
             if HAS_TG_AI_CHAT else None
         )
         if self.vwap_bot is not None:
@@ -1150,7 +1150,6 @@ class IntradayV3Engine:
         if self.dashboard_router is None:
             return
 
-        # MCX 12-Bit summary
         mcx_pos = getattr(self.mcx_12bit, "active_positions", {}) or {}
         mcx_mtm = sum(float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0) for p in mcx_pos.values())
         mcx_closed = [t for t in self.closed_trades if str(t.get("setup", "")).upper().find("MCX") >= 0]
@@ -1178,7 +1177,6 @@ class IntradayV3Engine:
             force=force,
         )
 
-        # Equity 2-SELL summary
         eq_pos = getattr(self.eq_2sell, "active_positions", {}) or {}
         eq_mtm = sum(float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0) for p in eq_pos.values())
         eq_closed = [t for t in self.closed_trades if str(t.get("setup", "")).upper().find("EQ") >= 0]
@@ -1448,7 +1446,10 @@ class IntradayV3Engine:
                 log.info(f"[SNAPSHOT CHECK] {hhmm} IST | Running Index 32-Bit Engine (Closed today: {len(self.closed_trades)})")
                 if hhmm in ("10:01", "13:01"):
                     has_active_32 = bool(
-                        self.bitmask_32 is not None and getattr(self.bitmask_32, "active_positions", None)
+                        self.bitmask_32 is not None and (
+                            getattr(self.bitmask_32, "active_positions", None)
+                            or getattr(self.bitmask_32, "active_baskets", None)
+                        )
                     )
                     if len(self.closed_trades) == 0 and not has_active_32:
                         notify(
@@ -1478,10 +1479,8 @@ class IntradayV3Engine:
 
             if hhmm >= INDEX_EXIT_TIME and self.bitmask_32 is not None:
                 try:
-                    if hasattr(self.bitmask_32, "active_positions") and self.bitmask_32.active_positions:
-                        self.bitmask_32.active_positions.clear()
-                    if hasattr(self.bitmask_32, "active_baskets") and self.bitmask_32.active_baskets:
-                        self.bitmask_32.active_baskets.clear()
+                    if hasattr(self.bitmask_32, "clear_active_baskets_eod"):
+                        self.bitmask_32.clear_active_baskets_eod(now_ist, force=False)
                 except Exception:
                     pass
 
