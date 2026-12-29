@@ -7,6 +7,7 @@
 #         + Insufficient Balance Telegram Alert + Top-Up Guard
 #         + Dedicated Separate Pinned Telegram Dashboard + Router + EOD Reset
 #         + Leg-Wise MTM Breakdown + Auto CSV/GSheet Sync
+#         + Universal Chop Skip & One-Way Trend Guard
 # ==============================================================================
 import os
 import json
@@ -24,6 +25,10 @@ IST = timezone(timedelta(hours=5, minutes=30))
 log = logging.getLogger("BITMASK_32_V4")
 
 VIX_STRADDLE_MIN = 11.5
+
+# Universal Chop / One-Way Guard Thresholds
+BITMASK_CHOP_VWAP_DIST_ATR_MIN = 0.35
+BITMASK_ONE_WAY_MOVE_PCT_MAX   = 2.0
 
 # Dynamic % Risk Management (Spot Move % * Delta * Qty)
 OPT_DELTA = 0.50
@@ -576,6 +581,18 @@ class Composite32BitDualShiftEngine:
                 atr_exp = snap["atr_exp"]
                 pcr_ok = snap["pcr_ok"]
 
+                # Universal Consolidation / Chop & One-Way Guards
+                r_last = df_15m.iloc[-2] if len(df_15m) >= 2 else df_15m.iloc[-1]
+                bar_rng = max(float(r_last["high"]) - float(r_last["low"]), 1.0)
+                vwap_val = float(snap.get("vwap", spot_now))
+                vwap_dist_atr = abs(spot_now - vwap_val) / bar_rng
+                day_open_px = float(df_15m["open"].iloc[0]) if not df_15m.empty else spot_now
+                day_chg_pct = ((spot_now - day_open_px) / max(day_open_px, 1e-6)) * 100.0
+
+                is_chop = vwap_dist_atr < BITMASK_CHOP_VWAP_DIST_ATR_MIN
+                is_one_way_up = (day_chg_pct >= BITMASK_ONE_WAY_MOVE_PCT_MAX) and (spot_now > vwap_val)
+                is_one_way_dn = (day_chg_pct <= -BITMASK_ONE_WAY_MOVE_PCT_MAX) and (spot_now < vwap_val)
+
                 status_txt = f"S1:{ind_8} | S2:{snap['sell_4']}"
 
                 if in_s1_window and self.s1_triggered_dates.get(sym) != today_str:
@@ -600,6 +617,15 @@ class Composite32BitDualShiftEngine:
                             strat_bit, rule_tag, strat_name = 18, "R4_10100001_SPRING_VIX11.5", "Long Straddle"
                             leg_specs = [(atm, "CE", "BUY", lot_qty), (atm, "PE", "BUY", lot_qty)]
 
+                        if leg_specs and is_chop:
+                            status_txt = f"SKIP_CHOP ({ind_8})"
+                            log.info(f"[32BIT CHOP SKIP] {sym} compressed around VWAP; skipping S1.")
+                            leg_specs = []
+                        elif strat_name == "Long Straddle" and (is_one_way_up or is_one_way_dn):
+                            status_txt = f"SKIP_ONE_WAY ({day_chg_pct:+.2f}%)"
+                            log.info(f"[32BIT ONE-WAY GUARD] {sym} straddle skipped ({day_chg_pct:+.2f}%).")
+                            leg_specs = []
+
                         if leg_specs:
                             mask_32 = f"{(1 << strat_bit) >> 16:016b}_{ind_16_u32:016b}"
                             status_txt = f"ACTIVE {rule_tag}"
@@ -611,7 +637,7 @@ class Composite32BitDualShiftEngine:
                                 now_ist=now_ist, place_order_fn=place_order_fn,
                                 notify_fn=notify_fn, get_next_trade_no_fn=get_next_trade_no_fn,
                             )
-                        else:
+                        elif status_txt.startswith("S1:"):
                             status_txt = f"S1_NO_MATCH ({ind_8})"
 
                 if in_s2_window and self.s2_triggered_dates.get(sym) != today_str:
@@ -620,20 +646,24 @@ class Composite32BitDualShiftEngine:
 
                     sm = snap["sell_4"]
                     if sm in ("1011", "0010"):
-                        leg_specs = [
-                            (atm - 5 * step, "PE", "BUY", lot_qty),
-                            (atm - 2 * step, "PE", "SELL", lot_qty),
-                        ]
-                        mask_32 = f"{(1 << 24) >> 16:016b}_{ind_16_u32:016b}"
-                        status_txt = f"ACTIVE R5_SELL_{sm}"
-                        self._open_basket(
-                            sym=sym, shift="SHIFT2_1PM", rule_tag=f"R5_SELL_{sm}",
-                            strat_name="Bull Put Spread", mask_32=mask_32, expiry=nearest_exp,
-                            chain=chain, leg_specs=leg_specs, tick_sz=tick_sz,
-                            spot_now=spot_now, base_lot_qty=lot_qty,
-                            now_ist=now_ist, place_order_fn=place_order_fn,
-                            notify_fn=notify_fn, get_next_trade_no_fn=get_next_trade_no_fn,
-                        )
+                        if is_chop or is_one_way_dn:
+                            status_txt = f"S2_GUARD_SKIP ({sm})"
+                            log.info(f"[32BIT S2 GUARD] {sym} skipped ({sm}, chop={is_chop}, dn={is_one_way_dn}).")
+                        else:
+                            leg_specs = [
+                                (atm - 5 * step, "PE", "BUY", lot_qty),
+                                (atm - 2 * step, "PE", "SELL", lot_qty),
+                            ]
+                            mask_32 = f"{(1 << 24) >> 16:016b}_{ind_16_u32:016b}"
+                            status_txt = f"ACTIVE R5_SELL_{sm}"
+                            self._open_basket(
+                                sym=sym, shift="SHIFT2_1PM", rule_tag=f"R5_SELL_{sm}",
+                                strat_name="Bull Put Spread", mask_32=mask_32, expiry=nearest_exp,
+                                chain=chain, leg_specs=leg_specs, tick_sz=tick_sz,
+                                spot_now=spot_now, base_lot_qty=lot_qty,
+                                now_ist=now_ist, place_order_fn=place_order_fn,
+                                notify_fn=notify_fn, get_next_trade_no_fn=get_next_trade_no_fn,
+                            )
                     else:
                         status_txt = f"S2_NO_MATCH ({sm})"
 
