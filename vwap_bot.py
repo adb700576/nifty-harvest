@@ -53,20 +53,20 @@ MCX_ENTRY_START = "09:20"
 MCX_ENTRY_END = "22:00"
 MCX_SQUARE_OFF = "23:15"
 
-# NO hardcoded lot_size or strike_step! All fetched dynamically from Upstox API.
+# NIFTY-ONLY VWAP BOT CONFIG (All other indices & MCX disabled for entry)
 VWAP_INDEX_CONFIGS = {
     # --- NSE / BSE INDICES (5-Min, Option Buying) ---
-    "BANKNIFTY":  {"enabled": True,  "type": "INDEX_OPT", "tf_min": 5,  "min_risk": 15.0, "wide_sl": 120.0},
+    "BANKNIFTY":  {"enabled": False, "type": "INDEX_OPT", "tf_min": 5,  "min_risk": 15.0, "wide_sl": 120.0},
     "NIFTY":      {"enabled": True,  "type": "INDEX_OPT", "tf_min": 5,  "min_risk": 5.0,  "wide_sl": 45.0},
-    "FINNIFTY":   {"enabled": True,  "type": "INDEX_OPT", "tf_min": 5,  "min_risk": 6.0,  "wide_sl": 50.0},
-    "MIDCPNIFTY": {"enabled": True,  "type": "INDEX_OPT", "tf_min": 5,  "min_risk": 5.0,  "wide_sl": 35.0},
+    "FINNIFTY":   {"enabled": False, "type": "INDEX_OPT", "tf_min": 5,  "min_risk": 6.0,  "wide_sl": 50.0},
+    "MIDCPNIFTY": {"enabled": False, "type": "INDEX_OPT", "tf_min": 5,  "min_risk": 5.0,  "wide_sl": 35.0},
     "SENSEX":     {"enabled": False, "type": "INDEX_OPT", "tf_min": 5,  "min_risk": 20.0, "wide_sl": 160.0},
     # --- MCX COMMODITIES (15-Min, Futures Trading) ---
-    "CRUDEOIL":   {"enabled": True,  "type": "MCX_FUT",   "tf_min": 15, "min_risk": 8.0,  "wide_sl": 60.0},
-    "NATURALGAS": {"enabled": True,  "type": "MCX_FUT",   "tf_min": 15, "min_risk": 0.6,  "wide_sl": 5.0},
-    "GOLD":       {"enabled": True,  "type": "MCX_FUT",   "tf_min": 15, "min_risk": 40.0, "wide_sl": 300.0},
-    "SILVER":     {"enabled": True,  "type": "MCX_FUT",   "tf_min": 15, "min_risk": 80.0, "wide_sl": 600.0},
-    "COPPER":     {"enabled": True,  "type": "MCX_FUT",   "tf_min": 15, "min_risk": 1.0,  "wide_sl": 8.0},
+    "CRUDEOIL":   {"enabled": False, "type": "MCX_FUT",   "tf_min": 15, "min_risk": 8.0,  "wide_sl": 60.0},
+    "NATURALGAS": {"enabled": False, "type": "MCX_FUT",   "tf_min": 15, "min_risk": 0.6,  "wide_sl": 5.0},
+    "GOLD":       {"enabled": False, "type": "MCX_FUT",   "tf_min": 15, "min_risk": 40.0, "wide_sl": 300.0},
+    "SILVER":     {"enabled": False, "type": "MCX_FUT",   "tf_min": 15, "min_risk": 80.0, "wide_sl": 600.0},
+    "COPPER":     {"enabled": False, "type": "MCX_FUT",   "tf_min": 15, "min_risk": 1.0,  "wide_sl": 8.0},
 }
 
 
@@ -507,7 +507,7 @@ class VwapBotEngine:
         b_full_map = {}
 
         for sym, vcfg in VWAP_INDEX_CONFIGS.items():
-            if not vcfg.get("enabled", True):
+            if not vcfg.get("enabled", False):
                 continue
 
             is_mcx = vcfg.get("type") == "MCX_FUT"
