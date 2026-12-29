@@ -978,7 +978,10 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
     if int(qty) <= 0 or side not in ("BUY", "SELL") or float(ltp) <= 0:
         return {"status": "error", "message": "Invalid order quantity, side, or price"}
 
-    if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN:
+    # Allow NIFTY LIVE bypass when PAPER_MODE=false and NIFTY_LIVE=true, even if SANDBOX_MODE is set
+    nifty_live_override = (not PAPER_MODE) and NIFTY_LIVE and is_instrument_live(instrument_key)
+
+    if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN and not nifty_live_override:
         om = get_order_manager()
         if om is not None:
             is_mcx = instrument_key.startswith("MCX_FO")
@@ -1029,6 +1032,10 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
     if om is not None:
         om.paper_mode = False
         om.use_sandbox = False
+        if UPSTOX_ACCESS_TOKEN:
+            om.headers["Authorization"] = f"Bearer {UPSTOX_ACCESS_TOKEN}"
+        om.base_url = "https://api.upstox.com"
+        om.hft_url = "https://api-hft.upstox.com"
         ok, order_id_or_reason = om.place_limit_order(
             instrument_token=instrument_key, side=side, qty=int(qty), price=limit_price,
             tag=ENGINE_VERSION, product="I", auto_slice=True,
@@ -1100,27 +1107,30 @@ class IntradayV3Engine:
             if HAS_TG_ROUTER else None
         )
 
+        nifty_live_active = (not PAPER_MODE) and NIFTY_LIVE
+        sandbox_active = SANDBOX_MODE and bool(SANDBOX_ACCESS_TOKEN)
+
         self.bitmask_32 = (
             Composite32BitDualShiftEngine(
                 access_token=UPSTOX_ACCESS_TOKEN,
                 tg_token=TELEGRAM_BOT_TOKEN,
                 tg_chat_id=TG_32BIT_CHAT_ID,
-                paper_mode=PAPER_MODE,
+                paper_mode=True if PAPER_MODE else (not NIFTY_LIVE),
                 dashboard_router=self.dashboard_router,
             )
             if HAS_BITMASK_32 else None
         )
-        self.mcx_12bit = MCX12BitEngine(paper_mode=PAPER_MODE) if HAS_MCX_12BIT else None
-        self.eq_2sell = Equity2SellEngine(access_token=UPSTOX_ACCESS_TOKEN, paper_mode=PAPER_MODE) if HAS_EQ_2SELL else None
+        self.mcx_12bit = MCX12BitEngine(paper_mode=True if PAPER_MODE else (not MCX_LIVE)) if HAS_MCX_12BIT else None
+        self.eq_2sell = Equity2SellEngine(access_token=UPSTOX_ACCESS_TOKEN, paper_mode=True if PAPER_MODE else (not EQ_LIVE)) if HAS_EQ_2SELL else None
         self.vwap_bot = (
             VwapBotEngine(
-                paper_mode=PAPER_MODE,
-                sandbox_mode=SANDBOX_MODE and bool(SANDBOX_ACCESS_TOKEN),
+                paper_mode=True if PAPER_MODE else (not NIFTY_LIVE),
+                sandbox_mode=False if nifty_live_active else sandbox_active,
                 dashboard_router=self.dashboard_router,
             )
             if HAS_VWAP_BOT else None
         )
-        self.ai_agent = AITradingAgent(paper_mode=PAPER_MODE) if HAS_AI_AGENT else None
+        self.ai_agent = AITradingAgent(paper_mode=True if PAPER_MODE else (not NIFTY_LIVE)) if HAS_AI_AGENT else None
         self.tg_ai_chat = (
             TelegramAIChat(engine=self, tg_token=TELEGRAM_BOT_TOKEN, tg_chat_id=TG_MAIN_CHAT_ID)
             if HAS_TG_AI_CHAT else None
@@ -1405,7 +1415,7 @@ class IntradayV3Engine:
         self.bot_status_text = "BOT LIVE"
         session_start_ts = time.time()
 
-        if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN:
+        if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN and not (not PAPER_MODE and NIFTY_LIVE):
             mode_banner = "SANDBOX (ALL SCRIPTS)"
         elif PAPER_MODE:
             mode_banner = "PAPER (ALL)"
