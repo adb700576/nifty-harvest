@@ -520,12 +520,18 @@ class VwapBotEngine:
             spot_key = cfg.get("spot_key", "")
             fut_key = fut_info.get("instrument_key", "")
             if not spot_key or not fut_key:
+                log.info(f"[VWAP SKIP] {sym} missing keys | spot_key={bool(spot_key)} fut_key={bool(fut_key)}")
                 continue
 
             fut_1m = fetch_intraday_fn(fut_key, 1)
             spot_1m = fut_1m if is_mcx else fetch_intraday_fn(spot_key, 1)
             b_tf = self._compute_signals(fut_1m, spot_1m, tf_min=tf_min, is_mcx=is_mcx)
             if b_tf.empty or len(b_tf) < 4:
+                log.info(
+                    f"[VWAP SKIP] {sym} insufficient candles | "
+                    f"fut_1m={0 if fut_1m is None else len(fut_1m)} "
+                    f"spot_1m={0 if spot_1m is None else len(spot_1m)} tf_bars={len(b_tf)}"
+                )
                 continue
 
             b_full_map[sym] = b_tf
@@ -673,10 +679,13 @@ class VwapBotEngine:
             else:
                 step = int(cfg.get("step") or 0)
                 valid_exps = expiries_map.get(sym, [])
-                if step <= 0 or lot_qty <= 0 or not valid_exps:
+                today_str = now_ist.strftime("%Y-%m-%d")
+                future_exps = [e for e in valid_exps if str(e) >= today_str]
+                if step <= 0 or lot_qty <= 0 or not future_exps:
+                    log.warning(f"[VWAP BOT {sym}] Invalid option specs/expiry | step={step} lot={lot_qty} exps={valid_exps}")
                     continue
                 side = "PE" if is_short_sig else "CE"
-                expiry = valid_exps[0]
+                expiry = future_exps[0]
                 atm_strike = int(round(spot_entry / step) * step)
                 chain = fetch_chain_fn(spot_key, expiry)
                 opt = self._find_atm_option(chain, atm_strike, side, lot_qty)
