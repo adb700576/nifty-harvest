@@ -5,6 +5,7 @@
 # Backtest : 2022-2026 (5/5 Years Green | Net: ₹+1,89,777.35 on ₹1L/trade)
 # Risk     : DYNAMIC ADR14% (TP 0.80x ADR | SL 0.40x ADR | C2C 0.40x TP | Trail)
 # Safety   : Persistent JSON State (incl. Trailed SL) + Once-Per-Day 09:45 AM Scan + EOD 15:15 Exit
+#            + Universal Chop Skip & One-Way Trend Guard
 # ==============================================================================
 import os
 import io
@@ -35,6 +36,11 @@ EQ_EOD_EXIT       = "15:15"
 DEFAULT_CAPITAL_PER_TRADE = float(os.getenv("EQUITY_CAPITAL_PER_TRADE", "100000"))
 MAX_CONCURRENT_TRADES     = int(os.getenv("EQUITY_MAX_TRADES", "5"))
 MIN_TURN_CR               = 5.0      # Minimum turnover till 09:45 AM (₹ Cr)
+
+# Universal Chop / One-Way Guard Thresholds
+EQ_CHOP_VWAP_DIST_ATR_MIN = 0.35
+EQ_CHOP_RANGE_ATR_MIN     = 0.85
+EQ_ONE_WAY_RALLY_PCT_MIN  = 3.5
 
 # Fallback Fixed % (only if ADR14% is missing)
 DEFAULT_TP_PCT          = 0.0300
@@ -190,7 +196,8 @@ class Equity2SellEngine:
             df["ema200"] = c.ewm(span=200, adjust=False).mean()
 
             tr = pd.concat([(h - l), (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
-            df["atr_pct"] = (tr.rolling(14).mean() / c) * 100.0
+            df["atr"] = tr.rolling(14).mean()
+            df["atr_pct"] = (df["atr"] / c) * 100.0
             df["atr_sma"] = df["atr_pct"].rolling(20).mean()
 
             df["tp"] = (h + l + c) / 3.0
@@ -231,8 +238,16 @@ class Equity2SellEngine:
             if turn_cr < MIN_TURN_CR:
                 return None
 
-            move_pct = abs(((entry - prev_c) / prev_c) * 100.0)
+            signed_move_pct = ((entry - prev_c) / prev_c) * 100.0
+            move_pct = abs(signed_move_pct)
             if not (1.5 <= move_pct <= 4.5):
+                return None
+
+            # Universal Consolidation / Chop Guard
+            atr_val = max(float(r0["atr"]) if pd.notna(r0["atr"]) else 0.0, 1e-6)
+            vwap_val = float(r0["vwap"]) if pd.notna(r0["vwap"]) else entry
+            bar_rng = float(r0["high"]) - float(r0["low"])
+            if (abs(entry - vwap_val) / atr_val < EQ_CHOP_VWAP_DIST_ATR_MIN) or (bar_rng / atr_val < EQ_CHOP_RANGE_ATR_MIN):
                 return None
 
             b0 = 1 if entry > prev_c else 0
@@ -246,6 +261,9 @@ class Equity2SellEngine:
 
             mask = f"{b0}{b1}{b2}{b3}{b4}{b5}{b6}{b7}"
             if mask in SELL_BITMASKS:
+                # Universal One-Way Rally Guard (avoid shorting extreme vertical breakouts)
+                if signed_move_pct >= EQ_ONE_WAY_RALLY_PCT_MIN and entry > vwap_val:
+                    return None
                 return {
                     "symbol": symbol,
                     "instrument_key": key,
@@ -253,7 +271,7 @@ class Equity2SellEngine:
                     "price": entry,
                     "adr14_pct": round(adr14_pct, 2),
                     "turn_cr": round(turn_cr, 2),
-                    "move_pct": round(((entry - prev_c) / prev_c) * 100.0, 2),
+                    "move_pct": round(signed_move_pct, 2),
                 }
             return None
         except Exception:
