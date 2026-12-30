@@ -67,15 +67,13 @@ jobs:
           python -u get_token_auto.py
           if [ -f ACCESS_TOKEN.txt ] && [ -s ACCESS_TOKEN.txt ]; then
             TOKEN_VAL=$(cat ACCESS_TOKEN.txt | tr -d '\r\n ')
-            if [ -n "$TOKEN_VAL" ]; then
-              echo "UPSTOX_ACCESS_TOKEN=$TOKEN_VAL" >> $GITHUB_ENV
-            fi
+            echo "UPSTOX_ACCESS_TOKEN=$TOKEN_VAL" >> $GITHUB_ENV
           fi
 
       - name: Run V7.1 Triple Bitmask Orchestrator (Index 32-Bit + MCX 12-Bit + Equity 2-SELL)
         if: steps.time_gate.outputs.allow_run == 'true'
         env:
-          UPSTOX_ACCESS_TOKEN: ${{ env.UPSTOX_ACCESS_TOKEN || secrets.UPSTOX_TOKEN || secrets.UPSTOX_ACCESS_TOKEN }}
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_TOKEN || secrets.UPSTOX_ACCESS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GSHEET_WEBHOOK_URL: ${{ secrets.GSHEET_WEBHOOK_URL }}
@@ -104,7 +102,7 @@ jobs:
         if: always() && steps.time_gate.outputs.allow_run == 'true'
         continue-on-error: true
         env:
-          UPSTOX_ACCESS_TOKEN: ${{ env.UPSTOX_ACCESS_TOKEN || secrets.UPSTOX_TOKEN || secrets.UPSTOX_ACCESS_TOKEN }}
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_TOKEN || secrets.UPSTOX_ACCESS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GSHEET_WEBHOOK_URL: ${{ secrets.GSHEET_WEBHOOK_URL }}
