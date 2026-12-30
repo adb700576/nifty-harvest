@@ -1,14 +1,14 @@
 {
-  "date": "2026-12-29",
+  "date": "2026-12-30",
   "s1_triggered_dates": {
     "NIFTY": "2026-12-28",
     "SENSEX": "2026-12-28",
     "BANKNIFTY": "2026-12-28"
   },
   "s2_triggered_dates": {
-    "NIFTY": "2026-12-29",
-    "SENSEX": "2026-12-29",
-    "BANKNIFTY": "2026-12-29"
+    "NIFTY": "2026-12-30",
+    "SENSEX": "2026-12-30",
+    "BANKNIFTY": "2026-12-30"
   },
   "active_baskets": {},
   "closed_today": []
