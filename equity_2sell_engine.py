@@ -2,11 +2,11 @@
 # FILE: equity_2sell_engine.py
 # Standalone Side-Car Engine for Nifty 500 5-Year Proven 2-SELL Bitmask Rules
 # Rules    : SELL [00000100] (Sniper) | SELL [01000110] (High-Vol)
-# Shadow   : 16-Bit Paper/Shadow Candidates (JSONL log only, NO live orders)
+# Shadow   : 7x 16-Bit Paper/Shadow Candidates (JSONL log only, NO live orders)
 # Backtest : 2022-2026 (5/5 Years Green | Net: ₹+1,89,777.35 on ₹1L/trade)
 # Risk     : DYNAMIC ADR14% (TP 0.80x ADR | SL 0.40x ADR | C2C 0.40x TP | Trail)
 # Safety   : Persistent JSON State (incl. Trailed SL) + Once-Per-Day 09:45 AM Scan + EOD 15:15 Exit
-#            + Universal Chop Skip & One-Way Trend Guard
+#            + Universal Chop Skip & One-Way Trend Guard + Shadow Clash Guard
 # ==============================================================================
 import os
 import io
@@ -32,11 +32,15 @@ SELL_BITMASKS = {"00000100", "01000110"}
 # Shadow-Only 16-Bit Candidate Rules (Paper/Audit ONLY — NEVER place live orders)
 ENABLE_16BIT_SHADOW_LOGGING = os.getenv("EQ_ENABLE_16BIT_SHADOW", "true").lower() == "true"
 ALLOW_16BIT_LIVE_ORDERS = False  # Hard-locked: 16-bit rules cannot trigger broker orders
+SKIP_ON_OPPOSITE_CLASH = True
 SHADOW_16BIT_RULES = {
-    ("SELL", "1001000000010110"): "magic16_dual_sec",
-    ("SELL", "1001001110110111"): "magic16_dual_1m_primary",
-    ("BUY",  "1110000011111101"): "run1_16bit_buy_watch",
-    ("SELL", "1110001100101001"): "run1_16bit_sell_primary",
+    ("BUY",  "0001000000110110"): "magic16_buy_top1_n19",
+    ("BUY",  "0001000000110010"): "magic16_buy_top2_n15",
+    ("SELL", "1001000000010110"): "magic16_sell_dual_sec",
+    ("SELL", "1101000000111110"): "magic16_sell_n10",
+    ("SELL", "1101000000100111"): "magic16_sell_n6_a",
+    ("SELL", "1001001110110111"): "magic16_sell_dual_1m_primary",
+    ("SELL", "1101000000110110"): "magic16_sell_high_n29_audit",
 }
 
 # Scan & Exit Windows (IST)
@@ -72,6 +76,7 @@ class Equity2SellEngine:
         self.last_scan_date = ""
         self.sym_to_key = {}
         self.n500_pairs = []
+        self._shadow_seen = set()
         self._load_state()
 
     def _headers(self) -> dict:
@@ -103,6 +108,45 @@ class Equity2SellEngine:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
         except Exception as e:
             log.warning(f"[EQ_2SELL SHADOW_16BIT] Log error: {e}")
+
+    def _flush_shadow_hits(self, today_str: str, hits: list[dict]):
+        """Deduplicates same-day/same-symbol shadow hits and skips BUY+SELL clashes."""
+        if not hits or not ENABLE_16BIT_SHADOW_LOGGING or ALLOW_16BIT_LIVE_ORDERS:
+            return
+        by_sym: dict[str, list[dict]] = {}
+        for h in hits:
+            by_sym.setdefault(h["symbol"], []).append(h)
+
+        for sym, grp in by_sym.items():
+            sides = {x["side"] for x in grp}
+            if len(sides) > 1 and SKIP_ON_OPPOSITE_CLASH:
+                log.info(f"[EQ_2SELL SHADOW_16BIT] Skipped BUY+SELL clash on {today_str} {sym}")
+                continue
+            for side in sorted(sides):
+                side_hits = sorted(
+                    [x for x in grp if x["side"] == side],
+                    key=lambda r: float(r.get("turn_cr", 0.0)),
+                    reverse=True,
+                )
+                top = side_hits[0]
+                dedup_key = (today_str, sym, side, top["mask16"])
+                if dedup_key in self._shadow_seen:
+                    continue
+                self._shadow_seen.add(dedup_key)
+                self._append_shadow_16bit({
+                    "ts_ist": datetime.now(IST).isoformat(),
+                    "date": today_str,
+                    "confirm_candle": "09:15-09:30_ref_0945_scan",
+                    "preferred_entry": "09:30",
+                    "symbol": sym,
+                    "side": side,
+                    "mask16": top["mask16"],
+                    "rule_tag": top["rule_tag"],
+                    "price": top["price"],
+                    "adr14_pct": top["adr14_pct"],
+                    "turn_cr": top["turn_cr"],
+                    "live_order_allowed": ALLOW_16BIT_LIVE_ORDERS,
+                })
 
     def _load_state(self):
         if not os.path.isfile(STATE_FILE):
@@ -318,15 +362,12 @@ class Equity2SellEngine:
 
             mask = f"{b0}{b1}{b2}{b3}{b4}{b5}{b6}{b7}"
 
-            # Side-car 16-bit shadow audit (never executes live orders)
+            # Side-car 7x 16-bit shadow audit (never executes live orders)
             mask16 = self._build_16bit_mask(r0, grp.iloc[:i0 + 1], prev_c, pdh)
+            shadow_hits = []
             for side_cand, mask_cand in SHADOW_16BIT_RULES:
                 if mask16 == mask_cand:
-                    self._append_shadow_16bit({
-                        "ts_ist": datetime.now(IST).isoformat(),
-                        "date": today_str,
-                        "confirm_candle": "09:15-09:30_ref_0945_scan",
-                        "preferred_entry": "09:30",
+                    shadow_hits.append({
                         "symbol": symbol,
                         "side": side_cand,
                         "mask16": mask16,
@@ -334,8 +375,9 @@ class Equity2SellEngine:
                         "price": round(entry, 2),
                         "adr14_pct": round(adr14_pct, 2),
                         "turn_cr": round(turn_cr, 2),
-                        "live_order_allowed": ALLOW_16BIT_LIVE_ORDERS,
                     })
+            if shadow_hits:
+                self._flush_shadow_hits(today_str, shadow_hits)
 
             if mask in SELL_BITMASKS:
                 # Universal One-Way Rally Guard (avoid shorting extreme vertical breakouts)
