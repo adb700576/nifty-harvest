@@ -3,7 +3,8 @@
 # Strategy : 1 Best BUY + 1 Best SELL per Commodity (10 Rules Total)
 # Logic    : 8-Bit Technicals + PDH/PDL + Futures OI Buildup + Vol Surge + Pivot
 # Risk     : Dynamic % on Notional Value (SL -0.20% | C2C +0.15% -> 0 | TP +0.35%)
-# Safety   : Persistent JSON State + Duplicate Symbol Lock + 60m Post-Exit Cooldown
+# Safety   : Persistent JSON State (incl. Trailed SL) + Duplicate Symbol Lock + 60m Cooldown
+#            + Universal Chop Skip & One-Way Trend Guard
 # ==============================================================================
 import os
 import json
@@ -21,6 +22,12 @@ MCX_EOD_EXIT    = "23:15"
 
 STATE_FILE      = "live_journal/mcx_12bit_state.json"
 COOLDOWN_SEC    = 3600     # 60 minutes cooldown after closing a trade on same symbol
+
+# Universal Chop / One-Way Guard Thresholds
+MCX_CHOP_VWAP_DIST_ATR_MIN = 0.35
+MCX_CHOP_RANGE_ATR_MIN     = 0.85
+MCX_ONE_WAY_DROP_PCT_MAX   = -4.0
+MCX_ONE_WAY_RALLY_PCT_MIN  = 2.0
 
 # Dynamic % Risk Management (Auto-scales for GOLD, CRUDEOIL, SILVER, COPPER, NG)
 SL_PCT          = 0.0020   # -0.20% Stop Loss
@@ -245,14 +252,23 @@ class MCX12BitEngine:
             trail_start_inr = pos["trail_start_inr"]
             trail_step_inr = pos["trail_step_inr"]
 
+            state_dirty = False
             if net_now > pos["peak_pnl"]:
                 pos["peak_pnl"] = net_now
+                state_dirty = True
+
+            old_trail_sl = pos["trail_sl"]
             if pos["peak_pnl"] >= c2c_trigger_inr:
                 pos["trail_sl"] = max(pos["trail_sl"], 0.0)
             if pos["peak_pnl"] >= trail_start_inr:
                 steps = math.floor((pos["peak_pnl"] - trail_start_inr) / trail_step_inr)
                 base_lock = max(round(trail_start_inr - trail_step_inr, 2), 0.0)
                 pos["trail_sl"] = max(pos["trail_sl"], base_lock + steps * trail_step_inr)
+            if pos["trail_sl"] != old_trail_sl:
+                state_dirty = True
+
+            if state_dirty:
+                self._save_state()
 
             exit_reason = None
             if hhmm >= MCX_EOD_EXIT:
@@ -366,6 +382,17 @@ class MCX12BitEngine:
             ind_12 = str(closed_bar["ind_12"])
             atr_exp = bool(closed_bar["atr_exp"])
             close_px = float(closed_bar["close"])
+            vwap_px = float(closed_bar["vwap"])
+            atr_px = max(float(closed_bar["atr"]), 1e-6)
+            bar_rng = float(closed_bar["high"]) - float(closed_bar["low"])
+
+            # Universal Consolidation / Chop Guard
+            if (abs(close_px - vwap_px) / atr_px < MCX_CHOP_VWAP_DIST_ATR_MIN) or (bar_rng / atr_px < MCX_CHOP_RANGE_ATR_MIN):
+                log.info(f"[MCX CHOP SKIP] {sym} compressed range, skipping entry")
+                continue
+
+            day_open_px = float(df_comb["open"].iloc[0]) if not df_comb.empty else close_px
+            day_chg_pct = ((close_px - day_open_px) / max(day_open_px, 1e-6)) * 100.0
 
             for rule in rule_cfg["rules"]:
                 w_start, w_end = rule["window"]
@@ -375,6 +402,15 @@ class MCX12BitEngine:
                     continue
 
                 side = rule["side"]
+
+                # Universal One-Way Trend Guard
+                if side == "BUY" and day_chg_pct <= MCX_ONE_WAY_DROP_PCT_MAX and close_px < vwap_px:
+                    log.info(f"[MCX ONE-WAY GUARD] Blocked {sym} BUY ({day_chg_pct:.2f}%)")
+                    continue
+                if side == "SELL" and day_chg_pct >= MCX_ONE_WAY_RALLY_PCT_MIN and close_px > vwap_px:
+                    log.info(f"[MCX ONE-WAY GUARD] Blocked {sym} SELL (+{day_chg_pct:.2f}%)")
+                    continue
+
                 day_key = f"{today_str}_{sym}_{side}_{ind_12}"
                 pos_key = f"{sym}__{side}__{ind_12}"
                 if day_key in self.traded_today or pos_key in self.active_positions:
