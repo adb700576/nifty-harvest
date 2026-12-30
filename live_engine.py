@@ -55,6 +55,12 @@ except ImportError:
     HAS_TG_AI_CHAT = False
 
 try:
+    from telegram_router import TelegramDashboardRouter, format_basket_card, _fmt_signed_inr
+    HAS_TG_ROUTER = True
+except ImportError:
+    HAS_TG_ROUTER = False
+
+try:
     from order_manager import UpstoxOrderManager
     HAS_ORDER_MANAGER = True
 except ImportError:
@@ -98,6 +104,13 @@ log = logging.getLogger("V7_BITMASK_ENGINE")
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+TG_MAIN_CHAT_ID = os.getenv("TG_MAIN_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+TG_32BIT_CHAT_ID = os.getenv("TG_32BIT_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+TG_VWAP_CHAT_ID = os.getenv("TG_VWAP_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+TG_MCX_CHAT_ID = os.getenv("TG_MCX_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+TG_EQ_CHAT_ID = os.getenv("TG_EQ_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
 GSHEET_ID = os.getenv("GSHEET_ID", "17NC91VerU4oDJK2b78shPE3KML0P-VVR8sj7v4iu0AU").strip()
 PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
@@ -135,7 +148,7 @@ _GSHEET_LOCK = threading.Lock()
 _GSHEET_BOOK = None
 
 SESSION_MAX_RUNTIME_SEC = 21600
-INDEX_EXIT_TIME = "15:25"
+INDEX_EXIT_TIME = "15:45"
 MCX_EXIT_TIME = "23:15"
 DASHBOARD_PULSE_SEC = 10.0
 DEFAULT_ATM_DELTA = 0.50
@@ -212,7 +225,7 @@ def _safe_int(val, default: int = 0) -> int:
 
 def is_scheduled_handover_window(now_ist: datetime) -> bool:
     hhmm = now_ist.strftime("%H:%M")
-    return ("12:25" <= hhmm <= "12:50") or ("15:25" <= hhmm <= "15:40") or ("16:35" <= hhmm <= "17:05") or ("20:15" <= hhmm <= "20:50")
+    return ("12:25" <= hhmm <= "12:50") or ("15:25" <= hhmm <= "15:50") or ("16:35" <= hhmm <= "17:05") or ("20:15" <= hhmm <= "20:50")
 
 
 def is_overnight_dead_hours(now_ist: datetime) -> bool:
@@ -255,7 +268,7 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
     d_str = now_ist.strftime("%Y-%m-%d")
     info = {
         "is_holiday": False, "description": "",
-        "nse_open": True, "nse_start": "09:15", "nse_end": "15:15", "nse_exit": INDEX_EXIT_TIME,
+        "nse_open": True, "nse_start": "09:15", "nse_end": "15:40", "nse_exit": INDEX_EXIT_TIME,
         "mcx_open": True, "mcx_start": "09:15", "mcx_end": "22:00", "mcx_exit": MCX_EXIT_TIME,
         "is_muhurat": False,
     }
@@ -290,7 +303,7 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
                         info["nse_start"] = st_hhmm
                         en_dt = datetime.strptime(f"{d_str} {en_hhmm}", "%Y-%m-%d %H:%M")
                         info["nse_end"] = (en_dt - timedelta(minutes=8)).strftime("%H:%M")
-                        info["nse_exit"] = (en_dt - timedelta(minutes=3)).strftime("%H:%M")
+                        info["nse_exit"] = INDEX_EXIT_TIME
                         if st_hhmm >= "16:00":
                             info["is_muhurat"] = True
                 elif ex == "MCX":
@@ -911,9 +924,13 @@ def fetch_option_chain(spot_key: str, expiry_date: str) -> list:
 
 
 # ==============================================================================
-# 5. ORDER EXECUTION (SANDBOX + LIVE V3 AUTO-SLICING + STEP-UP GUARD)
+# 5. ORDER EXECUTION (SANDBOX + LIVE V3 AUTO-SLICING + RETRY GUARD)
 # ==============================================================================
 _ORDER_MANAGER_INSTANCE = None
+_EXIT_RETRY_STATE = {}
+_EXIT_RETRY_LOCK = threading.Lock()
+EXIT_RETRY_COOLDOWN_SEC = 60.0
+EXIT_RETRY_MAX_ATTEMPTS = 2
 
 
 def get_order_manager():
@@ -961,7 +978,10 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
     if int(qty) <= 0 or side not in ("BUY", "SELL") or float(ltp) <= 0:
         return {"status": "error", "message": "Invalid order quantity, side, or price"}
 
-    if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN:
+    # Allow NIFTY LIVE bypass when PAPER_MODE=false and NIFTY_LIVE=true, even if SANDBOX_MODE is set
+    nifty_live_override = (not PAPER_MODE) and NIFTY_LIVE and is_instrument_live(instrument_key)
+
+    if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN and not nifty_live_override:
         om = get_order_manager()
         if om is not None:
             is_mcx = instrument_key.startswith("MCX_FO")
@@ -973,10 +993,19 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
                 tag="SANDBOX_TEST", skip_margin_check=True, product="I", auto_slice=False,
             )
             if ok:
-                om.wait_for_fill(oid, timeout_sec=15, poll_interval=1.5)
+                fill_status, avg_px, reason = om.wait_for_fill(oid, timeout_sec=30, poll_interval=1.5)
+                if fill_status == "timeout_cancelled":
+                    return {
+                        "status": "timeout_cancelled", "fill_price": 0.0,
+                        "filled_quantity": 0, "order_id": oid, "message": reason,
+                    }
+                return {
+                    "status": "success", "fill_price": float(avg_px or ltp),
+                    "filled_quantity": int(qty), "order_id": oid,
+                }
             return {
-                "status": "success", "fill_price": float(ltp),
-                "filled_quantity": int(qty), "order_id": oid if ok else f"SB_ERR_{int(time.time() * 1000)}",
+                "status": "error", "fill_price": 0.0, "filled_quantity": 0,
+                "order_id": f"SB_ERR_{int(time.time() * 1000)}", "message": str(oid),
             }
 
     if not is_instrument_live(instrument_key):
@@ -1003,6 +1032,10 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
     if om is not None:
         om.paper_mode = False
         om.use_sandbox = False
+        if UPSTOX_ACCESS_TOKEN:
+            om.headers["Authorization"] = f"Bearer {UPSTOX_ACCESS_TOKEN}"
+        om.base_url = "https://api.upstox.com"
+        om.hft_url = "https://api-hft.upstox.com"
         ok, order_id_or_reason = om.place_limit_order(
             instrument_token=instrument_key, side=side, qty=int(qty), price=limit_price,
             tag=ENGINE_VERSION, product="I", auto_slice=True,
@@ -1024,6 +1057,31 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
     return {"status": "error", "message": "UpstoxOrderManager not available"}
 
 
+def place_guarded_order(instrument_key: str, qty: int, side: str, ltp: float, tick_size: float = 0.05, tag: str = "EXIT") -> dict:
+    key = f"{instrument_key}:{str(side).upper()}:{int(qty)}:{tag}"
+    now = time.time()
+    with _EXIT_RETRY_LOCK:
+        st = _EXIT_RETRY_STATE.get(key)
+        if st:
+            if st.get("exhausted") or now < float(st.get("cooldown_until", 0.0)):
+                rem = max(0, int(round(float(st.get("cooldown_until", 0.0)) - now)))
+                log.warning(f"[ORDER GUARD] Throttled {side} {qty} {instrument_key} ({tag}) | rem={rem}s")
+                return {"status": "throttled", "fill_price": 0.0, "filled_quantity": 0, "message": "COOLDOWN_OR_MAX_RETRIES"}
+
+    res = place_marketable_limit_order(instrument_key, qty, side, ltp, tick_size)
+    status = str((res or {}).get("status", "")).lower()
+    with _EXIT_RETRY_LOCK:
+        if status == "success":
+            _EXIT_RETRY_STATE.pop(key, None)
+        elif status in ("timeout_cancelled", "unresolved", "error"):
+            st = _EXIT_RETRY_STATE.setdefault(key, {"failures": 0, "cooldown_until": 0.0, "exhausted": False})
+            st["failures"] += 1
+            st["cooldown_until"] = time.time() + EXIT_RETRY_COOLDOWN_SEC
+            if st["failures"] >= EXIT_RETRY_MAX_ATTEMPTS:
+                st["exhausted"] = True
+    return res
+
+
 # ==============================================================================
 # 6. UNIFIED V7.4 ORCHESTRATOR (32B + MCX 12B + EQ 2S + VWAP + WS V3 + AI AGENT)
 # ==============================================================================
@@ -1034,21 +1092,47 @@ class IntradayV3Engine:
         self.mcx_warmup_15m = {}
         self.ws_feed = None
 
+        self.dashboard_router = (
+            TelegramDashboardRouter(
+                bot_token=TELEGRAM_BOT_TOKEN,
+                routes={
+                    "MAIN": TG_MAIN_CHAT_ID,
+                    "32B": TG_32BIT_CHAT_ID,
+                    "VWAP": TG_VWAP_CHAT_ID,
+                    "MCX": TG_MCX_CHAT_ID,
+                    "EQUITY": TG_EQ_CHAT_ID,
+                },
+                edit_in_place=True,
+            )
+            if HAS_TG_ROUTER else None
+        )
+
+        nifty_live_active = (not PAPER_MODE) and NIFTY_LIVE
+        sandbox_active = SANDBOX_MODE and bool(SANDBOX_ACCESS_TOKEN)
+
         self.bitmask_32 = (
             Composite32BitDualShiftEngine(
                 access_token=UPSTOX_ACCESS_TOKEN,
                 tg_token=TELEGRAM_BOT_TOKEN,
-                tg_chat_id=TELEGRAM_CHAT_ID,
-                paper_mode=PAPER_MODE,
+                tg_chat_id=TG_32BIT_CHAT_ID,
+                paper_mode=True if PAPER_MODE else (not NIFTY_LIVE),
+                dashboard_router=self.dashboard_router,
             )
             if HAS_BITMASK_32 else None
         )
-        self.mcx_12bit = MCX12BitEngine(paper_mode=PAPER_MODE) if HAS_MCX_12BIT else None
-        self.eq_2sell = Equity2SellEngine(access_token=UPSTOX_ACCESS_TOKEN, paper_mode=PAPER_MODE) if HAS_EQ_2SELL else None
-        self.vwap_bot = VwapBotEngine(paper_mode=PAPER_MODE) if HAS_VWAP_BOT else None
-        self.ai_agent = AITradingAgent(paper_mode=PAPER_MODE) if HAS_AI_AGENT else None
+        self.mcx_12bit = MCX12BitEngine(paper_mode=True if PAPER_MODE else (not MCX_LIVE)) if HAS_MCX_12BIT else None
+        self.eq_2sell = Equity2SellEngine(access_token=UPSTOX_ACCESS_TOKEN, paper_mode=True if PAPER_MODE else (not EQ_LIVE)) if HAS_EQ_2SELL else None
+        self.vwap_bot = (
+            VwapBotEngine(
+                paper_mode=True if PAPER_MODE else (not NIFTY_LIVE),
+                sandbox_mode=False if nifty_live_active else sandbox_active,
+                dashboard_router=self.dashboard_router,
+            )
+            if HAS_VWAP_BOT else None
+        )
+        self.ai_agent = AITradingAgent(paper_mode=True if PAPER_MODE else (not NIFTY_LIVE)) if HAS_AI_AGENT else None
         self.tg_ai_chat = (
-            TelegramAIChat(engine=self, tg_token=TELEGRAM_BOT_TOKEN, tg_chat_id=TELEGRAM_CHAT_ID)
+            TelegramAIChat(engine=self, tg_token=TELEGRAM_BOT_TOKEN, tg_chat_id=TG_MAIN_CHAT_ID)
             if HAS_TG_AI_CHAT else None
         )
         if self.vwap_bot is not None:
@@ -1067,10 +1151,63 @@ class IntradayV3Engine:
         self.stop_requested = False
         self.session_sched = {
             "is_holiday": False, "description": "",
-            "nse_open": True, "nse_start": "09:15", "nse_end": "15:15", "nse_exit": INDEX_EXIT_TIME,
+            "nse_open": True, "nse_start": "09:15", "nse_end": "15:40", "nse_exit": INDEX_EXIT_TIME,
             "mcx_open": True, "mcx_start": "09:15", "mcx_end": "22:00", "mcx_exit": MCX_EXIT_TIME,
             "is_muhurat": False,
         }
+
+    def _sync_mcx_and_equity_dashboards(self, force: bool = False):
+        if self.dashboard_router is None:
+            return
+
+        mcx_pos = getattr(self.mcx_12bit, "active_positions", {}) or {}
+        mcx_mtm = sum(float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0) for p in mcx_pos.values())
+        mcx_closed = [t for t in self.closed_trades if str(t.get("setup", "")).upper().find("MCX") >= 0]
+        mcx_realized = sum(float(t.get("pnl", 0.0) or 0.0) for t in mcx_closed)
+        mcx_wins = sum(1 for t in mcx_closed if float(t.get("pnl", 0.0) or 0.0) > 0)
+        mcx_cards = []
+        for p in mcx_pos.values():
+            if p.get("legs"):
+                b = dict(p)
+                b.setdefault("engine_tag", "MCX")
+                mcx_cards.append(format_basket_card(b))
+            else:
+                mtm = float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0)
+                ic = "🟢" if mtm >= 0 else "🔴"
+                tag = f"{round(mtm)}+" if mtm >= 0 else f"{abs(round(mtm))}-"
+                mcx_cards.append(f"#{p.get('trade_no')} {p.get('symbol')} (MCX) → {ic} {_fmt_signed_inr(mtm)} ({tag})")
+
+        self.dashboard_router.update_strategy(
+            engine="MCX",
+            realized=mcx_realized,
+            mtm=mcx_mtm,
+            trades=len(mcx_closed),
+            wins=mcx_wins,
+            cards=mcx_cards,
+            force=force,
+        )
+
+        eq_pos = getattr(self.eq_2sell, "active_positions", {}) or {}
+        eq_mtm = sum(float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0) for p in eq_pos.values())
+        eq_closed = [t for t in self.closed_trades if str(t.get("setup", "")).upper().find("EQ") >= 0]
+        eq_realized = sum(float(t.get("pnl", 0.0) or 0.0) for t in eq_closed)
+        eq_wins = sum(1 for t in eq_closed if float(t.get("pnl", 0.0) or 0.0) > 0)
+        eq_cards = []
+        for p in eq_pos.values():
+            mtm = float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0)
+            ic = "🟢" if mtm >= 0 else "🔴"
+            tag = f"{round(mtm)}+" if mtm >= 0 else f"{abs(round(mtm))}-"
+            eq_cards.append(f"#{p.get('trade_no')} {p.get('symbol')} (EQUITY) → {ic} {_fmt_signed_inr(mtm)} ({tag})")
+
+        self.dashboard_router.update_strategy(
+            engine="EQUITY",
+            realized=eq_realized,
+            mtm=eq_mtm,
+            trades=len(eq_closed),
+            wins=eq_wins,
+            cards=eq_cards,
+            force=force,
+        )
 
     def _next_trade_no_for_side_engine(self) -> int:
         with self.pos_lock:
@@ -1206,6 +1343,7 @@ class IntradayV3Engine:
     def render_live_dashboard(self, hhmm: str):
         if not HAS_TG_DASHBOARD:
             return
+        effective_paper = PAPER_MODE or (SANDBOX_MODE and bool(SANDBOX_ACCESS_TOKEN))
         with self.dashboard_lock:
             render_v7_dashboard(
                 engine=self,
@@ -1214,7 +1352,7 @@ class IntradayV3Engine:
                 tg_token=TELEGRAM_BOT_TOKEN,
                 tg_chat_id=TELEGRAM_CHAT_ID,
                 engine_version=ENGINE_VERSION,
-                paper_mode=PAPER_MODE,
+                paper_mode=effective_paper,
             )
 
     def start_heartbeat_thread(self):
@@ -1235,7 +1373,11 @@ class IntradayV3Engine:
         self.bot_status_text = "MARKET CLOSED"
         self.render_live_dashboard(now_ist.strftime("%H:%M"))
         if self.bitmask_32 is not None:
+            self.bitmask_32.clear_active_baskets_eod(now_ist, force=False)
             self.bitmask_32.upsert_32bit_pinned_dashboard(now_ist)
+        self._sync_mcx_and_equity_dashboards(force=True)
+        if self.dashboard_router is not None:
+            self.dashboard_router.publish_main_dashboard(force=True)
         if reason_label != "SESSION HANDOVER":
             notify(
                 f"\n🔴 <b>SESSION CLOSED ({reason_label})</b>  |  <code>{now_ist.strftime('%H:%M')} IST</code>\n"
@@ -1268,12 +1410,12 @@ class IntradayV3Engine:
         self.load_today_state_from_journal()
         self.init_contracts()
         self.start_ws_feed()
-        if self.tg_ai_chat is not None:
+        if self.tg_ai_chat is not None and not getattr(self.tg_ai_chat, "polling_started", False):
             self.tg_ai_chat.start()
         self.bot_status_text = "BOT LIVE"
         session_start_ts = time.time()
 
-        if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN:
+        if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN and not (not PAPER_MODE and NIFTY_LIVE):
             mode_banner = "SANDBOX (ALL SCRIPTS)"
         elif PAPER_MODE:
             mode_banner = "PAPER (ALL)"
@@ -1314,7 +1456,10 @@ class IntradayV3Engine:
                 log.info(f"[SNAPSHOT CHECK] {hhmm} IST | Running Index 32-Bit Engine (Closed today: {len(self.closed_trades)})")
                 if hhmm in ("10:01", "13:01"):
                     has_active_32 = bool(
-                        self.bitmask_32 is not None and getattr(self.bitmask_32, "active_positions", None)
+                        self.bitmask_32 is not None and (
+                            getattr(self.bitmask_32, "active_positions", None)
+                            or getattr(self.bitmask_32, "active_baskets", None)
+                        )
                     )
                     if len(self.closed_trades) == 0 and not has_active_32:
                         notify(
@@ -1341,6 +1486,13 @@ class IntradayV3Engine:
             if (time.time() - session_start_ts) >= SESSION_MAX_RUNTIME_SEC:
                 self.shutdown_cleanly(now_ist, "SESSION HANDOVER")
                 break
+
+            if hhmm >= INDEX_EXIT_TIME and self.bitmask_32 is not None:
+                try:
+                    if hasattr(self.bitmask_32, "clear_active_baskets_eod"):
+                        self.bitmask_32.clear_active_baskets_eod(now_ist, force=False)
+                except Exception:
+                    pass
 
             if self.bitmask_32 is not None and self.session_sched.get("nse_open", True):
                 try:
@@ -1390,7 +1542,7 @@ class IntradayV3Engine:
                         now_ist=now_ist, indices_cfg=INDICES, fut_contracts=self.fut_contracts,
                         expiries_map=self.expiries, fetch_intraday_fn=fetch_intraday_candles,
                         fetch_chain_fn=fetch_option_chain, fetch_quotes_fn=fetch_ltp_quote,
-                        place_order_fn=place_marketable_limit_order, fetch_charges_fn=fetch_exact_trade_charges,
+                        place_order_fn=place_guarded_order, fetch_charges_fn=fetch_exact_trade_charges,
                         record_journal_fn=record_trade_journal, notify_fn=notify,
                         get_next_trade_no_fn=self._next_trade_no_for_side_engine,
                         add_day_pnl_fn=self._add_day_pnl_for_side_engine,
@@ -1400,6 +1552,8 @@ class IntradayV3Engine:
                     )
                 except Exception as vb_err:
                     log.warning(f"[VWAP BOT ENGINE] Cycle warning: {vb_err}")
+
+            self._sync_mcx_and_equity_dashboards()
 
             if hhmm >= "23:20":
                 self.shutdown_cleanly(now_ist, "EOD CLOSED")
