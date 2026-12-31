@@ -395,3 +395,218 @@ class Equity2SellEngine:
             return None
         except Exception:
             return None
+
+    def _manage_positions(
+        self, now_ist, fetch_quotes_fn, place_order_fn, fetch_charges_fn,
+        record_journal_fn, notify_fn, add_day_pnl_fn, register_closed_trade_fn
+    ):
+        if not self.active_positions:
+            return
+        hhmm = now_ist.strftime("%H:%M")
+        keys = list({p["instrument_key"] for p in self.active_positions.values()})
+        quotes = fetch_quotes_fn(keys)
+
+        for pos_key, pos in list(self.active_positions.items()):
+            ik = pos["instrument_key"]
+            q = quotes.get(ik) or quotes.get(ik.replace("|", ":")) or {}
+            ltp = float(q.get("last_price") or pos.get("last_ltp") or pos["entry_price"])
+            if ltp <= 0:
+                continue
+            pos["last_ltp"] = ltp
+
+            ep = float(pos["entry_price"])
+            qty = int(pos["qty"])
+            ret = (ep - ltp) / ep
+
+            tp_pct = float(pos.get("tp_pct", DEFAULT_TP_PCT))
+            sl_pct = float(pos.get("sl_pct", DEFAULT_SL_PCT))
+            c2c_pct = float(pos.get("c2c_pct", DEFAULT_C2C_PCT))
+            trail_start_pct = float(pos.get("trail_start_pct", DEFAULT_TRAIL_START_PCT))
+            trail_step_pct = float(pos.get("trail_step_pct", DEFAULT_TRAIL_STEP_PCT))
+
+            state_dirty = False
+            if ret > pos["peak_ret"]:
+                pos["peak_ret"] = ret
+                state_dirty = True
+
+            old_trail_sl_ret = pos["trail_sl_ret"]
+            if pos["peak_ret"] >= c2c_pct:
+                pos["trail_sl_ret"] = max(pos["trail_sl_ret"], 0.0)
+            if pos["peak_ret"] >= trail_start_pct:
+                steps = math.floor((pos["peak_ret"] - trail_start_pct) / trail_step_pct)
+                pos["trail_sl_ret"] = max(pos["trail_sl_ret"], c2c_pct + steps * trail_step_pct)
+            if pos["trail_sl_ret"] != old_trail_sl_ret:
+                state_dirty = True
+
+            if state_dirty:
+                self._save_state()
+
+            exit_reason = None
+            if hhmm >= EQ_EOD_EXIT:
+                exit_reason = "EQ_2SELL_EOD_1515"
+            elif ret >= tp_pct:
+                exit_reason = f"EQ_2SELL_ADR_TP_{tp_pct*100:.1f}%"
+            elif ret <= pos["trail_sl_ret"]:
+                if pos["trail_sl_ret"] > 0:
+                    exit_reason = "EQ_2SELL_TRAIL_LOCK"
+                elif pos["trail_sl_ret"] == 0:
+                    exit_reason = "EQ_2SELL_C2C_SL"
+                else:
+                    exit_reason = f"EQ_2SELL_ADR_SL_{abs(sl_pct)*100:.1f}%"
+
+            if not exit_reason:
+                continue
+
+            res = place_order_fn(ik, qty, "BUY", ltp, 0.05)
+            if res.get("status") != "success":
+                continue
+
+            fill_exit = float(res["fill_price"])
+            self.active_positions.pop(pos_key, None)
+            self._save_state()
+
+            pts = round(ep - fill_exit, 2)
+            gross = round(pts * qty, 2)
+            ch = fetch_charges_fn(ik, fill_exit, ep, qty, "EQ_INTRADAY")
+            net_pnl = round(gross - ch["total"], 2)
+            day_pnl = add_day_pnl_fn(net_pnl)
+
+            row = {
+                "trade_no": pos["trade_no"],
+                "date": now_ist.strftime("%Y-%m-%d"),
+                "entry_time": pos["entry_time"],
+                "exit_time": now_ist.strftime("%H:%M:%S"),
+                "symbol": pos["symbol"],
+                "contract": f"{pos['symbol']} EQ",
+                "side": "SELL",
+                "qty": qty,
+                "pnl_units": qty,
+                "entry_price": ep,
+                "exit_price": fill_exit,
+                "peak_price": round(ep * (1.0 - pos["peak_ret"]), 2),
+                "max_r": round(pos["peak_ret"] / max(abs(sl_pct), 0.001), 2),
+                "points": pts,
+                "sl": round(ep * (1.0 - pos["trail_sl_ret"]), 2),
+                "target": round(ep * (1.0 - tp_pct), 2),
+                "exit_reason": exit_reason,
+                "gross_pnl": gross,
+                "brokerage": ch["brokerage"],
+                "taxes_other": ch["taxes_other"],
+                "charges": ch["total"],
+                "pnl": net_pnl,
+                "day_pnl": day_pnl,
+                "setup": f"EQ_2SELL_{pos['mask']}",
+                "code_version": "EQ_2SELL_V2_ADR",
+            }
+            if register_closed_trade_fn:
+                register_closed_trade_fn(row)
+            record_journal_fn(row)
+
+            icon = "✅" if net_pnl >= 0 else "❌"
+            notify_fn(
+                f"\n{icon} <b>EQ 2-SELL EXIT #{pos['trade_no']} • {pos['symbol']}</b>\n"
+                f"📌 <code>SELL {qty}x</code> | Entry: ₹{ep:.2f} → Exit: ₹{fill_exit:.2f} | "
+                f"Net: <b>₹{net_pnl:+,.2f}</b> | <i>{exit_reason}</i>"
+            )
+
+    def run_cycle(
+        self, now_ist, fetch_quotes_fn, place_order_fn, fetch_charges_fn,
+        record_journal_fn, notify_fn, get_next_trade_no_fn, add_day_pnl_fn,
+        register_closed_trade_fn=None
+    ):
+        self._manage_positions(
+            now_ist, fetch_quotes_fn, place_order_fn, fetch_charges_fn,
+            record_journal_fn, notify_fn, add_day_pnl_fn, register_closed_trade_fn
+        )
+
+        today_str = now_ist.strftime("%Y-%m-%d")
+        hhmm = now_ist.strftime("%H:%M")
+
+        if not (SCAN_WINDOW_START <= hhmm <= SCAN_WINDOW_END):
+            return
+        if self.last_scan_date == today_str:
+            return
+
+        self.last_scan_date = today_str
+        self._save_state()
+
+        self._load_nifty500_universe()
+        if not self.n500_pairs:
+            return
+
+        start_d = (now_ist - timedelta(days=30)).strftime("%Y-%m-%d")
+        end_d = (now_ist - timedelta(days=1)).strftime("%Y-%m-%d")
+
+        log.info(f"[EQ_2SELL] Starting 09:45 AM scan across {len(self.n500_pairs)} Nifty 500 stocks...")
+        hits = []
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(self._scan_single_stock, s, k, today_str, start_d, end_d) for s, k in self.n500_pairs]
+            for fut in as_completed(futs):
+                res = fut.result()
+                if res:
+                    hits.append(res)
+
+        if not hits:
+            log.info(
+                f"[EQ_2SELL] No stocks matched SELL {sorted(SELL_BITMASKS)} today | "
+                f"shadow_16bit_seen={sum(1 for k in self._shadow_seen if k[0] == today_str)}"
+            )
+            return
+
+        hits.sort(key=lambda x: x["turn_cr"], reverse=True)
+        for h in hits[:MAX_CONCURRENT_TRADES]:
+            sym = h["symbol"]
+            ik = h["instrument_key"]
+            mask = h["mask"]
+            pos_key = f"{sym}__SELL__{mask}"
+            if pos_key in self.active_positions:
+                continue
+
+            ltp = float(fetch_quotes_fn([ik]).get(ik, {}).get("last_price", h["price"]))
+            if ltp <= 0:
+                continue
+            qty = max(int(self.capital_per_trade // ltp), 1)
+
+            order_res = place_order_fn(ik, qty, "SELL", ltp, 0.05)
+            if order_res.get("status") != "success":
+                continue
+
+            fill = float(order_res["fill_price"])
+            t_no = get_next_trade_no_fn()
+            adr_p = self.compute_dynamic_adr_params(h.get("adr14_pct", 0.0))
+
+            sl_px = round(fill * (1.0 + abs(adr_p["sl_pct"])), 2)
+            c2c_px = round(fill * (1.0 - adr_p["c2c_pct"]), 2)
+            tp_px = round(fill * (1.0 - adr_p["tp_pct"]), 2)
+
+            self.active_positions[pos_key] = {
+                "trade_no": t_no,
+                "symbol": sym,
+                "instrument_key": ik,
+                "side": "SELL",
+                "mask": mask,
+                "qty": qty,
+                "pnl_units": qty,
+                "entry_price": fill,
+                "last_ltp": fill,
+                "sl_price": sl_px,
+                "tp_price": tp_px,
+                "adr14_pct": adr_p["adr14_pct"],
+                "tp_pct": adr_p["tp_pct"],
+                "sl_pct": adr_p["sl_pct"],
+                "c2c_pct": adr_p["c2c_pct"],
+                "trail_start_pct": adr_p["trail_start_pct"],
+                "trail_step_pct": adr_p["trail_step_pct"],
+                "peak_ret": -9.9,
+                "trail_sl_ret": adr_p["sl_pct"],
+                "entry_time": now_ist.strftime("%H:%M:%S"),
+            }
+            self._save_state()
+
+            notify_fn(
+                f"\n📉 <b>EQ 2-SELL ENTRY #{t_no} • {sym}</b>\n"
+                f"📌 <code>SELL {qty}x</code> @ <b>₹{fill:.2f}</b> | Mask: <code>{mask}</code> | ADR14: <code>{adr_p['adr14_pct']}%</code>\n"
+                f"🛡️ <b>SL ({abs(adr_p['sl_pct'])*100:.1f}%):</b> ₹{sl_px:.2f} | "
+                f"<b>C2C ({adr_p['c2c_pct']*100:.1f}%):</b> ₹{c2c_px:.2f} | "
+                f"<b>TP ({adr_p['tp_pct']*100:.1f}%):</b> ₹{tp_px:.2f}"
+            )
