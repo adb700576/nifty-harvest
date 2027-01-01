@@ -16,10 +16,11 @@ from vwap_bot import VwapBotEngine
 from upstox_ws_v3 import UpstoxMarketFeedV3
 
 try:
-    from telegram_ai_chat import TelegramAIChat
+    from telegram_ai_chat import TelegramAIChat, CONTROL_MENU_TEXT
     HAS_TG_AI_CHAT = True
 except ImportError:
     TelegramAIChat = None
+    CONTROL_MENU_TEXT = "0 Stop | 1 Start | 2 Pause | 3 <n> Exit | 4 Kill | 5 Status"
     HAS_TG_AI_CHAT = False
 
 try:
@@ -111,6 +112,37 @@ def _read_journal_rows() -> list:
         r = csv.reader(f)
         next(r, None)
         return [{JOURNAL_FIELDNAMES[i]: (row[i] if i < len(row) else "") for i in range(len(JOURNAL_FIELDNAMES))} for row in r if row and len(row) >= 15]
+
+
+def restore_journal_from_google_sheet():
+    global _GSHEET_BOOK
+    if not HAS_GSPREAD or not GSHEET_ID:
+        return
+    with _GSHEET_LOCK:
+        try:
+            if _GSHEET_BOOK is None:
+                gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON)) if GOOGLE_CREDENTIALS_JSON else gspread.service_account(filename="service_account.json")
+                _GSHEET_BOOK = gc.open_by_key(GSHEET_ID)
+            ws = _GSHEET_BOOK.sheet1
+            vals = ws.get_all_values()
+            if len(vals) <= 1:
+                return
+            headers = [h.strip() for h in vals[0]]
+            os.makedirs(os.path.dirname(JOURNAL_FILE), exist_ok=True)
+            rows = []
+            for rv in vals[1:]:
+                if not any(str(c).strip() for c in rv):
+                    continue
+                d = {headers[i]: (rv[i] if i < len(rv) else "") for i in range(len(headers))}
+                rows.append({k: d.get(k, "") for k in JOURNAL_FIELDNAMES})
+            with open(JOURNAL_FILE, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=JOURNAL_FIELDNAMES)
+                w.writeheader()
+                w.writerows(rows)
+            log.info(f"[GSHEET RESTORE] Synced {len(rows)} row(s).")
+        except Exception as e:
+            _GSHEET_BOOK = None
+            log.warning(f"[GSHEET RESTORE] Skipped: {e}")
 
 
 def record_trade_journal(row: dict):
@@ -337,6 +369,7 @@ class NiftyVwapOnlyEngine:
         signal.signal(signal.SIGTERM, lambda s, f: setattr(self, "stop_requested", True))
         signal.signal(signal.SIGINT, lambda s, f: setattr(self, "stop_requested", True))
 
+        restore_journal_from_google_sheet()
         all_rows = _read_journal_rows()
         today_str = now_ist.strftime("%Y-%m-%d")
         self.month_pnl = round(sum(float(r.get("pnl") or 0) for r in all_rows if str(r.get("date", "")).startswith(now_ist.strftime("%Y-%m"))), 2)
@@ -359,6 +392,7 @@ class NiftyVwapOnlyEngine:
         self.ws_feed.start()
         if self.tg_chat is not None:
             self.tg_chat.start()
+            self.tg_chat._send_reply(CONTROL_MENU_TEXT)
 
         notify(f"🌅 <b>{ENGINE_VERSION} • ONLINE</b> | <code>{CODE_BUILD_TAG}</code> | Guards: Day -1,500 / Month -3,500", silent=False)
         last_dash = 0.0
@@ -396,12 +430,13 @@ class NiftyVwapOnlyEngine:
                     break
                 time.sleep(8)
         finally:
-            if self.tg_chat is not None:
-                self.tg_chat.stop()
             if "STOPPED" not in self.bot_status_text:
                 self.bot_status_text = "MARKET CLOSED"
             with self.dashboard_lock:
                 render_v7_dashboard(self, datetime.now(IST).strftime("%H:%M"), fetch_ltp_quote, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, ENGINE_VERSION, not is_nifty_live())
+            if self.tg_chat is not None:
+                self.tg_chat._send_reply(f"🔴 <b>{self.bot_status_text}</b> — IVR polling stopped.")
+                self.tg_chat.stop()
             self.release_lock()
 
 
