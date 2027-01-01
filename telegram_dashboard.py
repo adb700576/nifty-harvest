@@ -159,11 +159,12 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
     arm_side = (getattr(vb, "armed_side", {}) or {}).get("NIFTY") or "NONE"
     arm_time = (getattr(vb, "armed_time", {}) or {}).get("NIFTY") or "-"
 
-    # Interlocks (true = green pass, false = red dot)
     regime_state = str(getattr(vb, "regime_state", "NEUTRAL")) if vb else "NEUTRAL"
     atr_exp = bool(telem.get("atr_exp", False))
     pcr_ok = abs(pcr_vs_open) >= 0.02 and regime_state != "NEUTRAL"
-    vwap_ok = (spot_px > 0 and vwap_px > 0) and ((spot_px > vwap_px and arm_side == "CE") or (spot_px < vwap_px and arm_side == "PE") or arm_side == "NONE")
+    vwap_ok = (spot_px > 0 and vwap_px > 0) and (
+        (spot_px > vwap_px and arm_side == "CE") or (spot_px < vwap_px and arm_side == "PE") or arm_side == "NONE"
+    )
     guard_ok = (
         _sf(getattr(engine, "day_pnl", 0.0)) > DAILY_LOSS_GUARD_INR
         and _sf(getattr(engine, "month_pnl", 0.0)) > MONTHLY_LOSS_GUARD_INR
@@ -176,7 +177,6 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
     nifty_closed = [t for t in all_closed if str(t.get("symbol", "")).upper() == "NIFTY"]
     realized_today = round(sum(_sf(t.get("pnl")) for t in nifty_closed if str(t.get("date", today_str)) == today_str), 2)
 
-    # Running positions (#1, #2, ...)
     live_mtm = 0.0
     run_lines = []
     for idx, (k, p) in enumerate(pos_dict.items(), start=1):
@@ -199,7 +199,6 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
     pnl_dot = "🟢" if today_pnl >= 0 else "🔴"
     mtm_dot = "🟢" if live_mtm >= 0 else "🔴"
 
-    # Closed positions today
     closed_lines = []
     for idx, t in enumerate(sorted(nifty_closed, key=lambda x: _si(x.get("trade_no"), 0)), start=1):
         pnl_v = _sf(t.get("pnl"), 0.0)
@@ -229,7 +228,6 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
     if pin1_id:
         engine.dashboard_msg_id = pin1_id
 
-    # Pin #2: Day / Week / Month / Year PnL & Strategy Summary
     month_str = now_ist.strftime("%Y-%m")
     year_str = now_ist.strftime("%Y")
     week_num = now_ist.isocalendar().week
@@ -238,7 +236,10 @@ def render_v7_dashboard(engine, hhmm: str, fetch_quotes_fn, tg_token: str, tg_ch
         return round(sum(_sf(t.get("pnl")) for t in all_closed if pred(t)), 2)
 
     day_total = _sum_period(lambda t: str(t.get("date", "")) == today_str)
-    week_total = _sum_period(lambda t: str(t.get("date", "")).startswith(year_str) and datetime.strptime(str(t.get("date", today_str))[:10], "%Y-%m-%d").isocalendar().week == week_num) if all_closed else 0.0
+    week_total = _sum_period(
+        lambda t: str(t.get("date", "")).startswith(year_str)
+        and datetime.strptime(str(t.get("date", today_str))[:10], "%Y-%m-%d").isocalendar().week == week_num
+    ) if all_closed else 0.0
     month_total = _sum_period(lambda t: str(t.get("date", "")).startswith(month_str))
     year_total = _sum_period(lambda t: str(t.get("date", "")).startswith(year_str))
 
