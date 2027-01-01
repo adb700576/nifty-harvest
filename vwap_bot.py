@@ -1,9 +1,8 @@
 # ==============================================================================
 # FILE: vwap_bot.py
-# Standalone NIFTY-Only 5m VWAP Bot Engine (Exact Crossover Time + PCR Interlock)
+# Standalone NIFTY-Only 5m VWAP Bot Engine (Pullback + Reject + Sentiment Gate)
 # Logic     : True VWAP Cross -> Arm (exact bar HH:MM:SS) -> Pullback + Reject
-# Replay    : Re-verifies & seeds CE/PE arm from 09:15+ 5m history (clears stale)
-# Sentiment : Regime-locked + hysteresis (no minute-to-minute BULL/BEAR flip)
+# Interlock : ATM +/-10 PCR10 Delta + Regime Lock (CE blocks BEARISH, PE blocks BULLISH)
 # Exits     : 1:1 Trail to BE+Brok + 15:10 SL Tighten + 1:2 R:R + 15:15 EOD Flat
 # ==============================================================================
 import json
@@ -218,7 +217,6 @@ class VwapBotEngine:
         return {"instrument_key": ik, "strike": int(atm_strike), "opt_type": opt_type, "qty": int(lot_qty), "ltp": round(px, 2)}
 
     def _seed_arms_from_history(self, sym: str, date_str: str, b_tf: pd.DataFrame):
-        """09:15+ closed bars मधून शेवटचा खरा VWAP crossover व त्याची अचूक वेळ (HH:MM:SS) reconstruct करा."""
         if b_tf is None or len(b_tf) < 3:
             return
         closed_df = b_tf.iloc[:-1]
@@ -579,7 +577,6 @@ class VwapBotEngine:
                 bar_ts = str(closed_row["timestamp"])
                 bar_hhmmss = pd.to_datetime(closed_row["timestamp"]).strftime("%H:%M:%S")
 
-                # Always verify/seed from 09:15+ history once per day (prevents stale 12:12 arm carry-over)
                 if self._seeded_date != date_str:
                     self._seeded_date = date_str
                     self._seed_arms_from_history(sym, date_str, b_tf)
@@ -640,11 +637,22 @@ class VwapBotEngine:
 
                         pcr_delta = float(pcr_info.get("pcr_delta", 0.0))
                         cum_pcr = float(pcr_info.get("cum_pcr", 0.0))
-                        pcr_ce_ok = True if not USE_PCR_INTERLOCK else (pcr_delta >= 0.0 or (cum_pcr >= 1.0 and pcr_delta >= -0.005))
-                        pcr_pe_ok = True if not USE_PCR_INTERLOCK else (pcr_delta <= 0.0 or (0.0 < cum_pcr <= 1.0 and pcr_delta <= 0.005))
+                        locked_regime = self.regime_state.get(sym, "RANGE_REGIME")
 
-                        is_long_sig = was_bull_recent and bull_reject_ok and bull_break_ok and pcr_ce_ok and oi_ok
-                        is_short_sig = was_bear_recent and bear_reject_ok and bear_break_ok and pcr_pe_ok and oi_ok
+                        bull_sentiment_ok = (
+                            True if not USE_PCR_INTERLOCK
+                            else ((pcr_delta >= 0.0 or (cum_pcr >= 1.0 and pcr_delta >= -0.005)) and locked_regime != "BEARISH_REGIME")
+                        )
+                        bear_sentiment_ok = (
+                            True if not USE_PCR_INTERLOCK
+                            else ((pcr_delta <= 0.0 or (0.0 < cum_pcr <= 1.0 and pcr_delta <= 0.005)) and locked_regime != "BULLISH_REGIME")
+                        )
+
+                        bull_armed_ok = (self.armed_side.get(sym) == "CE") or was_bull_recent
+                        bear_armed_ok = (self.armed_side.get(sym) == "PE") or was_bear_recent
+
+                        is_long_sig = bull_armed_ok and bull_reject_ok and bull_break_ok and bull_sentiment_ok and oi_ok
+                        is_short_sig = bear_armed_ok and bear_reject_ok and bear_break_ok and bear_sentiment_ok and oi_ok
 
                         chop_ok = (abs(close_val - vwap_val) / atr_val >= CHOP_VWAP_DIST_ATR_MIN) and ((high_val - low_val) / atr_val >= CHOP_RANGE_ATR_MIN)
                         day_open = float(fut_1m["open"].iloc[0]) if (fut_1m is not None and not fut_1m.empty) else close_val
@@ -699,7 +707,7 @@ class VwapBotEngine:
                                         status_txt = f"ENTERED_{side}"
                                         notify_fn(f"\n⚡ <b>VWAP ENTRY #{t_no}</b> <code>BUY {sym} {atm_strike} {side}</code> @ ₹{fill_px:.2f} | {pcr_info['tag']}")
                         else:
-                            status_txt = f"WAIT(pcrCE={pcr_ce_ok},pcrPE={pcr_pe_ok},brk={bull_break_ok or bear_break_ok},atr={atr_exp})"
+                            status_txt = f"WAIT(bSent={bull_sentiment_ok},sSent={bear_sentiment_ok},brk={bull_break_ok or bear_break_ok},atr={atr_exp})"
                     elif not guards_ok:
                         status_txt = "LOSS_GUARD_LOCK"
                     elif sym in self.active_positions:
