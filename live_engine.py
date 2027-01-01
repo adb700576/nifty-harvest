@@ -10,8 +10,7 @@ import requests
 import pandas as pd
 from datetime import datetime, timedelta, timezone
 
-from telegram_dashboard import render_v7_dashboard, send_tg_message, format_vwap_telemetry_msg, load_saved_dashboard_id if False else None
-from telegram_ai_chat import TelegramAIChat
+from telegram_dashboard import render_v7_dashboard, send_tg_message, format_vwap_telemetry_msgfrom telegram_ai_chat import TelegramAIChat
 from order_manager import UpstoxOrderManager
 from vwap_bot import VwapBotEngine
 from upstox_ws_v3 import UpstoxMarketFeedV3
