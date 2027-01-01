@@ -1,9 +1,7 @@
 # ==============================================================================
 # FILE: vwap_bot.py
-# Standalone NIFTY-Only 5m VWAP Bot Engine (VWAP Crossover Arm + Regime Lock)
-# Logic     : True VWAP Cross -> Arm (bar HH:MM:SS) -> Pullback + Reject -> Entry
-# Replay    : Seeds CE/PE arm from 09:15+ intraday 5m history on late start
-# Sentiment : Regime-locked + hysteresis (no minute-to-minute BULL/BEAR flip)
+# Standalone NIFTY-Only 5m VWAP Bot Engine (ATM +/-10 PCR Interlock + Buffer)
+# Logic     : VWAP Cross -> Arm -> Pullback + Reject -> PCR Interlock -> Break
 # Exits     : 1:1 Trail to BE+Brok + 15:10 SL Tighten + 1:2 R:R + 15:15 EOD Flat
 # ==============================================================================
 import json
@@ -24,6 +22,10 @@ PULLBACK_ATR = 0.45
 LOOKBACK_BREAK = 6
 ARM_LOOKBACK_BARS = 12
 
+PCR_BAND_STRIKES = 10
+REJECTION_BUFFER_ATR = 0.05
+USE_PCR_INTERLOCK = True
+
 DEFAULT_RR = 2.0
 WIDE_SL_RR = 1.5
 TRAIL_AT_1R = True
@@ -39,7 +41,7 @@ PCR_DELTA_MIN = 0.02
 TG_TELEMETRY_COOLDOWN_SEC = 300
 
 SENTIMENT_CONFIRM_BARS = 3
-SENTIMENT_LOCK_COOLDOWN_SEC = 1800  # 30 min minimum lock
+SENTIMENT_LOCK_COOLDOWN_SEC = 1800
 
 CHOP_VWAP_DIST_ATR_MIN = 0.35
 CHOP_RANGE_ATR_MIN = 0.85
@@ -55,7 +57,7 @@ DAILY_LOSS_GUARD_INR = -1500.0
 MONTHLY_LOSS_GUARD_INR = -3500.0
 
 VWAP_INDEX_CONFIGS = {
-    "NIFTY": {"enabled": True, "type": "INDEX_OPT", "tf_min": 5, "min_risk": 5.0, "wide_sl": 45.0},
+    "NIFTY": {"enabled": True, "type": "INDEX_OPT", "tf_min": 5, "min_risk": 5.0, "wide_sl": 45.0, "step": 50},
 }
 
 
@@ -79,7 +81,7 @@ class VwapBotEngine:
         self.regime_candidate = {}
         self.regime_streak = {}
         self.regime_locked_until = {}
-        self.latest_pcr_info = {"tag": "CumPCR=N/A | RANGE_REGIME", "sentiment": "RANGE_REGIME"}
+        self.latest_pcr_info = {"tag": "PCR10=N/A | RANGE_REGIME", "sentiment": "RANGE_REGIME"}
 
         self.last_tg_telemetry_ts = 0.0
         self.last_tg_telemetry_bar = {}
@@ -270,13 +272,20 @@ class VwapBotEngine:
 
         return self.regime_state[sym]
 
-    def _compute_pcr_telemetry(self, sym: str, date_str: str, spot_now: float, vwap_val: float, atr_val: float, chain: list) -> dict:
-        ce_oi = pe_oi = 0.0
+    def _compute_pcr_telemetry(self, sym: str, date_str: str, spot_now: float, vwap_val: float, atr_val: float, chain: list, step: int = 50) -> dict:
+        atm_strike = int(round(spot_now / step) * step) if step > 0 else 0
+        band_pts = PCR_BAND_STRIKES * step
+
+        ce_oi = pe_oi = rows_used = 0
         for row in (chain or []):
+            strike = int(round(float(row.get("strike_price", 0) or 0)))
+            if atm_strike > 0 and abs(strike - atm_strike) > band_pts:
+                continue
             cm = (row.get("call_options") or {}).get("market_data") or {}
             pm = (row.get("put_options") or {}).get("market_data") or {}
             ce_oi += float(cm.get("oi") or 0.0)
             pe_oi += float(pm.get("oi") or 0.0)
+            rows_used += 1
 
         key = f"{date_str}_{sym}"
         if ce_oi > 0.0:
@@ -286,11 +295,11 @@ class VwapBotEngine:
                 self.day_open_spot_by_date[key] = spot_now
                 self._save_state()
             pcr_delta = cum_pcr - self.open_pcr_by_date[key]
-            pcr_txt = f"CumPCR={cum_pcr:.2f} (Δ{pcr_delta:+.3f})"
+            pcr_txt = f"PCR10={cum_pcr:.2f} (Δ{pcr_delta:+.3f})"
         else:
             cum_pcr = 0.0
             pcr_delta = 0.0
-            pcr_txt = "CumPCR=N/A"
+            pcr_txt = "PCR10=N/A"
 
         price_delta = spot_now - self.day_open_spot_by_date.get(key, spot_now)
         regime = self._update_locked_regime(sym, spot_now, vwap_val, atr_val, cum_pcr, pcr_delta)
@@ -300,6 +309,7 @@ class VwapBotEngine:
             "pcr_delta": round(pcr_delta, 4),
             "price_delta": round(price_delta, 2),
             "sentiment": regime,
+            "strikes_used": rows_used,
             "tag": f"{pcr_txt} | {regime} | dPx={price_delta:+.1f}",
         }
         self.latest_pcr_info = info
@@ -521,6 +531,7 @@ class VwapBotEngine:
         fut_info = fut_contracts.get(sym, {})
         spot_key = cfg.get("spot_key", "NSE_INDEX|Nifty 50")
         fut_key = fut_info.get("instrument_key", "")
+        step = int(cfg.get("step") or vcfg.get("step") or 50)
 
         if fut_key:
             fut_1m = fetch_intraday_fn(fut_key, 1)
@@ -529,6 +540,7 @@ class VwapBotEngine:
             if not b_tf.empty and len(b_tf) >= 4:
                 b_full_map[sym] = b_tf
                 closed_idx = len(b_tf) - 2
+                prev_row = b_tf.iloc[closed_idx - 1]
                 closed_row = b_tf.iloc[closed_idx]
                 b_latest_map[sym] = closed_row
                 bar_ts = str(closed_row["timestamp"])
@@ -564,7 +576,7 @@ class VwapBotEngine:
                     spot_entry = float(closed_row["close_spot"])
                     vwap_val = float(closed_row["vwap"])
                     atr_val = max(float(closed_row["atr"]), 1e-6)
-                    pcr_info = self._compute_pcr_telemetry(sym, date_str, spot_entry, vwap_val, atr_val, chain)
+                    pcr_info = self._compute_pcr_telemetry(sym, date_str, spot_entry, vwap_val, atr_val, chain, step=step)
 
                     status_txt = "SCAN_OK"
                     guards_ok = (self.day_realized_pnl > DAILY_LOSS_GUARD_INR) and (self.month_realized_pnl > MONTHLY_LOSS_GUARD_INR)
@@ -575,21 +587,38 @@ class VwapBotEngine:
                         was_bear_recent = (0 < (closed_idx - lb_bear) <= LOOKBACK_BREAK)
                         was_bull_recent = (0 < (closed_idx - lb_bull) <= LOOKBACK_BREAK)
                         oi_ok = (float(closed_row["oi_chg"]) > 0.0) if (USE_OI_FILTER and fut_1m["oi"].sum() > 0) else True
+
                         close_val = float(closed_row["close"])
+                        open_val = float(closed_row["open"])
+                        high_val = float(closed_row["high"])
+                        low_val = float(closed_row["low"])
+                        prev_high = float(prev_row["high"])
+                        prev_low = float(prev_row["low"])
+                        buf_pts = max(float(cfg.get("tick_size") or 0.05), REJECTION_BUFFER_ATR * atr_val)
 
-                        is_short_sig = was_bear_recent and float(closed_row["high"]) >= (vwap_val - PULLBACK_ATR * atr_val) and close_val < vwap_val and close_val < float(closed_row["open"]) and oi_ok
-                        is_long_sig = was_bull_recent and float(closed_row["low"]) <= (vwap_val + PULLBACK_ATR * atr_val) and close_val > vwap_val and close_val > float(closed_row["open"]) and oi_ok
+                        # Pullback + rejection + break above/below rejection candle + buffer
+                        bull_reject_ok = (low_val <= vwap_val + PULLBACK_ATR * atr_val) and (close_val > vwap_val) and (close_val > open_val)
+                        bear_reject_ok = (high_val >= vwap_val - PULLBACK_ATR * atr_val) and (close_val < vwap_val) and (close_val < open_val)
+                        bull_break_ok = close_val > (prev_high + buf_pts)
+                        bear_break_ok = close_val < (prev_low - buf_pts)
 
-                        chop_ok = (abs(close_val - vwap_val) / atr_val >= CHOP_VWAP_DIST_ATR_MIN) and ((float(closed_row["high"]) - float(closed_row["low"])) / atr_val >= CHOP_RANGE_ATR_MIN)
+                        pcr_delta = float(pcr_info.get("pcr_delta", 0.0))
+                        cum_pcr = float(pcr_info.get("cum_pcr", 0.0))
+                        pcr_ce_ok = True if not USE_PCR_INTERLOCK else (pcr_delta >= 0.0 or (cum_pcr >= 1.0 and pcr_delta >= -0.005))
+                        pcr_pe_ok = True if not USE_PCR_INTERLOCK else (pcr_delta <= 0.0 or (0.0 < cum_pcr <= 1.0 and pcr_delta <= 0.005))
+
+                        is_long_sig = was_bull_recent and bull_reject_ok and bull_break_ok and pcr_ce_ok and oi_ok
+                        is_short_sig = was_bear_recent and bear_reject_ok and bear_break_ok and pcr_pe_ok and oi_ok
+
+                        chop_ok = (abs(close_val - vwap_val) / atr_val >= CHOP_VWAP_DIST_ATR_MIN) and ((high_val - low_val) / atr_val >= CHOP_RANGE_ATR_MIN)
                         day_open = float(fut_1m["open"].iloc[0]) if (fut_1m is not None and not fut_1m.empty) else close_val
                         day_chg_pct = ((close_val - day_open) / max(day_open, 1e-6)) * 100.0
                         one_way_ok = not ((day_chg_pct <= ONE_WAY_DROP_PCT_MAX and close_val < vwap_val and is_long_sig) or (day_chg_pct >= ONE_WAY_RALLY_PCT_IDX and close_val > vwap_val and is_short_sig))
                         atr_exp = bool(closed_row["atr_expanding"])
 
                         if (is_long_sig or is_short_sig) and atr_exp and chop_ok and one_way_ok:
-                            fut_sl = max(float(closed_row["swing_high"]), float(closed_row["high"])) if is_short_sig else min(float(closed_row["swing_low"]), float(closed_row["low"]))
+                            fut_sl = max(float(closed_row["swing_high"]), high_val) if is_short_sig else min(float(closed_row["swing_low"]), low_val)
                             fut_risk = (fut_sl - close_val) if is_short_sig else (close_val - fut_sl)
-                            step = int(cfg.get("step") or 50)
                             lot_qty = int(cfg.get("lot_size") or 65)
                             pnl_units = int(cfg.get("pnl_multiplier") or lot_qty)
                             tick_sz = float(cfg.get("tick_size") or 0.05)
@@ -634,7 +663,7 @@ class VwapBotEngine:
                                         status_txt = f"ENTERED_{side}"
                                         notify_fn(f"\n⚡ <b>VWAP ENTRY #{t_no}</b> <code>BUY {sym} {atm_strike} {side}</code> @ ₹{fill_px:.2f} | {pcr_info['tag']}")
                         else:
-                            status_txt = f"WAIT(atr_exp={atr_exp},chop={chop_ok},1w={one_way_ok})"
+                            status_txt = f"WAIT(pcrCE={pcr_ce_ok},pcrPE={pcr_pe_ok},brk={bull_break_ok or bear_break_ok},atr={atr_exp})"
                     elif not guards_ok:
                         status_txt = "LOSS_GUARD_LOCK"
                     elif sym in self.active_positions:
