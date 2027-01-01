@@ -1,18 +1,18 @@
-name: Daily Harvest Vault
+name: Daily NIFTY VWAP Harvest
 
 on:
   schedule:
-    # Session 1: 08:37 AM IST (03:07 UTC) -> सुरू होईल & चालेल ~02:27 PM IST पर्यंत
-    - cron: '7 3 * * 1-5'
-    # Session 2: 01:13 PM IST (07:43 UTC) -> Session 1 संपायच्या ~1 तास आधी Queue मध्ये येऊन थांबेल!
-    - cron: '43 7 * * 1-5'
-    # Session 3: 06:17 PM IST (12:47 UTC) -> Session 2 संपायच्या ~2 तास आधी Queue मध्ये येऊन थांबेल!
-    - cron: '47 12 * * 1-5'
+    - cron: '15 3 * * 1-5'   # 08:45 AM IST (Mon-Fri)
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Run mode (start / manual)'
+        required: false
+        default: 'start'
 
 concurrency:
   group: v3-trading-engine-singleton
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -20,40 +20,22 @@ permissions:
 jobs:
   harvest:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 450
     steps:
-      - name: Check Market Hours Gate (Block 23:56 - 08:25 IST Sleep Window)
-        id: time_gate
-        run: |
-          python -c "
-          from datetime import datetime, timezone, timedelta
-          ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
-          hhmm = ist.strftime('%H:%M')
-          is_sleep = (hhmm >= '23:56' or hhmm < '08:25')
-          print(f'Current IST: {hhmm} | Sleep Guard Active: {is_sleep}')
-          with open('$GITHUB_OUTPUT', 'a') as f:
-              f.write(f'allow_run={str(not is_sleep).lower()}\n')
-          "
-
       - name: Checkout Code
-        if: steps.time_gate.outputs.allow_run == 'true'
         uses: actions/checkout@v4
 
       - name: Setup Python
-        if: steps.time_gate.outputs.allow_run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
 
       - name: Install Dependencies
-        if: steps.time_gate.outputs.allow_run == 'true'
         run: |
-          pip install requests pandas numpy pytz urllib3 pyotp playwright openpyxl matplotlib upstox-python-sdk gspread google-auth
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/azure-cli.list || true
-          playwright install chromium
+          pip install requests pandas numpy pytz urllib3 pyotp upstox-python-sdk gspread google-auth
+          python -m playwright install --with-deps chromium || true
 
-      - name: Auto-Generate Fresh Upstox Token (Market Hours Only)
-        if: steps.time_gate.outputs.allow_run == 'true'
+      - name: Auto-Generate Fresh Upstox Token
         env:
           UPSTOX_API_KEY: ${{ secrets.UPSTOX_API_KEY }}
           UPSTOX_API_SECRET: ${{ secrets.UPSTOX_API_SECRET }}
@@ -61,109 +43,56 @@ jobs:
           UPSTOX_MOBILE: ${{ secrets.UPSTOX_MOBILE }}
           UPSTOX_PIN: ${{ secrets.UPSTOX_PIN }}
           UPSTOX_TOTP_KEY: ${{ secrets.UPSTOX_TOTP_KEY }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           python -u get_token_auto.py
           if [ -f ACCESS_TOKEN.txt ] && [ -s ACCESS_TOKEN.txt ]; then
-            TOKEN_VAL=$(cat ACCESS_TOKEN.txt | tr -d '\r\n ')
-            if [ -n "$TOKEN_VAL" ]; then
-              echo "UPSTOX_ACCESS_TOKEN=$TOKEN_VAL" >> $GITHUB_ENV
-            fi
+            TOKEN_VAL=$(tr -d '\r\n ' < ACCESS_TOKEN.txt)
+            [ -n "$TOKEN_VAL" ] && echo "UPSTOX_ACCESS_TOKEN=$TOKEN_VAL" >> "$GITHUB_ENV"
           fi
 
-      - name: Run V7.1 Triple Bitmask Orchestrator (Index 32-Bit + MCX 12-Bit + Equity 2-SELL)
-        if: steps.time_gate.outputs.allow_run == 'true'
+      - name: Run V7.4 VWAP Only NIFTY Engine
         env:
-          UPSTOX_ACCESS_TOKEN: ${{ env.UPSTOX_ACCESS_TOKEN || secrets.UPSTOX_TOKEN || secrets.UPSTOX_ACCESS_TOKEN }}
+          UPSTOX_ACCESS_TOKEN: ${{ env.UPSTOX_ACCESS_TOKEN || secrets.UPSTOX_ACCESS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          GSHEET_WEBHOOK_URL: ${{ secrets.GSHEET_WEBHOOK_URL }}
-          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          CAPITAL_PER_TRADE: ${{ secrets.CAPITAL_PER_TRADE }}
-          MCX_CAPITAL_PER_TRADE: ${{ secrets.MCX_CAPITAL_PER_TRADE }}
-          SANDBOX_MODE: ${{ secrets.SANDBOX_MODE || 'false' }}
-          SANDBOX_ACCESS_TOKEN: ${{ secrets.SANDBOX_ACCESS_TOKEN }}
-          PAPER_MODE: ${{ secrets.PAPER_MODE || 'true' }}
-          NIFTY_LIVE: ${{ secrets.NIFTY_LIVE || 'false' }}
-          SENSEX_LIVE: ${{ secrets.SENSEX_LIVE || 'false' }}
-          BANKNIFTY_LIVE: ${{ secrets.BANKNIFTY_LIVE || 'false' }}
-          MCX_LIVE: ${{ secrets.MCX_LIVE || 'false' }}
-          EQ_LIVE: ${{ secrets.EQ_LIVE || 'false' }}
+          GH_DISPATCH_TOKEN: ${{ secrets.GH_DISPATCH_TOKEN }}
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          GSHEET_ID: ${{ secrets.GSHEET_ID }}
+          PAPER_MODE: ${{ secrets.PAPER_MODE || 'false' }}
+          NIFTY_LIVE: ${{ secrets.NIFTY_LIVE || 'true' }}
+          DAILY_LOSS_GUARD_INR: '-1500.0'
+          MONTHLY_LOSS_GUARD_INR: '-3500.0'
         run: |
-          if [ -f ACCESS_TOKEN.txt ] && [ -s ACCESS_TOKEN.txt ]; then
-            FILE_TOKEN=$(cat ACCESS_TOKEN.txt | tr -d '\r\n ')
-            if [ -n "$FILE_TOKEN" ]; then
-              export UPSTOX_ACCESS_TOKEN="$FILE_TOKEN"
-            fi
-          fi
+          rm -f live_journal/engine.lock
           python -u live_engine.py
 
-      - name: Run Nightly Vault Harvester & Journal Report (23:05-23:55 IST Only)
-        if: always() && steps.time_gate.outputs.allow_run == 'true'
+      - name: Post-Close Harvester (23:05-23:55 IST)
+        if: always()
         continue-on-error: true
         env:
-          UPSTOX_ACCESS_TOKEN: ${{ env.UPSTOX_ACCESS_TOKEN || secrets.UPSTOX_TOKEN || secrets.UPSTOX_ACCESS_TOKEN }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          GSHEET_WEBHOOK_URL: ${{ secrets.GSHEET_WEBHOOK_URL }}
-          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          UPSTOX_ACCESS_TOKEN: ${{ env.UPSTOX_ACCESS_TOKEN || secrets.UPSTOX_ACCESS_TOKEN }}
           VAULT_DB_PATH: live_journal/nifty_vault.db
         run: |
-          if [ -f ACCESS_TOKEN.txt ] && [ -s ACCESS_TOKEN.txt ]; then
-            FILE_TOKEN=$(cat ACCESS_TOKEN.txt | tr -d '\r\n ')
-            if [ -n "$FILE_TOKEN" ]; then
-              export UPSTOX_ACCESS_TOKEN="$FILE_TOKEN"
-            fi
-          fi
           python -u -c "
           import os, subprocess
           from datetime import datetime, timezone, timedelta
-          import live_engine
-          live_engine.restore_journal_from_google_sheet()
-          ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
-          hhmm = ist.strftime('%H:%M')
-          if '23:05' <= hhmm <= '23:55':
-              if os.path.isfile('harvester.py'):
-                  subprocess.run(['python', '-u', 'harvester.py'], check=False)
-              if os.path.isfile('generate_journal_analytics.py'):
-                  subprocess.run(['python', '-u', 'generate_journal_analytics.py'], check=False)
-          else:
-              print(f'Skipping EOD report at {hhmm} IST (only runs between 23:05 and 23:55 IST).')
+          hhmm = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime('%H:%M')
+          if '23:05' <= hhmm <= '23:55' and os.path.isfile('harvester.py'):
+              subprocess.run(['python', '-u', 'harvester.py'], check=False)
           "
 
-      - name: Upload Live Trade Journal & Memory Artifact
-        if: always() && steps.time_gate.outputs.allow_run == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: live-trades-journal
-          path: live_journal/
-
-      - name: Commit & Push Journal & Engine State (Exclude >100MB Vault DB)
-        if: always() && steps.time_gate.outputs.allow_run == 'true'
+      - name: Commit & Push Journal & State
+        if: always()
         run: |
-          git config --global user.name "V7_BITMASK_BOT"
+          git config --global user.name "V7_VWAP_BOT"
           git config --global user.email "bot@nifty-harvest.local"
           rm -f live_journal/engine.lock live_journal/dashboard_state_classic.json live_journal/nifty_vault.db
-          git checkout -- live_journal/nifty_vault.db 2>/dev/null || true
           git rm -f --cached live_journal/engine.lock live_journal/dashboard_state_classic.json live_journal/nifty_vault.db 2>/dev/null || true
-          grep -qxF "live_journal/nifty_vault.db" .gitignore 2>/dev/null || echo "live_journal/nifty_vault.db" >> .gitignore
-          grep -qxF "*.db" .gitignore 2>/dev/null || echo "*.db" >> .gitignore
-          set -euo pipefail
-
-          git add .gitignore live_journal/ *.py
-
+          git add live_journal/ *.py
           if ! git diff --cached --quiet; then
-            git commit -m "V7_BITMASK_BOT: update journal & state [skip ci]"
+            git commit -m "V7.4_VWAP_ONLY_NIFTY: update journal & state [skip ci]"
             BRANCH="${GITHUB_REF_NAME}"
-            if [ -z "$BRANCH" ]; then
-              echo "::error::GITHUB_REF_NAME is empty; refusing to push state."
-              exit 1
-            fi
             git pull --rebase -X ours origin "$BRANCH"
             git push origin "HEAD:$BRANCH"
-            echo "Journal and strategy state successfully pushed to $BRANCH."
-          else
-            echo "No tracked journal or strategy-state changes to commit."
           fi
