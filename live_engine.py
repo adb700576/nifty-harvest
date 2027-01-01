@@ -85,11 +85,11 @@ except ImportError:
     HAS_AI_AGENT = False
 
 # ==============================================================================
-# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (V7.4 AI + WS V3)
+# 1. CONFIGURATION, VERSION TRACKING & GOOGLE SHEETS SYNC (NIFTY-ONLY V7.4)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 
-ENGINE_VERSION = "V7.4_BITMASK_VWAP_WS3_AI"
+ENGINE_VERSION = "V7.4_BITMASK_VWAP_WS3_AI_NIFTY_ONLY"
 GIT_COMMIT_SHA = os.getenv("GITHUB_SHA", "LOCAL")[:7]
 CODE_BUILD_TAG = f"{ENGINE_VERSION} ({GIT_COMMIT_SHA})"
 
@@ -113,16 +113,23 @@ TG_EQ_CHAT_ID = os.getenv("TG_EQ_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
 
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
 GSHEET_ID = os.getenv("GSHEET_ID", "17NC91VerU4oDJK2b78shPE3KML0P-VVR8sj7v4iu0AU").strip()
-PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
 
+PAPER_MODE = os.getenv("PAPER_MODE", "true").strip().lower() == "true"
 SANDBOX_MODE = os.getenv("SANDBOX_MODE", "false").strip().lower() == "true"
 SANDBOX_ACCESS_TOKEN = os.getenv("SANDBOX_ACCESS_TOKEN", "").strip()
 
+NIFTY_ONLY_MODE = os.getenv("NIFTY_ONLY_MODE", "true").strip().lower() == "true"
+ENABLE_MCX_12BIT = os.getenv("ENABLE_MCX_12BIT", "false").strip().lower() == "true"
+ENABLE_EQ_2SELL = os.getenv("ENABLE_EQ_2SELL", "false").strip().lower() == "true"
+
 NIFTY_LIVE = os.getenv("NIFTY_LIVE", "false").strip().lower() == "true"
-SENSEX_LIVE = os.getenv("SENSEX_LIVE", "false").strip().lower() == "true"
-BANKNIFTY_LIVE = os.getenv("BANKNIFTY_LIVE", "false").strip().lower() == "true"
-MCX_LIVE = os.getenv("MCX_LIVE", "false").strip().lower() == "true"
-EQ_LIVE = os.getenv("EQ_LIVE", "false").strip().lower() == "true"
+SENSEX_LIVE = False if NIFTY_ONLY_MODE else (os.getenv("SENSEX_LIVE", "false").strip().lower() == "true")
+BANKNIFTY_LIVE = False if NIFTY_ONLY_MODE else (os.getenv("BANKNIFTY_LIVE", "false").strip().lower() == "true")
+MCX_LIVE = False if (NIFTY_ONLY_MODE or not ENABLE_MCX_12BIT) else (os.getenv("MCX_LIVE", "false").strip().lower() == "true")
+EQ_LIVE = False if (NIFTY_ONLY_MODE or not ENABLE_EQ_2SELL) else (os.getenv("EQ_LIVE", "false").strip().lower() == "true")
+
+DAILY_LOSS_GUARD_INR = float(os.getenv("DAILY_LOSS_GUARD_INR", "-1500.0"))
+MONTHLY_LOSS_GUARD_INR = float(os.getenv("MONTHLY_LOSS_GUARD_INR", "-3500.0"))
 
 _WS_FEED_INSTANCE = None
 
@@ -199,6 +206,14 @@ MCX_MINI_SYMBOLS = {
 _MCX_BOD_CACHE = None
 
 
+def get_active_indices() -> dict:
+    if NIFTY_ONLY_MODE:
+        return {"NIFTY": INDICES["NIFTY"]}
+    if ENABLE_MCX_12BIT:
+        return INDICES
+    return {k: v for k, v in INDICES.items() if v.get("type") != "MCX_FUT"}
+
+
 def round_to_tick(price: float, tick_size: float) -> float:
     ts = tick_size if tick_size and tick_size > 0 else 0.05
     decimals = max(0, len(f"{ts:.10f}".rstrip("0").split(".")[1])) if "." in f"{ts:.10f}".rstrip("0") else 0
@@ -269,7 +284,7 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
     info = {
         "is_holiday": False, "description": "",
         "nse_open": True, "nse_start": "09:15", "nse_end": "15:40", "nse_exit": INDEX_EXIT_TIME,
-        "mcx_open": True, "mcx_start": "09:15", "mcx_end": "22:00", "mcx_exit": MCX_EXIT_TIME,
+        "mcx_open": False if NIFTY_ONLY_MODE else True, "mcx_start": "09:15", "mcx_end": "22:00", "mcx_exit": MCX_EXIT_TIME,
         "is_muhurat": False,
     }
     try:
@@ -306,7 +321,7 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
                         info["nse_exit"] = INDEX_EXIT_TIME
                         if st_hhmm >= "16:00":
                             info["is_muhurat"] = True
-                elif ex == "MCX":
+                elif ex == "MCX" and ENABLE_MCX_12BIT and not NIFTY_ONLY_MODE:
                     info["mcx_open"] = True
                     if st_hhmm and en_hhmm:
                         info["mcx_start"] = st_hhmm
@@ -318,7 +333,7 @@ def inspect_special_session_schedule(now_ist: datetime) -> dict:
     except Exception as e:
         log.warning(f"Holiday/Muhurat schedule check warning: {e}")
 
-    if info["is_holiday"] and not info["mcx_open"]:
+    if info["is_holiday"] and not info["mcx_open"] and ENABLE_MCX_12BIT and not NIFTY_ONLY_MODE:
         mcx_live = check_live_exchange_status("MCX")
         if mcx_live in ("NORMAL_OPEN", "OPEN", "PRE_OPEN"):
             info["mcx_open"] = True
@@ -398,6 +413,18 @@ def _read_journal_rows_safely(filepath: str) -> list:
     except Exception as e:
         log.warning(f"Journal CSV read warning: {e}")
     return out
+
+
+def load_monthly_pnl_from_journal(ym_prefix: str) -> float:
+    total = 0.0
+    for r in _read_journal_rows_safely(JOURNAL_FILE):
+        setup_str = str(r.get("setup", "")).strip().upper()
+        tno_str = str(r.get("trade_no", "")).strip().upper()
+        if setup_str.startswith("SHADOW_") or tno_str.startswith("SH"):
+            continue
+        if _normalize_date_str(r.get("date")).startswith(ym_prefix):
+            total += _safe_float(r.get("pnl"), 0.0)
+    return round(total, 2)
 
 
 def _get_gsheet_book():
@@ -978,7 +1005,6 @@ def place_marketable_limit_order(instrument_key: str, qty: int, side: str, ltp: 
     if int(qty) <= 0 or side not in ("BUY", "SELL") or float(ltp) <= 0:
         return {"status": "error", "message": "Invalid order quantity, side, or price"}
 
-    # Allow NIFTY LIVE bypass when PAPER_MODE=false and NIFTY_LIVE=true, even if SANDBOX_MODE is set
     nifty_live_override = (not PAPER_MODE) and NIFTY_LIVE and is_instrument_live(instrument_key)
 
     if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN and not nifty_live_override:
@@ -1083,7 +1109,7 @@ def place_guarded_order(instrument_key: str, qty: int, side: str, ltp: float, ti
 
 
 # ==============================================================================
-# 6. UNIFIED V7.4 ORCHESTRATOR (32B + MCX 12B + EQ 2S + VWAP + WS V3 + AI AGENT)
+# 6. UNIFIED V7.4 ORCHESTRATOR (NIFTY-ONLY DEFAULT)
 # ==============================================================================
 class IntradayV3Engine:
     def __init__(self):
@@ -1120,8 +1146,14 @@ class IntradayV3Engine:
             )
             if HAS_BITMASK_32 else None
         )
-        self.mcx_12bit = MCX12BitEngine(paper_mode=True if PAPER_MODE else (not MCX_LIVE)) if HAS_MCX_12BIT else None
-        self.eq_2sell = Equity2SellEngine(access_token=UPSTOX_ACCESS_TOKEN, paper_mode=True if PAPER_MODE else (not EQ_LIVE)) if HAS_EQ_2SELL else None
+        self.mcx_12bit = (
+            MCX12BitEngine(paper_mode=True if PAPER_MODE else (not MCX_LIVE))
+            if (HAS_MCX_12BIT and ENABLE_MCX_12BIT and not NIFTY_ONLY_MODE) else None
+        )
+        self.eq_2sell = (
+            Equity2SellEngine(access_token=UPSTOX_ACCESS_TOKEN, paper_mode=True if PAPER_MODE else (not EQ_LIVE))
+            if (HAS_EQ_2SELL and ENABLE_EQ_2SELL and not NIFTY_ONLY_MODE) else None
+        )
         self.vwap_bot = (
             VwapBotEngine(
                 paper_mode=True if PAPER_MODE else (not NIFTY_LIVE),
@@ -1142,6 +1174,7 @@ class IntradayV3Engine:
         self.closed_trades = []
         self.trade_counter = 0
         self.day_pnl = 0.0
+        self.month_pnl = 0.0
 
         self.dashboard_msg_id = load_saved_dashboard_id()
         self.dashboard_pulse = False
@@ -1152,62 +1185,27 @@ class IntradayV3Engine:
         self.session_sched = {
             "is_holiday": False, "description": "",
             "nse_open": True, "nse_start": "09:15", "nse_end": "15:40", "nse_exit": INDEX_EXIT_TIME,
-            "mcx_open": True, "mcx_start": "09:15", "mcx_end": "22:00", "mcx_exit": MCX_EXIT_TIME,
+            "mcx_open": False, "mcx_start": "09:15", "mcx_end": "22:00", "mcx_exit": MCX_EXIT_TIME,
             "is_muhurat": False,
         }
 
     def _sync_mcx_and_equity_dashboards(self, force: bool = False):
-        if self.dashboard_router is None:
+        if self.dashboard_router is None or NIFTY_ONLY_MODE:
             return
-
-        mcx_pos = getattr(self.mcx_12bit, "active_positions", {}) or {}
-        mcx_mtm = sum(float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0) for p in mcx_pos.values())
-        mcx_closed = [t for t in self.closed_trades if str(t.get("setup", "")).upper().find("MCX") >= 0]
-        mcx_realized = sum(float(t.get("pnl", 0.0) or 0.0) for t in mcx_closed)
-        mcx_wins = sum(1 for t in mcx_closed if float(t.get("pnl", 0.0) or 0.0) > 0)
-        mcx_cards = []
-        for p in mcx_pos.values():
-            if p.get("legs"):
-                b = dict(p)
-                b.setdefault("engine_tag", "MCX")
-                mcx_cards.append(format_basket_card(b))
-            else:
-                mtm = float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0)
-                ic = "🟢" if mtm >= 0 else "🔴"
-                tag = f"{round(mtm)}+" if mtm >= 0 else f"{abs(round(mtm))}-"
-                mcx_cards.append(f"#{p.get('trade_no')} {p.get('symbol')} (MCX) → {ic} {_fmt_signed_inr(mtm)} ({tag})")
-
-        self.dashboard_router.update_strategy(
-            engine="MCX",
-            realized=mcx_realized,
-            mtm=mcx_mtm,
-            trades=len(mcx_closed),
-            wins=mcx_wins,
-            cards=mcx_cards,
-            force=force,
-        )
-
-        eq_pos = getattr(self.eq_2sell, "active_positions", {}) or {}
-        eq_mtm = sum(float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0) for p in eq_pos.values())
-        eq_closed = [t for t in self.closed_trades if str(t.get("setup", "")).upper().find("EQ") >= 0]
-        eq_realized = sum(float(t.get("pnl", 0.0) or 0.0) for t in eq_closed)
-        eq_wins = sum(1 for t in eq_closed if float(t.get("pnl", 0.0) or 0.0) > 0)
-        eq_cards = []
-        for p in eq_pos.values():
-            mtm = float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0)
-            ic = "🟢" if mtm >= 0 else "🔴"
-            tag = f"{round(mtm)}+" if mtm >= 0 else f"{abs(round(mtm))}-"
-            eq_cards.append(f"#{p.get('trade_no')} {p.get('symbol')} (EQUITY) → {ic} {_fmt_signed_inr(mtm)} ({tag})")
-
-        self.dashboard_router.update_strategy(
-            engine="EQUITY",
-            realized=eq_realized,
-            mtm=eq_mtm,
-            trades=len(eq_closed),
-            wins=eq_wins,
-            cards=eq_cards,
-            force=force,
-        )
+        if ENABLE_MCX_12BIT and self.mcx_12bit is not None:
+            mcx_pos = getattr(self.mcx_12bit, "active_positions", {}) or {}
+            mcx_mtm = sum(float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0) for p in mcx_pos.values())
+            mcx_closed = [t for t in self.closed_trades if str(t.get("setup", "")).upper().find("MCX") >= 0]
+            mcx_realized = sum(float(t.get("pnl", 0.0) or 0.0) for t in mcx_closed)
+            mcx_wins = sum(1 for t in mcx_closed if float(t.get("pnl", 0.0) or 0.0) > 0)
+            self.dashboard_router.update_strategy("MCX", mcx_realized, mcx_mtm, len(mcx_closed), mcx_wins, [], force=force)
+        if ENABLE_EQ_2SELL and self.eq_2sell is not None:
+            eq_pos = getattr(self.eq_2sell, "active_positions", {}) or {}
+            eq_mtm = sum(float(p.get("last_net_mtm", p.get("unrealized_pnl", 0.0)) or 0.0) for p in eq_pos.values())
+            eq_closed = [t for t in self.closed_trades if str(t.get("setup", "")).upper().find("EQ") >= 0]
+            eq_realized = sum(float(t.get("pnl", 0.0) or 0.0) for t in eq_closed)
+            eq_wins = sum(1 for t in eq_closed if float(t.get("pnl", 0.0) or 0.0) > 0)
+            self.dashboard_router.update_strategy("EQUITY", eq_realized, eq_mtm, len(eq_closed), eq_wins, [], force=force)
 
     def _next_trade_no_for_side_engine(self) -> int:
         with self.pos_lock:
@@ -1216,6 +1214,7 @@ class IntradayV3Engine:
 
     def _add_day_pnl_for_side_engine(self, net_pnl: float) -> float:
         self.day_pnl = round(self.day_pnl + float(net_pnl), 2)
+        self.month_pnl = round(self.month_pnl + float(net_pnl), 2)
         return self.day_pnl
 
     def _register_closed_trade_from_side_engine(self, row: dict):
@@ -1257,7 +1256,10 @@ class IntradayV3Engine:
 
     def load_today_state_from_journal(self):
         restore_journal_from_google_sheet()
-        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        now_ist = datetime.now(IST)
+        today_str = now_ist.strftime("%Y-%m-%d")
+        ym_prefix = now_ist.strftime("%Y-%m")
+        self.month_pnl = load_monthly_pnl_from_journal(ym_prefix)
         if not os.path.isfile(JOURNAL_FILE):
             return
         try:
@@ -1292,13 +1294,13 @@ class IntradayV3Engine:
                     })
                     self.day_pnl = round(self.day_pnl + pnl_val, 2)
                     self.trade_counter = max(self.trade_counter, t_no)
-            if self.closed_trades:
-                log.info(f"[STATE LOADED] {len(self.closed_trades)} trade(s) today | Net PnL: ₹{self.day_pnl:+.2f}")
+            log.info(f"[STATE LOADED] {len(self.closed_trades)} trade(s) today | Day PnL: ₹{self.day_pnl:+.2f} | Month PnL: ₹{self.month_pnl:+.2f}")
         except Exception as e:
             log.warning(f"Today state load warning: {e}")
 
     def init_contracts(self):
-        for idx, cfg in INDICES.items():
+        active_indices = get_active_indices()
+        for idx, cfg in active_indices.items():
             fut_info = get_active_future_contract(idx)
             self.fut_contracts[idx] = fut_info
             if cfg["type"] == "MCX_FUT":
@@ -1325,7 +1327,7 @@ class IntradayV3Engine:
         if not HAS_WS_V3:
             return
         ws_keys = ["NSE_INDEX|India VIX"]
-        for idx, cfg in INDICES.items():
+        for idx, cfg in get_active_indices().items():
             if cfg.get("spot_key"):
                 ws_keys.append(cfg["spot_key"])
             fut_ik = self.fut_contracts.get(idx, {}).get("instrument_key")
@@ -1381,7 +1383,7 @@ class IntradayV3Engine:
         if reason_label != "SESSION HANDOVER":
             notify(
                 f"\n🔴 <b>SESSION CLOSED ({reason_label})</b>  |  <code>{now_ist.strftime('%H:%M')} IST</code>\n"
-                f"💼 <b>Day Net P&amp;L:</b> <b>₹{self.day_pnl:+,.2f}</b>  |  <b>Trades:</b> {len(self.closed_trades)}\n"
+                f"💼 <b>Day Net P&amp;L:</b> <b>₹{self.day_pnl:+,.2f}</b>  |  <b>Month P&amp;L:</b> <b>₹{self.month_pnl:+,.2f}</b>  |  <b>Trades:</b> {len(self.closed_trades)}\n"
                 f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code>"
             )
         self.release_single_instance_lock()
@@ -1416,17 +1418,11 @@ class IntradayV3Engine:
         session_start_ts = time.time()
 
         if SANDBOX_MODE and SANDBOX_ACCESS_TOKEN and not (not PAPER_MODE and NIFTY_LIVE):
-            mode_banner = "SANDBOX (ALL SCRIPTS)"
+            mode_banner = "SANDBOX (NIFTY)"
         elif PAPER_MODE:
-            mode_banner = "PAPER (ALL)"
+            mode_banner = "PAPER (NIFTY-ONLY)" if NIFTY_ONLY_MODE else "PAPER"
         else:
-            live_list = [
-                name for name, flag in (
-                    ("NIFTY", NIFTY_LIVE), ("SENSEX", SENSEX_LIVE),
-                    ("BANKNIFTY", BANKNIFTY_LIVE), ("MCX", MCX_LIVE), ("EQ", EQ_LIVE),
-                ) if flag
-            ]
-            mode_banner = f"LIVE: {', '.join(live_list)}" if live_list else "LIVE (NONE SELECTED)"
+            mode_banner = "LIVE: NIFTY" if NIFTY_LIVE else "LIVE (NONE SELECTED)"
 
         ws_state = "ON (V3 FULL)" if self.ws_feed is not None else "REST FALLBACK"
         ai_state = "ON (TICK-BY-TICK SELF-LEARN)" if self.ai_agent is not None else "OFF"
@@ -1437,15 +1433,14 @@ class IntradayV3Engine:
             f"🏷️ <b>Build:</b> <code>{CODE_BUILD_TAG}</code> | <b>Mode:</b> <code>{mode_banner}</code>\n"
             f"📡 <b>Market Feed:</b> <code>{ws_state}</code> | 🧠 <b>AI Agent:</b> <code>{ai_state}</code> | 💬 <b>TG AI Chat:</b> <code>{chat_state}</code>\n"
             f"🧬 <b>Index 32-Bit Engine:</b> <code>10:00 AM &amp; 13:00 PM IST</code>\n"
-            f"⚡ <b>VWAP Bot Engine:</b> <code>09:20-14:45 IST (All Indices | EOD 15:15)</code>\n"
-            f"🛢️ <b>MCX 12-Bit Engine:</b> <code>09:15-22:00 IST (EOD 23:15)</code>\n"
-            f"📉 <b>Equity 2-SELL Engine:</b> <code>09:46-09:58 Scan (EOD 15:15)</code>"
+            f"⚡ <b>VWAP Bot Engine:</b> <code>09:20-14:45 IST (NIFTY 5m | SL Tight 15:10 | EOD 15:15)</code>\n"
+            f"🛡️ <b>Guards:</b> <code>Day {DAILY_LOSS_GUARD_INR:,.0f} | Month {MONTHLY_LOSS_GUARD_INR:,.0f}</code>"
         )
         self.dashboard_msg_id = load_saved_dashboard_id()
         self.start_heartbeat_thread()
 
         last_snap_log_hhmm = ""
-        eq_notrade_alert_sent = False
+        active_indices = get_active_indices()
 
         while True:
             now_ist = datetime.now(IST)
@@ -1468,18 +1463,6 @@ class IntradayV3Engine:
                             f"⏳ <b>Status:</b> No Trade Taken"
                         )
 
-            if hhmm == "09:50" and not eq_notrade_alert_sent and self.session_sched.get("nse_open", True):
-                eq_notrade_alert_sent = True
-                has_active_eq = bool(
-                    self.eq_2sell is not None and getattr(self.eq_2sell, "active_positions", None)
-                )
-                if not has_active_eq:
-                    notify(
-                        f"ℹ️ <b>[EQUITY 2-SELL SCAN]</b> <code>{hhmm} IST</code>\n"
-                        f"Nifty 500 स्कॅन पूर्ण — आज कोणताही स्टॉक पॅटर्नमध्ये मॅच झाला नाही.\n"
-                        f"⏳ <b>Status:</b> No Trade Taken"
-                    )
-
             if self.stop_requested:
                 self.shutdown_cleanly(now_ist, "SESSION HANDOVER" if is_scheduled_handover_window(now_ist) else "MANUAL STOP")
                 break
@@ -1494,10 +1477,12 @@ class IntradayV3Engine:
                 except Exception:
                     pass
 
-            if self.bitmask_32 is not None and self.session_sched.get("nse_open", True):
+            loss_guard_hit = (self.day_pnl <= DAILY_LOSS_GUARD_INR) or (self.month_pnl <= MONTHLY_LOSS_GUARD_INR)
+
+            if self.bitmask_32 is not None and self.session_sched.get("nse_open", True) and not loss_guard_hit:
                 try:
                     self.bitmask_32.run_cycle(
-                        now_ist=now_ist, indices_cfg=INDICES, expiries_map=self.expiries,
+                        now_ist=now_ist, indices_cfg=active_indices, expiries_map=self.expiries,
                         fetch_warmup_fn=fetch_historical_warmup_candles, fetch_intraday_fn=fetch_intraday_candles,
                         fetch_chain_fn=fetch_option_chain, fetch_quotes_fn=fetch_ltp_quote,
                         place_order_fn=place_marketable_limit_order, fetch_charges_fn=fetch_exact_trade_charges,
@@ -1509,10 +1494,10 @@ class IntradayV3Engine:
                 except Exception as bm_err:
                     log.warning(f"[32BIT ENGINE] Cycle warning: {bm_err}")
 
-            if self.mcx_12bit is not None and self.session_sched.get("mcx_open", True):
+            if self.mcx_12bit is not None and self.session_sched.get("mcx_open", False) and not loss_guard_hit:
                 try:
                     self.mcx_12bit.run_cycle(
-                        now_ist=now_ist, indices_cfg=INDICES, fut_contracts=self.fut_contracts,
+                        now_ist=now_ist, indices_cfg=active_indices, fut_contracts=self.fut_contracts,
                         warmup_15m_map=self.mcx_warmup_15m, fetch_intraday_fn=fetch_intraday_candles,
                         fetch_quotes_fn=fetch_ltp_quote, place_order_fn=place_marketable_limit_order,
                         fetch_charges_fn=fetch_exact_trade_charges, record_journal_fn=record_trade_journal,
@@ -1523,7 +1508,7 @@ class IntradayV3Engine:
                 except Exception as m12_err:
                     log.warning(f"[MCX 12-BIT ENGINE] Cycle warning: {m12_err}")
 
-            if self.eq_2sell is not None and self.session_sched.get("nse_open", True):
+            if self.eq_2sell is not None and self.session_sched.get("nse_open", True) and not loss_guard_hit:
                 try:
                     self.eq_2sell.run_cycle(
                         now_ist=now_ist, fetch_quotes_fn=fetch_ltp_quote,
@@ -1536,10 +1521,12 @@ class IntradayV3Engine:
                 except Exception as eq_err:
                     log.warning(f"[EQ_2SELL ENGINE] Cycle warning: {eq_err}")
 
-            if self.vwap_bot is not None and (self.session_sched.get("nse_open", True) or self.session_sched.get("mcx_open", True)):
+            if self.vwap_bot is not None and self.session_sched.get("nse_open", True):
                 try:
+                    if hasattr(self.vwap_bot, "month_realized_pnl"):
+                        self.vwap_bot.month_realized_pnl = self.month_pnl
                     self.vwap_bot.run_cycle(
-                        now_ist=now_ist, indices_cfg=INDICES, fut_contracts=self.fut_contracts,
+                        now_ist=now_ist, indices_cfg=active_indices, fut_contracts=self.fut_contracts,
                         expiries_map=self.expiries, fetch_intraday_fn=fetch_intraday_candles,
                         fetch_chain_fn=fetch_option_chain, fetch_quotes_fn=fetch_ltp_quote,
                         place_order_fn=place_guarded_order, fetch_charges_fn=fetch_exact_trade_charges,
@@ -1555,8 +1542,8 @@ class IntradayV3Engine:
 
             self._sync_mcx_and_equity_dashboards()
 
-            if hhmm >= "23:20":
-                self.shutdown_cleanly(now_ist, "EOD CLOSED")
+            if hhmm >= "15:50" and NIFTY_ONLY_MODE:
+                self.shutdown_cleanly(now_ist, "NIFTY EOD CLOSED")
                 break
 
             time.sleep(8)
