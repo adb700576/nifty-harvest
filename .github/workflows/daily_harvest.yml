@@ -2,7 +2,7 @@ name: Daily NIFTY VWAP Harvest
 
 on:
   schedule:
-    - cron: '15 3 * * 1-5'   # 08:45 AM IST (Mon-Fri) auto-start
+    - cron: '30 0 * * 1-5'   # 06:00 AM IST (Mon-Fri)
   workflow_dispatch:
     inputs:
       mode:
@@ -20,7 +20,7 @@ permissions:
 jobs:
   harvest:
     runs-on: ubuntu-latest
-    timeout-minutes: 450
+    timeout-minutes: 355     # GitHub-hosted job cap (6h max; 23:00 IST stop handled inside engine)
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -68,21 +68,6 @@ jobs:
         run: |
           rm -f live_journal/engine.lock
           python -u live_engine.py
-
-      - name: Post-Close Harvester (23:05-23:55 IST)
-        if: always()
-        continue-on-error: true
-        env:
-          UPSTOX_ACCESS_TOKEN: ${{ env.UPSTOX_ACCESS_TOKEN || secrets.UPSTOX_ACCESS_TOKEN }}
-          VAULT_DB_PATH: live_journal/nifty_vault.db
-        run: |
-          python -u -c "
-          import os, subprocess
-          from datetime import datetime, timezone, timedelta
-          hhmm = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime('%H:%M')
-          if '23:05' <= hhmm <= '23:55' and os.path.isfile('harvester.py'):
-              subprocess.run(['python', '-u', 'harvester.py'], check=False)
-          "
 
       - name: Commit & Push Journal & State
         if: always()
