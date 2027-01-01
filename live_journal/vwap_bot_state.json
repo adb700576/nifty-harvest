@@ -4,15 +4,20 @@
   "last_eval_bar_ts": {
     "NIFTY": "2027-01-01 12:25:00+05:30"
   },
-  "last_bear_idx": {},
   "last_bull_idx": {
-    "NIFTY": 34
+    "NIFTY": 6
+  },
+  "last_bull_xover_time": {
+    "NIFTY": "09:45:00"
+  },
+  "last_bear_xover_time": {
+    "NIFTY": "09:40:00"
   },
   "armed_side": {
-    "NIFTY": "CE"
+    "NIFTY": null
   },
   "armed_time": {
-    "NIFTY": "12:12:33"
+    "NIFTY": null
   },
   "open_pcr_by_date": {
     "2027-01-01_NIFTY": 0.9454085704254551
