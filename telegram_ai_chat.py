@@ -15,6 +15,11 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 TG_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
 
+GH_REPO = os.getenv("GH_REPO", "adb700576/nifty-harvest").strip()
+GH_WORKFLOW = os.getenv("GH_WORKFLOW", "daily_harvest.yml").strip()
+GH_BRANCH = os.getenv("GH_BRANCH", "main").strip()
+GH_DISPATCH_TOKEN = os.getenv("GH_DISPATCH_TOKEN", "").strip()
+
 UPSTOX_SPOT_KEYS = {
     "NIFTY": "NSE_INDEX|Nifty 50",
     "BANKNIFTY": "NSE_INDEX|Nifty Bank",
@@ -26,8 +31,8 @@ UPSTOX_SPOT_KEYS = {
 CONTROL_MENU_TEXT = (
     "🤖 <b>NIFTY VWAP BOT — Control Menu</b>\n"
     "Reply with number only:\n\n"
-    "<code>0</code> — Stop bot\n"
-    "<code>1</code> — Start / Resume entries\n"
+    "<code>0</code> — Stop bot &amp; cancel active run\n"
+    "<code>1</code> — Start / Resume entries (+ GitHub dispatch)\n"
     "<code>2</code> — Pause entries (keep SL/TP/EOD watch)\n"
     "<code>3 &lt;n&gt;</code> — Exit position #n (e.g. <code>3 1</code> or <code>3 #2</code>)\n"
     "<code>4</code> — Exit ALL + Kill Switch (locked until <code>1</code>)\n"
@@ -49,7 +54,6 @@ class TelegramAIChat:
         self.polling_started = False
         self._running = False
         self._in_permission_wait = False
-        self._lock = threading.Lock()
         self._last_409_log_ts = 0.0
 
         self._poll_session = requests.Session()
@@ -92,6 +96,53 @@ class TelegramAIChat:
                     sess.close()
                 except Exception:
                     pass
+
+    def _gh_headers(self) -> dict:
+        tok = os.getenv("GH_DISPATCH_TOKEN", GH_DISPATCH_TOKEN).strip()
+        if not tok:
+            return {}
+        return {
+            "Authorization": f"Bearer {tok}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+
+    def dispatch_github_workflow(self, mode: str = "start") -> bool:
+        headers = self._gh_headers()
+        if not headers or not GH_REPO or not GH_WORKFLOW:
+            return False
+        url = f"https://api.github.com/repos/{GH_REPO}/actions/workflows/{GH_WORKFLOW}/dispatches"
+        try:
+            r = requests.post(
+                url,
+                headers=headers,
+                json={"ref": GH_BRANCH, "inputs": {"mode": mode}},
+                timeout=10,
+            )
+            return r.status_code in (201, 204)
+        except Exception as e:
+            log.warning(f"[GH DISPATCH] Failed: {e}")
+            return False
+
+    def cancel_active_github_runs(self) -> int:
+        headers = self._gh_headers()
+        if not headers or not GH_REPO:
+            return 0
+        cancelled = 0
+        try:
+            base = f"https://api.github.com/repos/{GH_REPO}/actions/runs"
+            for status in ("in_progress", "queued"):
+                resp = requests.get(base, headers=headers, params={"status": status, "per_page": 10}, timeout=10).json()
+                for run in (resp.get("workflow_runs") or []):
+                    if run.get("path", "").endswith(GH_WORKFLOW):
+                        rid = run.get("id")
+                        if rid:
+                            cr = requests.post(f"{base}/{rid}/cancel", headers=headers, timeout=10)
+                            if cr.status_code in (202, 204):
+                                cancelled += 1
+        except Exception as e:
+            log.warning(f"[GH CANCEL] Failed: {e}")
+        return cancelled
 
     def _get_upstox_token(self) -> str:
         tok = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
@@ -260,7 +311,7 @@ class TelegramAIChat:
         vb = getattr(eng, "vwap_bot", None) if eng else None
         om = getattr(eng, "order_manager", None) if eng else None
 
-        if cmd in ("menu", "/menu", "help", "/help"):
+        if cmd in ("menu", "/menu", "help", "/help", "/start", "start"):
             self._send_reply(CONTROL_MENU_TEXT)
             return True
 
@@ -268,7 +319,8 @@ class TelegramAIChat:
             if eng is not None:
                 eng.stop_requested = True
                 eng.bot_status_text = "BOT STOPPED (0)"
-            self._send_reply("🛑 <b>[0] STOP</b> — Engine loop थांबवला.")
+            cancelled = self.cancel_active_github_runs()
+            self._send_reply(f"🛑 <b>[0] STOP</b> — Engine stopped | Cancelled GH runs: <code>{cancelled}</code>.")
             return True
 
         if cmd in ("1", "/1"):
@@ -280,7 +332,11 @@ class TelegramAIChat:
             if vb is not None:
                 vb.kill_locked = False
                 vb.save_state()
-            self._send_reply("▶️ <b>[1] START</b> — Kill lock/pause काढून entries सुरू केल्या.")
+            dispatched = self.dispatch_github_workflow("start")
+            self._send_reply(
+                "▶️ <b>[1] START</b> — Lock/pause cleared"
+                + (" &amp; GitHub workflow dispatched." if dispatched else " (add <code>GH_DISPATCH_TOKEN</code> for offline start).")
+            )
             return True
 
         if cmd in ("2", "/2"):
@@ -321,8 +377,9 @@ class TelegramAIChat:
                 eng.kill_locked = True
                 eng.entries_paused = True
                 eng.bot_status_text = "KILL LOCKED (4)"
+            cancelled = self.cancel_active_github_runs()
             self._send_reply(
-                f"🚨 <b>[4] KILL SWITCH</b> — Closed <code>{cleared}</code> tracked pos. "
+                f"🚨 <b>[4] KILL SWITCH</b> — Closed <code>{cleared}</code> pos | Cancelled runs: <code>{cancelled}</code>. "
                 f"<code>1</code> येईपर्यंत नवीन entry बंद."
             )
             return True
@@ -356,9 +413,6 @@ class TelegramAIChat:
                 continue
             self.last_reply = text
             if self._handle_control_command(text):
-                continue
-            if text.strip() in ("/start", "start"):
-                self._send_reply(CONTROL_MENU_TEXT)
                 continue
             reply = self._chat_with_gemini(text)
             self._send_reply(reply)
