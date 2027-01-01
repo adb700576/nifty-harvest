@@ -11,10 +11,16 @@ import pandas as pd
 from datetime import datetime, timedelta, timezone
 
 from telegram_dashboard import render_v7_dashboard, send_tg_message, format_vwap_telemetry_msg
-from telegram_ai_chat import TelegramAIChat
 from order_manager import UpstoxOrderManager
 from vwap_bot import VwapBotEngine
 from upstox_ws_v3 import UpstoxMarketFeedV3
+
+try:
+    from telegram_ai_chat import TelegramAIChat
+    HAS_TG_AI_CHAT = True
+except ImportError:
+    TelegramAIChat = None
+    HAS_TG_AI_CHAT = False
 
 try:
     import gspread
@@ -48,7 +54,7 @@ MONTHLY_LOSS_GUARD_INR = float(os.getenv("MONTHLY_LOSS_GUARD_INR", "-3500.0"))
 DASHBOARD_PULSE_SEC = 10.0
 
 JOURNAL_FILE = "live_journal/trade_journal.csv"
-DASHBOARD_STATE_FILE = "live_journal/dashboard_state_classic.json"
+DASHBOARD_STATE_FILE = "live_journal/dashboard_pin1_state.json"
 LOCK_FILE = "live_journal/engine.lock"
 UNRESOLVED_ORDERS_FILE = "live_journal/unresolved_orders.json"
 JOURNAL_FIELDNAMES = [
@@ -221,21 +227,34 @@ class NiftyVwapOnlyEngine:
         self.pos_lock = threading.Lock()
         self.dashboard_lock = threading.Lock()
         self.dashboard_msg_id = None
+        self.dashboard_pin2_id = None
         if os.path.isfile(DASHBOARD_STATE_FILE):
-            st = json.load(open(DASHBOARD_STATE_FILE, "r", encoding="utf-8"))
-            if st.get("date") == datetime.now(IST).strftime("%Y-%m-%d"):
-                self.dashboard_msg_id = st.get("message_id")
+            try:
+                st = json.load(open(DASHBOARD_STATE_FILE, "r", encoding="utf-8"))
+                if st.get("date") == datetime.now(IST).strftime("%Y-%m-%d"):
+                    self.dashboard_msg_id = st.get("message_id")
+            except Exception:
+                pass
         self.dashboard_pulse = False
         self.closed_trades, self.trade_counter = [], 0
         self.day_pnl = self.month_pnl = 0.0
         self.bot_status_text = "BOT LIVE"
-        self.entries_paused = self.stop_requested = False
+        self.entries_paused = self.kill_locked = self.stop_requested = False
         self.last_telem_fp = ""
         self.last_telem_ts = 0.0
 
-        self.order_manager = UpstoxOrderManager(access_token=UPSTOX_ACCESS_TOKEN, paper_mode=not is_nifty_live(), notify_fn=notify, enable_v3=True, use_sandbox=False)
+        self.order_manager = UpstoxOrderManager(
+            access_token=UPSTOX_ACCESS_TOKEN,
+            paper_mode=not is_nifty_live(),
+            notify_fn=notify,
+            enable_v3=True,
+            use_sandbox=False,
+        )
         self.vwap_bot = VwapBotEngine(paper_mode=not is_nifty_live())
-        self.tg_chat = TelegramAIChat(engine=self, tg_token=TELEGRAM_BOT_TOKEN, tg_chat_id=TELEGRAM_CHAT_ID)
+        self.tg_chat = (
+            TelegramAIChat(engine=self, tg_token=TELEGRAM_BOT_TOKEN, tg_chat_id=TELEGRAM_CHAT_ID)
+            if HAS_TG_AI_CHAT else None
+        )
 
     def acquire_lock(self) -> bool:
         os.makedirs("live_journal", exist_ok=True)
@@ -264,6 +283,8 @@ class NiftyVwapOnlyEngine:
                     self.last_telem_fp, self.last_telem_ts = fp, time.time()
                     notify(format_vwap_telemetry_msg(p), silent=True)
             elif ev.kind == "ENTRY":
+                if self.kill_locked or self.entries_paused:
+                    continue
                 opt = p["opt"]
                 limit_px = round_to_tick(float(opt["ltp"]) * 1.015, p["tick_sz"])
                 ok, oid = self.order_manager.place_limit_order(opt["instrument_key"], "BUY", p["qty"], limit_px, tag=ENGINE_VERSION, tick_size=p["tick_sz"])
@@ -316,7 +337,13 @@ class NiftyVwapOnlyEngine:
         signal.signal(signal.SIGTERM, lambda s, f: setattr(self, "stop_requested", True))
         signal.signal(signal.SIGINT, lambda s, f: setattr(self, "stop_requested", True))
 
-        self.month_pnl = round(sum(float(r.get("pnl") or 0) for r in _read_journal_rows() if str(r.get("date", "")).startswith(now_ist.strftime("%Y-%m"))), 2)
+        all_rows = _read_journal_rows()
+        today_str = now_ist.strftime("%Y-%m-%d")
+        self.month_pnl = round(sum(float(r.get("pnl") or 0) for r in all_rows if str(r.get("date", "")).startswith(now_ist.strftime("%Y-%m"))), 2)
+        self.closed_trades = [r for r in all_rows if str(r.get("date", "")) == today_str and str(r.get("symbol", "")).upper() == "NIFTY"]
+        self.day_pnl = round(sum(float(r.get("pnl") or 0) for r in self.closed_trades), 2)
+        self.trade_counter = max([int(float(r.get("trade_no") or 0)) for r in self.closed_trades] + [0])
+
         fut = get_active_nifty_future()
         self.fut_contracts["NIFTY"] = fut
         specs = get_dynamic_option_specs(INDICES["NIFTY"]["spot_key"])
@@ -330,7 +357,8 @@ class NiftyVwapOnlyEngine:
         self.ws_feed = UpstoxMarketFeedV3(UPSTOX_ACCESS_TOKEN, keys, mode="full")
         _WS_FEED_INSTANCE = self.ws_feed
         self.ws_feed.start()
-        self.tg_chat.start()
+        if self.tg_chat is not None:
+            self.tg_chat.start()
 
         notify(f"🌅 <b>{ENGINE_VERSION} • ONLINE</b> | <code>{CODE_BUILD_TAG}</code> | Guards: Day -1,500 / Month -3,500", silent=False)
         last_dash = 0.0
@@ -347,7 +375,17 @@ class NiftyVwapOnlyEngine:
                 quotes = fetch_ltp_quote([INDICES["NIFTY"]["spot_key"]] + ([fut_ik] if fut_ik else []) + pos_keys)
                 ws_fut_ltp = float((quotes.get(fut_ik.replace(":", "|")) or {}).get("last_price") or 0.0) if fut_ik else 0.0
 
-                events = self.vwap_bot.evaluate_cycle(now_ist, INDICES["NIFTY"], fut_ik, exp_d, df_1m, chain, quotes, ws_fut_ltp=ws_fut_ltp, entries_paused=self.entries_paused)
+                events = self.vwap_bot.evaluate_cycle(
+                    now_ist,
+                    INDICES["NIFTY"],
+                    fut_ik,
+                    exp_d,
+                    df_1m,
+                    chain,
+                    quotes,
+                    ws_fut_ltp=ws_fut_ltp,
+                    entries_paused=(self.entries_paused or self.kill_locked),
+                )
                 self._execute_events(events, now_ist)
 
                 if (time.time() - last_dash) >= DASHBOARD_PULSE_SEC:
@@ -358,7 +396,8 @@ class NiftyVwapOnlyEngine:
                     break
                 time.sleep(8)
         finally:
-            self.tg_chat.stop()
+            if self.tg_chat is not None:
+                self.tg_chat.stop()
             if "STOPPED" not in self.bot_status_text:
                 self.bot_status_text = "MARKET CLOSED"
             with self.dashboard_lock:
