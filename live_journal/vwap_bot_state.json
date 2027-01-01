@@ -14,13 +14,13 @@
     "NIFTY": "09:45:00"
   },
   "last_bear_xover_time": {
-    "NIFTY": "09:40:00"
+    "NIFTY": "13:45:00"
   },
   "armed_side": {
-    "NIFTY": null
+    "NIFTY": "PE"
   },
   "armed_time": {
-    "NIFTY": null
+    "NIFTY": "13:45:00"
   },
   "open_pcr_by_date": {
     "2027-01-01_NIFTY": 0.9454085704254551
