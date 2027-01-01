@@ -1,9 +1,9 @@
 {
-  "date": "2026-12-31",
+  "date": "2027-01-01",
   "s1_triggered_dates": {
-    "NIFTY": "2026-12-31",
-    "SENSEX": "2026-12-31",
-    "BANKNIFTY": "2026-12-31"
+    "NIFTY": "2027-01-01",
+    "SENSEX": "2027-01-01",
+    "BANKNIFTY": "2027-01-01"
   },
   "s2_triggered_dates": {
     "NIFTY": "2026-12-31",
