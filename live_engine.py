@@ -23,9 +23,10 @@ except ImportError:
     HAS_TG_DASHBOARD = False
 
 try:
-    from order_manager import UpstoxOrderManager
+    from order_manager import UpstoxOrderManager, EXIT_ALLOWED_TAGS
     HAS_ORDER_MANAGER = True
 except ImportError:
+    EXIT_ALLOWED_TAGS = {"EMERGENCY_EXIT", "KILL_SWITCH_EXIT", "SL_EXIT", "TARGET_EXIT", "EOD_EXIT", "EOD_SQ_OFF", "VWAP_EXIT"}
     HAS_ORDER_MANAGER = False
 
 try:
@@ -154,6 +155,20 @@ def notify(msg: str, silent: bool = False):
         )
     except Exception as e:
         log.warning(f"Telegram send error: {e}")
+
+
+def _record_unresolved_order(record: dict):
+    try:
+        os.makedirs(os.path.dirname(UNRESOLVED_ORDERS_FILE), exist_ok=True)
+        existing = []
+        if os.path.isfile(UNRESOLVED_ORDERS_FILE):
+            with open(UNRESOLVED_ORDERS_FILE, "r", encoding="utf-8") as f:
+                existing = json.load(f) or []
+        existing.append({**record, "ts_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")})
+        with open(UNRESOLVED_ORDERS_FILE, "w", encoding="utf-8") as f:
+            json.dump(existing[-200:], f, indent=2)
+    except Exception as e:
+        log.warning(f"[UNRESOLVED LOG] Warning: {e}")
 
 
 def load_saved_dashboard_id():
@@ -364,18 +379,21 @@ def fetch_option_chain(spot_key: str, expiry_date: str) -> list:
 
 def place_guarded_order(instrument_key: str, qty: int, side: str, ltp: float, tick_size: float = 0.05, tag: str = "VWAP") -> dict:
     global _ORDER_MANAGER_INSTANCE
-    if int(qty) <= 0 or side not in ("BUY", "SELL") or float(ltp) <= 0:
+    side_u = str(side).upper()
+    if int(qty) <= 0 or side_u not in ("BUY", "SELL") or float(ltp) <= 0:
         return {"status": "error", "message": "Invalid order params"}
 
     if not is_nifty_live():
-        log.info(f"[PAPER ORDER] {side} {qty} x {instrument_key} @ ₹{ltp:.2f}")
+        log.info(f"[PAPER ORDER] {side_u} {qty} x {instrument_key} @ ₹{ltp:.2f}")
         return {"status": "success", "fill_price": float(ltp), "filled_quantity": int(qty)}
 
-    key = f"{instrument_key}:{side}:{int(qty)}:{tag}"
+    is_exit = side_u == "SELL"
+    order_tag = ("VWAP_EXIT" if is_exit else ENGINE_VERSION)[:40]
+    key = f"{instrument_key}:{side_u}:{int(qty)}:{order_tag}"
     now = time.time()
     with _EXIT_RETRY_LOCK:
         st = _EXIT_RETRY_STATE.get(key)
-        if st and (st.get("exhausted") or now < st.get("cooldown_until", 0.0)):
+        if (not is_exit) and st and (st.get("exhausted") or now < st.get("cooldown_until", 0.0)):
             return {"status": "throttled", "fill_price": 0.0, "filled_quantity": 0}
 
     if not HAS_ORDER_MANAGER:
@@ -390,25 +408,34 @@ def place_guarded_order(instrument_key: str, qty: int, side: str, ltp: float, ti
             use_sandbox=False,
         )
 
-    buf = 1.015 if side == "BUY" else 0.985
+    buf = 1.015 if side_u == "BUY" else 0.985
     limit_px = round_to_tick(float(ltp) * buf, tick_size)
     ok, oid = _ORDER_MANAGER_INSTANCE.place_limit_order(
         instrument_token=instrument_key,
-        side=side,
+        side=side_u,
         qty=int(qty),
         price=limit_px,
-        tag=ENGINE_VERSION,
+        tag=order_tag,
+        skip_margin_check=is_exit,
         product="I",
         auto_slice=True,
+        tick_size=tick_size,
+        order_type="LIMIT",
     )
     if not ok:
         res = {"status": "error", "message": str(oid)}
+        _record_unresolved_order({"instrument_key": instrument_key, "side": side_u, "qty": qty, "res": res})
     else:
-        fill_status, avg_px, reason = _ORDER_MANAGER_INSTANCE.wait_for_fill(oid, timeout_sec=60, poll_interval=1.5)
+        fill_status, avg_px, reason = _ORDER_MANAGER_INSTANCE.wait_for_fill(oid, timeout_sec=60, poll_interval=1.5, is_exit=is_exit)
         if fill_status == "complete":
             res = {"status": "success", "fill_price": float(avg_px or ltp), "filled_quantity": int(qty), "order_id": oid}
+        elif is_exit and datetime.now(IST).strftime("%H:%M") >= "15:15":
+            _ORDER_MANAGER_INSTANCE.exit_all_positions_api(segment="NSE_FO")
+            res = {"status": "timeout_cancelled", "fill_price": 0.0, "filled_quantity": 0, "order_id": oid, "message": f"{fill_status}: {reason}"}
+            _record_unresolved_order({"instrument_key": instrument_key, "side": side_u, "qty": qty, "res": res})
         else:
-            res = {"status": "unresolved", "message": f"{fill_status}: {reason}", "order_id": oid}
+            res = {"status": fill_status if fill_status in ("rejected", "cancelled", "timeout_cancelled") else "unresolved", "message": f"{fill_status}: {reason}", "order_id": oid}
+            _record_unresolved_order({"instrument_key": instrument_key, "side": side_u, "qty": qty, "res": res})
 
     with _EXIT_RETRY_LOCK:
         if res.get("status") == "success":
@@ -417,7 +444,7 @@ def place_guarded_order(instrument_key: str, qty: int, side: str, ltp: float, ti
             st = _EXIT_RETRY_STATE.setdefault(key, {"failures": 0, "cooldown_until": 0.0, "exhausted": False})
             st["failures"] += 1
             st["cooldown_until"] = time.time() + 60.0
-            if st["failures"] >= 2:
+            if (not is_exit) and st["failures"] >= 2:
                 st["exhausted"] = True
     return res
 
