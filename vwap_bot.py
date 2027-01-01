@@ -13,7 +13,7 @@ log = logging.getLogger("VWAP_ONLY_ENGINE")
 VWAP_BOT_STATE_FILE = "live_journal/vwap_bot_state.json"
 
 VWAP_ENTRY_START = "09:20"
-VWAP_ENTRY_CUTOFF = "15:10"   # 14:45 -> 15:10 (late-entry window extended)
+VWAP_ENTRY_CUTOFF = "14:45"
 VWAP_SL_TIGHTEN_TIME = "15:10"
 VWAP_EXIT_TIME = "15:15"
 
@@ -27,6 +27,7 @@ ATR_EXPAND_RATIO = 1.05
 ARM_LOOKBACK_BARS = 12
 RECLAIM_RESET_BARS = 2
 USE_PCR_INTERLOCK = True
+PCR_REGIME_DEADBAND = 0.02
 TG_TELEMETRY_COOLDOWN_SEC = 240
 MAX_DAILY_LOSS_INR = -1500.0
 MAX_MONTHLY_LOSS_INR = -3500.0
@@ -190,6 +191,8 @@ class VwapBotEngine:
         self.telemetry_msg_id = None
         self.last_telemetry_fingerprint = ""
         self.pcr_history = []
+        self.pcr_ref_base = {}
+        self.pcr_ref_time = {}
         self.regime_state = "NEUTRAL"
         self.regime_lock_date = ""
         self.last_telemetry = {}
@@ -227,6 +230,8 @@ class VwapBotEngine:
                 self.pe_reclaim_streak = st.get("pe_reclaim_streak", {}) or {}
                 self.ce_reclaim_streak = st.get("ce_reclaim_streak", {}) or {}
                 self.pcr_history = st.get("pcr_history", []) or []
+                self.pcr_ref_base = st.get("pcr_ref_base", {}) or {}
+                self.pcr_ref_time = st.get("pcr_ref_time", {}) or {}
                 self.regime_state = st.get("regime_state", "NEUTRAL") or "NEUTRAL"
                 self.regime_lock_date = st.get("regime_lock_date", "") or ""
                 self.telemetry_msg_id = st.get("telemetry_msg_id")
@@ -257,6 +262,8 @@ class VwapBotEngine:
                     "pe_reclaim_streak": self.pe_reclaim_streak,
                     "ce_reclaim_streak": self.ce_reclaim_streak,
                     "pcr_history": self.pcr_history[-120:],
+                    "pcr_ref_base": self.pcr_ref_base,
+                    "pcr_ref_time": self.pcr_ref_time,
                     "regime_state": self.regime_state,
                     "regime_lock_date": self.regime_lock_date,
                     "telemetry_msg_id": self.telemetry_msg_id,
@@ -266,7 +273,8 @@ class VwapBotEngine:
 
     def _compute_pcr10_sentiment(self, chain_data: list, spot_price: float, step: int = 50, now_ist: datetime = None) -> dict:
         if not chain_data or spot_price <= 0:
-            return {"cum_pcr": 1.0, "pcr_delta": 0.0, "sentiment": "NEUTRAL", "tag": "PCR10=N/A"}
+            return {"cum_pcr": 1.0, "pcr_delta": 0.0, "pcr_vs_open": 0.0, "sentiment": "NEUTRAL", "tag": "PCR10=N/A"}
+
         atm = round(spot_price / step) * step
         ce_oi = 0.0
         pe_oi = 0.0
@@ -275,30 +283,49 @@ class VwapBotEngine:
             if abs(strike - atm) <= step * 10:
                 ce_oi += _sf((row.get("call_options") or {}).get("market_data", {}).get("oi"), 0.0)
                 pe_oi += _sf((row.get("put_options") or {}).get("market_data", {}).get("oi"), 0.0)
-        cum_pcr = round(pe_oi / max(ce_oi, 1.0), 4) if (ce_oi + pe_oi) > 0 else 1.0
+
+        if (ce_oi + pe_oi) <= 0:
+            return {"cum_pcr": 1.0, "pcr_delta": 0.0, "pcr_vs_open": 0.0, "sentiment": "NEUTRAL", "tag": "PCR10=EMPTY"}
+
+        cum_pcr = round(pe_oi / max(ce_oi, 1.0), 4)
         prev_pcr = _sf(self.pcr_history[-1]["pcr"], cum_pcr) if self.pcr_history else cum_pcr
         pcr_delta = round(cum_pcr - prev_pcr, 4)
-        self.pcr_history.append({"ts": (now_ist or datetime.now(IST)).strftime("%H:%M:%S"), "pcr": cum_pcr})
-        self.pcr_history = self.pcr_history[-120:]
 
-        today_str = (now_ist or datetime.now(IST)).strftime("%Y-%m-%d")
+        now_dt = now_ist or datetime.now(IST)
+        today_str = now_dt.strftime("%Y-%m-%d")
         if self.regime_lock_date != today_str:
             self.regime_lock_date = today_str
             self.regime_state = "NEUTRAL"
 
-        if self.regime_state == "NEUTRAL":
-            if cum_pcr >= 1.05 and pcr_delta >= 0.0:
-                self.regime_state = "BULLISH_REGIME"
-            elif cum_pcr <= 0.95 and pcr_delta <= 0.0:
-                self.regime_state = "BEARISH_REGIME"
-        elif self.regime_state == "BEARISH_REGIME" and cum_pcr >= 1.05 and pcr_delta >= 0.01:
-            self.regime_state = "NEUTRAL"
-        elif self.regime_state == "BULLISH_REGIME" and cum_pcr <= 0.95 and pcr_delta <= -0.01:
+        if today_str not in self.pcr_ref_base:
+            self.pcr_ref_base[today_str] = cum_pcr
+            self.pcr_ref_time[today_str] = now_dt.strftime("%H:%M:%S")
+
+        base_pcr = _sf(self.pcr_ref_base[today_str], cum_pcr)
+        pcr_vs_open = round(cum_pcr - base_pcr, 4)
+
+        if pcr_vs_open >= PCR_REGIME_DEADBAND:
+            self.regime_state = "BULLISH_REGIME"
+        elif pcr_vs_open <= -PCR_REGIME_DEADBAND:
+            self.regime_state = "BEARISH_REGIME"
+        else:
             self.regime_state = "NEUTRAL"
 
-        sentiment = "BULLISH" if cum_pcr >= 1.02 else ("BEARISH" if cum_pcr <= 0.98 else "NEUTRAL")
-        tag = f"PCR10={cum_pcr:.2f} (Δ{pcr_delta:+.3f}) | {self.regime_state}"
-        return {"cum_pcr": cum_pcr, "pcr_delta": pcr_delta, "sentiment": sentiment, "tag": tag}
+        self.pcr_history.append({"ts": now_dt.strftime("%H:%M:%S"), "pcr": cum_pcr})
+        self.pcr_history = self.pcr_history[-120:]
+
+        sentiment = (
+            "BULLISH" if self.regime_state == "BULLISH_REGIME"
+            else ("BEARISH" if self.regime_state == "BEARISH_REGIME" else "NEUTRAL")
+        )
+        tag = f"PCR10={cum_pcr:.2f} (ref={base_pcr:.2f}, {pcr_vs_open:+.2f}) | {self.regime_state}"
+        return {
+            "cum_pcr": cum_pcr,
+            "pcr_delta": pcr_delta,
+            "pcr_vs_open": pcr_vs_open,
+            "sentiment": sentiment,
+            "tag": tag,
+        }
 
     def _pick_atm_option(self, chain_data: list, spot_price: float, side: str, step: int = 50):
         if not chain_data or spot_price <= 0:
@@ -572,14 +599,8 @@ class VwapBotEngine:
         atr_ok = bool(closed_row["atr_expanding"])
         buf = max(tick_sz, REJECTION_BUFFER_ATR * atr_val)
 
-        bull_sent_ok = (
-            (pcr_info["pcr_delta"] >= 0.0 or (pcr_info["cum_pcr"] >= 1.0 and pcr_info["pcr_delta"] >= -0.005))
-            and self.regime_state != "BEARISH_REGIME"
-        )
-        bear_sent_ok = (
-            (pcr_info["pcr_delta"] <= 0.0 or (0.0 < pcr_info["cum_pcr"] <= 1.0 and pcr_info["pcr_delta"] <= 0.005))
-            and self.regime_state != "BULLISH_REGIME"
-        )
+        bull_sent_ok = (self.regime_state == "BULLISH_REGIME") and (pcr_info["pcr_vs_open"] > 0.0)
+        bear_sent_ok = (self.regime_state == "BEARISH_REGIME") and (pcr_info["pcr_vs_open"] < 0.0)
 
         bull_brk = (
             armed == "CE"
