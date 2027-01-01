@@ -2,7 +2,10 @@
   "last_date_str": "2027-01-01",
   "active_positions": {},
   "last_eval_bar_ts": {
-    "NIFTY": "2027-01-01 12:25:00+05:30"
+    "NIFTY": "2027-01-01 12:50:00+05:30"
+  },
+  "last_bear_idx": {
+    "NIFTY": 5
   },
   "last_bull_idx": {
     "NIFTY": 6
