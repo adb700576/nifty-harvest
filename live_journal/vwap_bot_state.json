@@ -1,32 +1,36 @@
 {
-  "last_date_str": "2026-12-28",
+  "last_date_str": "2027-01-01",
   "active_positions": {},
   "last_eval_bar_ts": {
-    "BANKNIFTY": "2026-12-28 15:25:00+05:30",
-    "NIFTY": "2026-12-28 15:25:00+05:30",
-    "MIDCPNIFTY": "2026-12-28 15:25:00+05:30",
-    "FINNIFTY": "2026-12-28 15:25:00+05:30",
-    "CRUDEOIL": "2026-12-28 21:00:00+05:30",
-    "NATURALGAS": "2026-12-28 21:00:00+05:30",
-    "GOLD": "2026-12-28 21:00:00+05:30",
-    "SILVER": "2026-12-28 21:00:00+05:30",
-    "COPPER": "2026-12-28 21:00:00+05:30"
+    "NIFTY": "2027-01-01 12:10:00+05:30"
   },
-  "last_bear_idx": {
-    "FINNIFTY": 33,
-    "SILVER": 44,
-    "NATURALGAS": 47,
-    "COPPER": 45,
-    "CRUDEOIL": 46,
-    "GOLD": 47
-  },
+  "last_bear_idx": {},
   "last_bull_idx": {
-    "BANKNIFTY": 71,
-    "NIFTY": 71,
-    "COPPER": 37,
-    "MIDCPNIFTY": 74,
-    "SILVER": 46,
-    "CRUDEOIL": 31,
-    "GOLD": 46
-  }
+    "NIFTY": 34
+  },
+  "armed_side": {
+    "NIFTY": "CE"
+  },
+  "armed_time": {
+    "NIFTY": "12:12:33"
+  },
+  "open_pcr_by_date": {
+    "2027-01-01_NIFTY": 0.9454085704254551
+  },
+  "day_open_spot_by_date": {
+    "2027-01-01_NIFTY": 25299.9
+  },
+  "regime_state": {
+    "NIFTY": "BEARISH_REGIME"
+  },
+  "regime_candidate": {},
+  "regime_streak": {
+    "NIFTY": 0
+  },
+  "regime_locked_until": {
+    "NIFTY": 1798787554.4930987
+  },
+  "day_realized_pnl": 0.0,
+  "day_trades_count": 0,
+  "day_wins_count": 0
 }
