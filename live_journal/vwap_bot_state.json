@@ -2,7 +2,7 @@
   "last_date_str": "2027-01-01",
   "active_positions": {},
   "last_eval_bar_ts": {
-    "NIFTY": "2027-01-01 12:10:00+05:30"
+    "NIFTY": "2027-01-01 12:25:00+05:30"
   },
   "last_bear_idx": {},
   "last_bull_idx": {
@@ -23,7 +23,9 @@
   "regime_state": {
     "NIFTY": "BEARISH_REGIME"
   },
-  "regime_candidate": {},
+  "regime_candidate": {
+    "NIFTY": "BEARISH_REGIME"
+  },
   "regime_streak": {
     "NIFTY": 0
   },
