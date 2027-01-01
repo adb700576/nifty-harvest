@@ -75,16 +75,6 @@ def _extract_quote_ltp(q: dict) -> float:
     return _sf(ohlc.get("close") or ohlc.get("open"), 0.0)
 
 
-def _extract_quote_oi(q: dict) -> float:
-    if not isinstance(q, dict):
-        return 0.0
-    for k in ("oi", "open_interest"):
-        v = _sf(q.get(k), -1.0)
-        if v >= 0:
-            return v
-    return 0.0
-
-
 def build_5m_vwap_features(df_1m: pd.DataFrame, ws_fut_ltp: float = 0.0, now_ist: datetime = None) -> pd.DataFrame:
     if df_1m is None or df_1m.empty:
         return pd.DataFrame()
@@ -191,6 +181,8 @@ class VwapBotEngine:
         self.armed_time = {}
         self.last_bull_xover_time = {}
         self.last_bear_xover_time = {}
+        self.last_xover_side = {}
+        self.last_xover_time = {}
         self.pe_reclaim_streak = {}
         self.ce_reclaim_streak = {}
         self.last_tg_telemetry_bar = {}
@@ -230,6 +222,8 @@ class VwapBotEngine:
                 self.armed_time = st.get("armed_time", {}) or {}
                 self.last_bull_xover_time = st.get("last_bull_xover_time", {}) or {}
                 self.last_bear_xover_time = st.get("last_bear_xover_time", {}) or {}
+                self.last_xover_side = st.get("last_xover_side", {}) or {}
+                self.last_xover_time = st.get("last_xover_time", {}) or {}
                 self.pe_reclaim_streak = st.get("pe_reclaim_streak", {}) or {}
                 self.ce_reclaim_streak = st.get("ce_reclaim_streak", {}) or {}
                 self.pcr_history = st.get("pcr_history", []) or []
@@ -258,6 +252,8 @@ class VwapBotEngine:
                     "armed_time": self.armed_time,
                     "last_bull_xover_time": self.last_bull_xover_time,
                     "last_bear_xover_time": self.last_bear_xover_time,
+                    "last_xover_side": self.last_xover_side,
+                    "last_xover_time": self.last_xover_time,
                     "pe_reclaim_streak": self.pe_reclaim_streak,
                     "ce_reclaim_streak": self.ce_reclaim_streak,
                     "pcr_history": self.pcr_history[-120:],
@@ -295,6 +291,10 @@ class VwapBotEngine:
                 self.regime_state = "BULLISH_REGIME"
             elif cum_pcr <= 0.95 and pcr_delta <= 0.0:
                 self.regime_state = "BEARISH_REGIME"
+        elif self.regime_state == "BEARISH_REGIME" and cum_pcr >= 1.05 and pcr_delta >= 0.01:
+            self.regime_state = "NEUTRAL"
+        elif self.regime_state == "BULLISH_REGIME" and cum_pcr <= 0.95 and pcr_delta <= -0.01:
+            self.regime_state = "NEUTRAL"
 
         sentiment = "BULLISH" if cum_pcr >= 1.02 else ("BEARISH" if cum_pcr <= 0.98 else "NEUTRAL")
         tag = f"PCR10={cum_pcr:.2f} (Δ{pcr_delta:+.3f}) | {self.regime_state}"
@@ -337,7 +337,7 @@ class VwapBotEngine:
     ):
         armed = self.armed_side.get("NIFTY") or "NONE"
         arm_t = self.armed_time.get("NIFTY") or "-"
-        xover_t = (
+        xover_t = self.last_xover_time.get("NIFTY") or (
             self.last_bull_xover_time.get("NIFTY") if armed == "CE"
             else (self.last_bear_xover_time.get("NIFTY") if armed == "PE" else "-")
         ) or "-"
@@ -356,7 +356,7 @@ class VwapBotEngine:
             _safe_notify(notify_fn, msg, silent=False)
             return
 
-        fp = f"{armed}|{arm_t}|{status_txt}|{pcr_info.get('sentiment')}|{round(float(closed_row['close']), 1)}"
+        fp = f"{armed}|{arm_t}|{xover_t}|{status_txt}|{pcr_info.get('sentiment')}|{round(float(closed_row['close']), 1)}"
         now_ts = time.time()
         if fp == self.last_telemetry_fingerprint and (now_ts - self.last_tg_telemetry_ts) < TG_TELEMETRY_COOLDOWN_SEC:
             return
@@ -420,12 +420,33 @@ class VwapBotEngine:
             self.armed_side[sym] = "PE"
             self.armed_time[sym] = ts_str
             self.last_bear_xover_time[sym] = ts_str
+        for i in range(1, len(sub)):
+            prev_r = sub.iloc[i - 1]
+            cur_r = sub.iloc[i]
+            p_close, p_vwap = float(prev_r["close"]), float(prev_r["vwap"])
+            c_close, c_vwap = float(cur_r["close"]), float(cur_r["vwap"])
+            c_ts = pd.Timestamp(cur_r["timestamp"]).strftime("%H:%M:%S")
+            if p_close <= p_vwap and c_close > c_vwap:
+                self.last_xover_side[sym] = "CE"
+                self.last_xover_time[sym] = c_ts
+            elif p_close >= p_vwap and c_close < c_vwap:
+                self.last_xover_side[sym] = "PE"
+                self.last_xover_time[sym] = c_ts
         log.info(f"[ARM SEEDED 09:15+] {sym} {self.armed_side.get(sym) or 'NONE'}")
 
     def _update_arm_without_prev_touch(self, sym: str, closed_row):
         close_px = float(closed_row["close"])
         vwap_px = float(closed_row["vwap"])
+        prev_close = _sf(closed_row.get("prev_close"), close_px)
+        prev_vwap = _sf(closed_row.get("prev_vwap"), vwap_px)
         ts_str = pd.Timestamp(closed_row["timestamp"]).strftime("%H:%M:%S")
+
+        if prev_close <= prev_vwap and close_px > vwap_px:
+            self.last_xover_side[sym] = "CE"
+            self.last_xover_time[sym] = ts_str
+        elif prev_close >= prev_vwap and close_px < vwap_px:
+            self.last_xover_side[sym] = "PE"
+            self.last_xover_time[sym] = ts_str
 
         armed = self.armed_side.get(sym)
         if armed == "PE" and close_px > vwap_px:
