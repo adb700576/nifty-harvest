@@ -1,7 +1,9 @@
 # ==============================================================================
 # FILE: vwap_bot.py
-# Standalone NIFTY-Only 5m VWAP Bot Engine (ATM +/-10 PCR Interlock + Buffer)
-# Logic     : VWAP Cross -> Arm -> Pullback + Reject -> PCR Interlock -> Break
+# Standalone NIFTY-Only 5m VWAP Bot Engine (Exact Crossover Time + PCR Interlock)
+# Logic     : True VWAP Cross -> Arm (exact bar HH:MM:SS) -> Pullback + Reject
+# Replay    : Re-verifies & seeds CE/PE arm from 09:15+ 5m history (clears stale)
+# Sentiment : Regime-locked + hysteresis (no minute-to-minute BULL/BEAR flip)
 # Exits     : 1:1 Trail to BE+Brok + 15:10 SL Tighten + 1:2 R:R + 15:15 EOD Flat
 # ==============================================================================
 import json
@@ -72,10 +74,13 @@ class VwapBotEngine:
         self.last_eval_bar_ts = {}
         self.last_bear_idx = {}
         self.last_bull_idx = {}
+        self.last_bull_xover_time = {}
+        self.last_bear_xover_time = {}
         self.armed_side = {}
         self.armed_time = {}
         self.open_pcr_by_date = {}
         self.day_open_spot_by_date = {}
+        self._seeded_date = ""
 
         self.regime_state = {}
         self.regime_candidate = {}
@@ -101,6 +106,8 @@ class VwapBotEngine:
                 "last_eval_bar_ts": self.last_eval_bar_ts,
                 "last_bear_idx": self.last_bear_idx,
                 "last_bull_idx": self.last_bull_idx,
+                "last_bull_xover_time": self.last_bull_xover_time,
+                "last_bear_xover_time": self.last_bear_xover_time,
                 "armed_side": self.armed_side,
                 "armed_time": self.armed_time,
                 "open_pcr_by_date": self.open_pcr_by_date,
@@ -131,6 +138,8 @@ class VwapBotEngine:
             self.last_eval_bar_ts = data.get("last_eval_bar_ts", {}) or {}
             self.last_bear_idx = data.get("last_bear_idx", {}) or {}
             self.last_bull_idx = data.get("last_bull_idx", {}) or {}
+            self.last_bull_xover_time = data.get("last_bull_xover_time", {}) or {}
+            self.last_bear_xover_time = data.get("last_bear_xover_time", {}) or {}
             self.armed_side = data.get("armed_side", {}) or {}
             self.armed_time = data.get("armed_time", {}) or {}
             self.open_pcr_by_date = data.get("open_pcr_by_date", {}) or {}
@@ -150,9 +159,12 @@ class VwapBotEngine:
         d_str = now_ist.strftime("%Y-%m-%d")
         if d_str != self.last_date_str:
             self.last_date_str = d_str
+            self._seeded_date = ""
             self.last_eval_bar_ts.clear()
             self.last_bear_idx.clear()
             self.last_bull_idx.clear()
+            self.last_bull_xover_time.clear()
+            self.last_bear_xover_time.clear()
             self.armed_side.clear()
             self.armed_time.clear()
             self.regime_state.clear()
@@ -206,28 +218,44 @@ class VwapBotEngine:
         return {"instrument_key": ik, "strike": int(atm_strike), "opt_type": opt_type, "qty": int(lot_qty), "ltp": round(px, 2)}
 
     def _seed_arms_from_history(self, sym: str, date_str: str, b_tf: pd.DataFrame):
+        """09:15+ closed bars मधून शेवटचा खरा VWAP crossover व त्याची अचूक वेळ (HH:MM:SS) reconstruct करा."""
         if b_tf is None or len(b_tf) < 3:
             return
         closed_df = b_tf.iloc[:-1]
         found_side = found_ts = None
         found_idx = -1
+        last_bull_i = last_bear_i = -1
+        last_bull_t = last_bear_t = ""
+
         for i in range(len(closed_df)):
             r = closed_df.iloc[i]
             if not str(r["timestamp"]).startswith(date_str):
                 continue
+            t_str = pd.to_datetime(r["timestamp"]).strftime("%H:%M:%S")
             if bool(r.get("strong_bull_cross", False)):
                 found_side, found_idx, found_ts = "CE", i, r["timestamp"]
+                last_bull_i, last_bull_t = i, t_str
             elif bool(r.get("strong_bear_cross", False)):
                 found_side, found_idx, found_ts = "PE", i, r["timestamp"]
+                last_bear_i, last_bear_t = i, t_str
+
+        if last_bull_i >= 0:
+            self.last_bull_idx[sym] = last_bull_i
+            self.last_bull_xover_time[sym] = last_bull_t
+        if last_bear_i >= 0:
+            self.last_bear_idx[sym] = last_bear_i
+            self.last_bear_xover_time[sym] = last_bear_t
+
         if found_side is not None and ((len(closed_df) - 1) - found_idx) <= ARM_LOOKBACK_BARS:
             self.armed_side[sym] = found_side
             self.armed_time[sym] = pd.to_datetime(found_ts).strftime("%H:%M:%S")
-            if found_side == "CE":
-                self.last_bull_idx[sym] = found_idx
-            else:
-                self.last_bear_idx[sym] = found_idx
             self._save_state()
-            log.info(f"[ARM SEEDED 09:15+] {sym} {found_side} @ {self.armed_time[sym]}")
+            log.info(f"[ARM SEEDED 09:15+] {sym} {found_side} | Exact XOver @ {self.armed_time[sym]}")
+        else:
+            self.armed_side[sym] = None
+            self.armed_time[sym] = None
+            self._save_state()
+            log.info(f"[ARM SEEDED 09:15+] {sym} NONE (no crossover within {ARM_LOOKBACK_BARS} bars)")
 
     def _update_locked_regime(self, sym: str, spot_now: float, vwap_val: float, atr_val: float, cum_pcr: float, pcr_delta: float) -> str:
         now_ts = time.time()
@@ -276,7 +304,8 @@ class VwapBotEngine:
         atm_strike = int(round(spot_now / step) * step) if step > 0 else 0
         band_pts = PCR_BAND_STRIKES * step
 
-        ce_oi = pe_oi = rows_used = 0
+        ce_oi = pe_oi = 0.0
+        rows_used = 0
         for row in (chain or []):
             strike = int(round(float(row.get("strike_price", 0) or 0)))
             if atm_strike > 0 and abs(strike - atm_strike) > band_pts:
@@ -328,12 +357,16 @@ class VwapBotEngine:
         self.last_tg_telemetry_ts = now_ts
         armed = self.armed_side.get("NIFTY") or "NONE"
         arm_t = self.armed_time.get("NIFTY") or "-"
+        xover_t = (
+            self.last_bull_xover_time.get("NIFTY") if armed == "CE"
+            else (self.last_bear_xover_time.get("NIFTY") if armed == "PE" else "-")
+        ) or "-"
         msg = (
             f"📡 <b>NIFTY 5m VWAP TELEMETRY</b> | <code>{now_ist.strftime('%H:%M:%S')} IST</code>\n"
             f"• Close: <code>{float(closed_row['close']):.2f}</code> | VWAP: <code>{float(closed_row['vwap']):.2f}</code>\n"
             f"• ATR: <code>{float(closed_row['atr']):.2f}</code> (EXP={bool(closed_row['atr_expanding'])}, {float(closed_row['atr_ratio']):.2f}x)\n"
             f"• {pcr_info['tag']} | OI Δ: <code>{float(closed_row['oi_chg']):+.0f}</code>\n"
-            f"• Arm: <code>{armed}</code> @ <code>{arm_t}</code> | Status: <code>{status_txt}</code>"
+            f"• Arm: <code>{armed}</code> @ <code>{arm_t}</code> (XOver: <code>{xover_t}</code>) | Status: <code>{status_txt}</code>"
         )
         try:
             notify_fn(msg, silent=True)
@@ -546,7 +579,9 @@ class VwapBotEngine:
                 bar_ts = str(closed_row["timestamp"])
                 bar_hhmmss = pd.to_datetime(closed_row["timestamp"]).strftime("%H:%M:%S")
 
-                if not self.armed_side.get(sym) or not self.armed_time.get(sym):
+                # Always verify/seed from 09:15+ history once per day (prevents stale 12:12 arm carry-over)
+                if self._seeded_date != date_str:
+                    self._seeded_date = date_str
                     self._seed_arms_from_history(sym, date_str, b_tf)
 
                 armed_now = self.armed_side.get(sym)
@@ -563,10 +598,12 @@ class VwapBotEngine:
                     self.last_eval_bar_ts[sym] = bar_ts
                     if bool(closed_row["strong_bull_cross"]):
                         self.last_bull_idx[sym] = closed_idx
+                        self.last_bull_xover_time[sym] = bar_hhmmss
                         self.armed_side[sym] = "CE"
                         self.armed_time[sym] = bar_hhmmss
                     if bool(closed_row["strong_bear_cross"]):
                         self.last_bear_idx[sym] = closed_idx
+                        self.last_bear_xover_time[sym] = bar_hhmmss
                         self.armed_side[sym] = "PE"
                         self.armed_time[sym] = bar_hhmmss
                     self._save_state()
@@ -596,7 +633,6 @@ class VwapBotEngine:
                         prev_low = float(prev_row["low"])
                         buf_pts = max(float(cfg.get("tick_size") or 0.05), REJECTION_BUFFER_ATR * atr_val)
 
-                        # Pullback + rejection + break above/below rejection candle + buffer
                         bull_reject_ok = (low_val <= vwap_val + PULLBACK_ATR * atr_val) and (close_val > vwap_val) and (close_val > open_val)
                         bear_reject_ok = (high_val >= vwap_val - PULLBACK_ATR * atr_val) and (close_val < vwap_val) and (close_val < open_val)
                         bull_break_ok = close_val > (prev_high + buf_pts)
