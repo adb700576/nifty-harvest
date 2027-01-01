@@ -13,7 +13,7 @@ log = logging.getLogger("VWAP_ONLY_ENGINE")
 VWAP_BOT_STATE_FILE = "live_journal/vwap_bot_state.json"
 
 VWAP_ENTRY_START = "09:20"
-VWAP_ENTRY_CUTOFF = "14:45"
+VWAP_ENTRY_CUTOFF = "15:10"   # 14:45 -> 15:10 (late-entry window extended)
 VWAP_SL_TIGHTEN_TIME = "15:10"
 VWAP_EXIT_TIME = "15:15"
 
