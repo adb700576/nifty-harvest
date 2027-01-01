@@ -16,6 +16,7 @@ VWAP_ENTRY_START = "09:20"
 VWAP_ENTRY_CUTOFF = "14:45"
 VWAP_SL_TIGHTEN_TIME = "15:10"
 VWAP_EXIT_TIME = "15:15"
+VWAP_POST_CLOSE_SKIP_TIME = "15:20"
 
 VWAP_PULLBACK_ATR = 0.45
 REJECTION_BUFFER_ATR = 0.05
@@ -459,9 +460,14 @@ class VwapBotEngine:
             elif p_close >= p_vwap and c_close < c_vwap:
                 self.last_xover_side[sym] = "PE"
                 self.last_xover_time[sym] = c_ts
+        self.save_state()
         log.info(f"[ARM SEEDED 09:15+] {sym} {self.armed_side.get(sym) or 'NONE'}")
 
     def _update_arm_without_prev_touch(self, sym: str, closed_row):
+        prev_armed = self.armed_side.get(sym)
+        prev_arm_t = self.armed_time.get(sym)
+        prev_xover_t = self.last_xover_time.get(sym)
+
         close_px = float(closed_row["close"])
         vwap_px = float(closed_row["vwap"])
         prev_close = _sf(closed_row.get("prev_close"), close_px)
@@ -507,6 +513,13 @@ class VwapBotEngine:
                 self.armed_time[sym] = ts_str
                 self.pe_reclaim_streak[sym] = 0
 
+        if (
+            self.armed_side.get(sym) != prev_armed
+            or self.armed_time.get(sym) != prev_arm_t
+            or self.last_xover_time.get(sym) != prev_xover_t
+        ):
+            self.save_state()
+
     def run_cycle(
         self,
         now_ist: datetime,
@@ -537,6 +550,11 @@ class VwapBotEngine:
             self.regime_lock_date = today_str
             self.telemetry_msg_id = None
             self.save_state()
+
+        hhmm = now_ist.strftime("%H:%M")
+        if (not self.active_positions) and hhmm > VWAP_POST_CLOSE_SKIP_TIME:
+            self.last_status_summary = "POST_CLOSE_IDLE"
+            return
 
         sym = "NIFTY"
         cfg = indices_cfg.get(sym) or {}
@@ -589,7 +607,6 @@ class VwapBotEngine:
             register_closed_trade_fn=register_closed_trade_fn,
         )
 
-        hhmm = now_ist.strftime("%H:%M")
         now_m = _hhmm_to_min(hhmm)
         in_window = _hhmm_to_min(VWAP_ENTRY_START) <= now_m <= _hhmm_to_min(VWAP_ENTRY_CUTOFF)
         guards_ok = (self.daily_realized_pnl > MAX_DAILY_LOSS_INR) and (self.month_realized_pnl > MAX_MONTHLY_LOSS_INR)
