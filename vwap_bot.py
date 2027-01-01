@@ -1,364 +1,347 @@
-# ==============================================================================
-# FILE: vwap_bot.py
-# Standalone NIFTY-Only 5m VWAP Bot Engine (Pullback + Reject + Sentiment Gate)
-# Logic     : True VWAP Cross -> Arm (exact bar HH:MM:SS) -> Pullback + Reject
-# Interlock : ATM +/-10 PCR10 Delta + Regime Lock (CE blocks BEARISH, PE blocks BULLISH)
-# Exits     : 1:1 Trail to BE+Brok + 15:10 SL Tighten + 1:2 R:R + 15:15 EOD Flat
-# ==============================================================================
-import json
-import logging
 import os
+import json
 import time
-from datetime import datetime
-import numpy as np
+import logging
+import requests
 import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta, timezone
 
-log = logging.getLogger("VWAP_BOT_NIFTY")
+IST = timezone(timedelta(hours=5, minutes=30))
+log = logging.getLogger("VWAP_ONLY_ENGINE")
 
-STATE_FILE = "live_journal/vwap_bot_state.json"
+VWAP_BOT_STATE_FILE = "live_journal/vwap_bot_state.json"
 
-SWING_LOOKBACK = 5
-STRONG_BODY_ATR = 0.45
-PULLBACK_ATR = 0.45
-LOOKBACK_BREAK = 6
-ARM_LOOKBACK_BARS = 12
+VWAP_ENTRY_START = "09:20"
+VWAP_ENTRY_CUTOFF = "14:45"
+VWAP_SL_TIGHTEN_TIME = "15:10"
+VWAP_EXIT_TIME = "15:15"
 
-PCR_BAND_STRIKES = 10
+VWAP_PULLBACK_ATR = 0.45
 REJECTION_BUFFER_ATR = 0.05
+MIN_FUT_RISK_PTS = 5.0
+WIDE_SL_PTS = 45.0
+TARGET_RR_NORMAL = 2.0
+TARGET_RR_WIDE_SL = 1.5
+ATR_EXPAND_RATIO = 1.05
+ARM_LOOKBACK_BARS = 12
+RECLAIM_RESET_BARS = 2
 USE_PCR_INTERLOCK = True
+TG_TELEMETRY_COOLDOWN_SEC = 240
+MAX_DAILY_LOSS_INR = -1500.0
+MAX_MONTHLY_LOSS_INR = -3500.0
 
-DEFAULT_RR = 2.0
-WIDE_SL_RR = 1.5
-TRAIL_AT_1R = True
-EXIT_ON_VWAP_CROSS = True
-VWAP_EXIT_CONFIRM = 2
+BROKERAGE_PER_TRADE_INR = 40.0
+EST_TAXES_SLIPPAGE_INR = 110.0
+EST_ROUNDTRIP_CHARGES_INR = BROKERAGE_PER_TRADE_INR + EST_TAXES_SLIPPAGE_INR
 
-USE_OI_FILTER = False
-USE_STRICT_PCR_OI_GATE = False
-OPTION_DELTA_FB = 0.50
 
-ATR_EXP_RATIO_MIN = 1.05
-PCR_DELTA_MIN = 0.02
-TG_TELEMETRY_COOLDOWN_SEC = 300
+def _sf(v, d=0.0) -> float:
+    try:
+        return float(v) if v not in (None, "") else d
+    except Exception:
+        return d
 
-SENTIMENT_CONFIRM_BARS = 3
-SENTIMENT_LOCK_COOLDOWN_SEC = 1800
 
-CHOP_VWAP_DIST_ATR_MIN = 0.35
-CHOP_RANGE_ATR_MIN = 0.85
-ONE_WAY_DROP_PCT_MAX = -4.0
-ONE_WAY_RALLY_PCT_IDX = 0.5
+def _si(v, d=0) -> int:
+    try:
+        return int(float(v)) if v not in (None, "") else d
+    except Exception:
+        return d
 
-INDEX_ENTRY_START = "09:20"
-INDEX_ENTRY_END = "14:45"
-TIGHTEN_SL_HHMM = "15:10"
-INDEX_SQUARE_OFF = "15:15"
 
-DAILY_LOSS_GUARD_INR = -1500.0
-MONTHLY_LOSS_GUARD_INR = -3500.0
+def _hhmm_to_min(hhmm: str) -> int:
+    p = str(hhmm).split(":")
+    return int(p[0]) * 60 + int(p[1])
 
-VWAP_INDEX_CONFIGS = {
-    "NIFTY": {"enabled": True, "type": "INDEX_OPT", "tf_min": 5, "min_risk": 5.0, "wide_sl": 45.0, "step": 50},
-}
+
+def _safe_notify(notify_fn, msg: str, silent: bool = False):
+    if not notify_fn:
+        return
+    try:
+        notify_fn(msg, silent=silent)
+    except TypeError:
+        notify_fn(msg)
+
+
+def _extract_quote_ltp(q: dict) -> float:
+    if not isinstance(q, dict):
+        return 0.0
+    for k in ("last_price", "ltp", "close_price"):
+        v = _sf(q.get(k), 0.0)
+        if v > 0:
+            return v
+    ohlc = q.get("ohlc") or {}
+    return _sf(ohlc.get("close") or ohlc.get("open"), 0.0)
+
+
+def _extract_quote_oi(q: dict) -> float:
+    if not isinstance(q, dict):
+        return 0.0
+    for k in ("oi", "open_interest"):
+        v = _sf(q.get(k), -1.0)
+        if v >= 0:
+            return v
+    return 0.0
+
+
+def build_5m_vwap_features(df_1m: pd.DataFrame, ws_fut_ltp: float = 0.0, now_ist: datetime = None) -> pd.DataFrame:
+    if df_1m is None or df_1m.empty:
+        return pd.DataFrame()
+    d = df_1m.copy()
+    d["timestamp"] = pd.to_datetime(d["timestamp"])
+    if getattr(d["timestamp"].dt, "tz", None) is not None:
+        d["timestamp"] = d["timestamp"].dt.tz_convert(IST).dt.tz_localize(None)
+    d = d.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
+
+    d = d[d["timestamp"].dt.strftime("%H:%M") >= "09:15"].copy()
+    if d.empty:
+        return pd.DataFrame()
+
+    if ws_fut_ltp > 0 and now_ist is not None:
+        cur_bucket = now_ist.replace(tzinfo=None).replace(second=0, microsecond=0)
+        last_ts = d["timestamp"].iloc[-1]
+        if cur_bucket > last_ts:
+            d = pd.concat([
+                d,
+                pd.DataFrame([{
+                    "timestamp": cur_bucket,
+                    "open": ws_fut_ltp,
+                    "high": ws_fut_ltp,
+                    "low": ws_fut_ltp,
+                    "close": ws_fut_ltp,
+                    "volume": 0.0,
+                    "oi": d["oi"].iloc[-1],
+                }])
+            ], ignore_index=True)
+        else:
+            idx = d.index[-1]
+            d.loc[idx, "close"] = ws_fut_ltp
+            d.loc[idx, "high"] = max(_sf(d.loc[idx, "high"]), ws_fut_ltp)
+            d.loc[idx, "low"] = min(_sf(d.loc[idx, "low"]) or ws_fut_ltp, ws_fut_ltp)
+
+    d = d.set_index("timestamp")
+    agg = d.resample("5min", label="left", closed="left").agg({
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last",
+        "volume": "sum",
+        "oi": "last",
+    }).dropna(subset=["open", "high", "low", "close"]).reset_index()
+
+    if agg.empty:
+        return pd.DataFrame()
+
+    agg["trade_date"] = agg["timestamp"].dt.strftime("%Y-%m-%d")
+    tp = (agg["high"] + agg["low"] + agg["close"]) / 3.0
+    vol = agg["volume"].clip(lower=0.0)
+    pv = tp * vol
+    cum_pv = pv.groupby(agg["trade_date"]).cumsum()
+    cum_vol = vol.groupby(agg["trade_date"]).cumsum()
+    agg["vwap"] = np.where(cum_vol > 0, cum_pv / cum_vol, agg["close"])
+
+    prev_close = agg["close"].shift(1).fillna(agg["close"])
+    tr = pd.concat([
+        agg["high"] - agg["low"],
+        (agg["high"] - prev_close).abs(),
+        (agg["low"] - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    agg["atr"] = tr.rolling(14, min_periods=1).mean()
+    agg["atr_prev"] = agg["atr"].shift(1).bfill()
+    agg["atr_med"] = agg["atr"].rolling(20, min_periods=1).median().clip(lower=1.0)
+    agg["atr_ratio"] = agg["atr"] / agg["atr_med"]
+    agg["atr_expanding"] = (agg["atr"] > agg["atr_prev"]) & (agg["atr_ratio"] >= ATR_EXPAND_RATIO)
+
+    agg["prev_high"] = agg["high"].shift(1).bfill()
+    agg["prev_low"] = agg["low"].shift(1).bfill()
+    agg["prev_close"] = agg["close"].shift(1).bfill()
+    agg["prev_vwap"] = agg["vwap"].shift(1).bfill()
+
+    agg["swing_high_5"] = agg["high"].rolling(5, min_periods=1).max()
+    agg["swing_low_5"] = agg["low"].rolling(5, min_periods=1).min()
+    agg["range_5"] = agg["swing_high_5"] - agg["swing_low_5"]
+    agg["range_med_20"] = agg["range_5"].rolling(20, min_periods=1).median().clip(lower=1.0)
+    agg["chop_ok"] = agg["range_5"] >= 0.75 * agg["range_med_20"]
+
+    agg["move_6"] = (agg["close"] - agg["close"].shift(6).bfill()).abs()
+    agg["path_6"] = agg["close"].diff().abs().rolling(6, min_periods=1).sum().clip(lower=1.0)
+    agg["one_way_ok"] = (agg["move_6"] / agg["path_6"]) >= 0.25
+
+    agg["oi_chg"] = agg["oi"].diff().fillna(0.0)
+    agg["hhmm"] = agg["timestamp"].dt.strftime("%H:%M")
+    return agg
 
 
 class VwapBotEngine:
     def __init__(self, paper_mode: bool = True, sandbox_mode: bool = False, dashboard_router=None):
         self.paper_mode = bool(paper_mode)
         self.sandbox_mode = bool(sandbox_mode)
-        self.tg_ai_chat = None
         self.dashboard_router = dashboard_router
 
+        self.state_date = datetime.now(IST).strftime("%Y-%m-%d")
         self.active_positions = {}
+        self.traded_signals_today = []
+        self.daily_realized_pnl = 0.0
+        self.month_realized_pnl = 0.0
+        self.daily_trades_count = 0
         self.last_eval_bar_ts = {}
-        self.last_bear_idx = {}
-        self.last_bull_idx = {}
-        self.last_bull_xover_time = {}
-        self.last_bear_xover_time = {}
+        self.last_signal_bar_ts = {}
         self.armed_side = {}
         self.armed_time = {}
-        self.open_pcr_by_date = {}
-        self.day_open_spot_by_date = {}
-        self._seeded_date = ""
-
-        self.regime_state = {}
-        self.regime_candidate = {}
-        self.regime_streak = {}
-        self.regime_locked_until = {}
-        self.latest_pcr_info = {"tag": "PCR10=N/A | RANGE_REGIME", "sentiment": "RANGE_REGIME"}
-
-        self.last_tg_telemetry_ts = 0.0
+        self.last_bull_xover_time = {}
+        self.last_bear_xover_time = {}
+        self.pe_reclaim_streak = {}
+        self.ce_reclaim_streak = {}
         self.last_tg_telemetry_bar = {}
-        self.last_date_str = ""
-        self.day_realized_pnl = 0.0
-        self.month_realized_pnl = 0.0
-        self.day_trades_count = 0
-        self.day_wins_count = 0
-        self._load_state()
+        self.last_tg_telemetry_ts = 0.0
+        self.telemetry_msg_id = None
+        self.last_telemetry_fingerprint = ""
+        self.pcr_history = []
+        self.regime_state = "NEUTRAL"
+        self.regime_lock_date = ""
+        self.last_telemetry = {}
+        self.last_status_summary = "IDLE"
+        self.last_error = ""
+        self.pending_permission = None
+        self.tg_offset = 0
+        self.tg_bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        self.tg_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+        self.active_tg_chat = self.tg_chat_id
+        self.load_state()
 
-    def _save_state(self):
-        try:
-            os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-            payload = {
-                "last_date_str": self.last_date_str,
-                "active_positions": self.active_positions,
-                "last_eval_bar_ts": self.last_eval_bar_ts,
-                "last_bear_idx": self.last_bear_idx,
-                "last_bull_idx": self.last_bull_idx,
-                "last_bull_xover_time": self.last_bull_xover_time,
-                "last_bear_xover_time": self.last_bear_xover_time,
-                "armed_side": self.armed_side,
-                "armed_time": self.armed_time,
-                "open_pcr_by_date": self.open_pcr_by_date,
-                "day_open_spot_by_date": self.day_open_spot_by_date,
-                "regime_state": self.regime_state,
-                "regime_candidate": self.regime_candidate,
-                "regime_streak": self.regime_streak,
-                "regime_locked_until": self.regime_locked_until,
-                "day_realized_pnl": self.day_realized_pnl,
-                "day_trades_count": self.day_trades_count,
-                "day_wins_count": self.day_wins_count,
-            }
-            tmp = STATE_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            os.replace(tmp, STATE_FILE)
-        except Exception as e:
-            log.warning(f"[VWAP BOT STATE] Save warning: {e}")
-
-    def _load_state(self):
-        if not os.path.isfile(STATE_FILE):
+    def load_state(self):
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        if not os.path.isfile(VWAP_BOT_STATE_FILE):
+            self.state_date = today_str
             return
         try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f) or {}
-            self.last_date_str = str(data.get("last_date_str", ""))
-            self.active_positions = data.get("active_positions", {}) or {}
-            self.last_eval_bar_ts = data.get("last_eval_bar_ts", {}) or {}
-            self.last_bear_idx = data.get("last_bear_idx", {}) or {}
-            self.last_bull_idx = data.get("last_bull_idx", {}) or {}
-            self.last_bull_xover_time = data.get("last_bull_xover_time", {}) or {}
-            self.last_bear_xover_time = data.get("last_bear_xover_time", {}) or {}
-            self.armed_side = data.get("armed_side", {}) or {}
-            self.armed_time = data.get("armed_time", {}) or {}
-            self.open_pcr_by_date = data.get("open_pcr_by_date", {}) or {}
-            self.day_open_spot_by_date = data.get("day_open_spot_by_date", {}) or {}
-            self.regime_state = data.get("regime_state", {}) or {}
-            self.regime_candidate = data.get("regime_candidate", {}) or {}
-            self.regime_streak = data.get("regime_streak", {}) or {}
-            self.regime_locked_until = data.get("regime_locked_until", {}) or {}
-            self.day_realized_pnl = float(data.get("day_realized_pnl", 0.0) or 0.0)
-            self.day_trades_count = int(data.get("day_trades_count", 0) or 0)
-            self.day_wins_count = int(data.get("day_wins_count", 0) or 0)
-            log.info(f"[VWAP BOT STATE LOADED] NIFTY Active: {len(self.active_positions)} | Date: {self.last_date_str}")
+            with open(VWAP_BOT_STATE_FILE, "r", encoding="utf-8") as f:
+                st = json.load(f)
+            if st.get("date") == today_str:
+                self.state_date = today_str
+                self.active_positions = st.get("active_positions", {}) or {}
+                self.traded_signals_today = st.get("traded_signals_today", []) or []
+                self.daily_realized_pnl = _sf(st.get("daily_realized_pnl"), 0.0)
+                self.daily_trades_count = _si(st.get("daily_trades_count"), 0)
+                self.last_eval_bar_ts = st.get("last_eval_bar_ts", {}) or {}
+                self.last_signal_bar_ts = st.get("last_signal_bar_ts", {}) or {}
+                self.armed_side = st.get("armed_side", {}) or {}
+                self.armed_time = st.get("armed_time", {}) or {}
+                self.last_bull_xover_time = st.get("last_bull_xover_time", {}) or {}
+                self.last_bear_xover_time = st.get("last_bear_xover_time", {}) or {}
+                self.pe_reclaim_streak = st.get("pe_reclaim_streak", {}) or {}
+                self.ce_reclaim_streak = st.get("ce_reclaim_streak", {}) or {}
+                self.pcr_history = st.get("pcr_history", []) or []
+                self.regime_state = st.get("regime_state", "NEUTRAL") or "NEUTRAL"
+                self.regime_lock_date = st.get("regime_lock_date", "") or ""
+                self.telemetry_msg_id = st.get("telemetry_msg_id")
+            else:
+                self.state_date = today_str
+            log.info(f"[VWAP BOT STATE LOADED] NIFTY Active: {len(self.active_positions)} | Date: {today_str}")
         except Exception as e:
-            log.warning(f"[VWAP BOT STATE] Load warning: {e}")
+            log.warning(f"[VWAP BOT] State load warning: {e}")
 
-    def _reset_if_new_day(self, now_ist: datetime):
-        d_str = now_ist.strftime("%Y-%m-%d")
-        if d_str != self.last_date_str:
-            self.last_date_str = d_str
-            self._seeded_date = ""
-            self.last_eval_bar_ts.clear()
-            self.last_bear_idx.clear()
-            self.last_bull_idx.clear()
-            self.last_bull_xover_time.clear()
-            self.last_bear_xover_time.clear()
-            self.armed_side.clear()
-            self.armed_time.clear()
-            self.regime_state.clear()
-            self.regime_candidate.clear()
-            self.regime_streak.clear()
-            self.regime_locked_until.clear()
-            self.day_realized_pnl = 0.0
-            self.day_trades_count = 0
-            self.day_wins_count = 0
-            self._save_state()
+    def save_state(self):
+        try:
+            os.makedirs(os.path.dirname(VWAP_BOT_STATE_FILE), exist_ok=True)
+            with open(VWAP_BOT_STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump({
+                    "date": self.state_date,
+                    "active_positions": self.active_positions,
+                    "traded_signals_today": self.traded_signals_today,
+                    "daily_realized_pnl": self.daily_realized_pnl,
+                    "daily_trades_count": self.daily_trades_count,
+                    "last_eval_bar_ts": self.last_eval_bar_ts,
+                    "last_signal_bar_ts": self.last_signal_bar_ts,
+                    "armed_side": self.armed_side,
+                    "armed_time": self.armed_time,
+                    "last_bull_xover_time": self.last_bull_xover_time,
+                    "last_bear_xover_time": self.last_bear_xover_time,
+                    "pe_reclaim_streak": self.pe_reclaim_streak,
+                    "ce_reclaim_streak": self.ce_reclaim_streak,
+                    "pcr_history": self.pcr_history[-120:],
+                    "regime_state": self.regime_state,
+                    "regime_lock_date": self.regime_lock_date,
+                    "telemetry_msg_id": self.telemetry_msg_id,
+                }, f, indent=2)
+        except Exception as e:
+            log.warning(f"[VWAP BOT] State save warning: {e}")
 
-    @staticmethod
-    def _resample_tf(df_1m: pd.DataFrame, tf_min: int, end_time: str = "15:30") -> pd.DataFrame:
-        if df_1m is None or df_1m.empty:
-            return pd.DataFrame()
-        df = df_1m.copy()
-        df["timestamp"] = pd.to_datetime(df["timestamp"])
-        res = (
-            df.set_index("timestamp", drop=True)
-            .between_time("09:00", end_time)
-            .resample(f"{int(tf_min)}min", origin="start_day", closed="left", label="left")
-            .agg(
-                open=("open", "first"),
-                high=("high", "max"),
-                low=("low", "min"),
-                close=("close", "last"),
-                volume=("volume", "sum"),
-                oi=("oi", "last"),
-            )
-            .dropna()
-        )
-        out = res.reset_index(drop=True)
-        out["timestamp"] = pd.to_datetime(res.index)
-        out["hhmm"] = out["timestamp"].dt.strftime("%H:%M")
-        return out
+    def _compute_pcr10_sentiment(self, chain_data: list, spot_price: float, step: int = 50, now_ist: datetime = None) -> dict:
+        if not chain_data or spot_price <= 0:
+            return {"cum_pcr": 1.0, "pcr_delta": 0.0, "sentiment": "NEUTRAL", "tag": "PCR10=N/A"}
+        atm = round(spot_price / step) * step
+        ce_oi = 0.0
+        pe_oi = 0.0
+        for row in chain_data:
+            strike = _sf(row.get("strike_price"), 0.0)
+            if abs(strike - atm) <= step * 10:
+                ce_oi += _sf((row.get("call_options") or {}).get("market_data", {}).get("oi"), 0.0)
+                pe_oi += _sf((row.get("put_options") or {}).get("market_data", {}).get("oi"), 0.0)
+        cum_pcr = round(pe_oi / max(ce_oi, 1.0), 4) if (ce_oi + pe_oi) > 0 else 1.0
+        prev_pcr = _sf(self.pcr_history[-1]["pcr"], cum_pcr) if self.pcr_history else cum_pcr
+        pcr_delta = round(cum_pcr - prev_pcr, 4)
+        self.pcr_history.append({"ts": (now_ist or datetime.now(IST)).strftime("%H:%M:%S"), "pcr": cum_pcr})
+        self.pcr_history = self.pcr_history[-120:]
 
-    @staticmethod
-    def _find_atm_option(chain: list, atm_strike: int, opt_type: str, lot_qty: int) -> dict:
-        field = "call_options" if opt_type == "CE" else "put_options"
-        row = next((r for r in (chain or []) if int(round(float(r.get("strike_price", 0)))) == int(atm_strike)), None)
-        if not row:
-            return {}
-        opt = row.get(field) or {}
-        ik = opt.get("instrument_key")
-        if not ik:
-            return {}
-        mkt = opt.get("market_data") or {}
-        px = float(mkt.get("ask_price") or mkt.get("ltp") or mkt.get("close_price") or 0.0)
-        if px <= 0:
-            return {}
-        return {"instrument_key": ik, "strike": int(atm_strike), "opt_type": opt_type, "qty": int(lot_qty), "ltp": round(px, 2)}
+        today_str = (now_ist or datetime.now(IST)).strftime("%Y-%m-%d")
+        if self.regime_lock_date != today_str:
+            self.regime_lock_date = today_str
+            self.regime_state = "NEUTRAL"
 
-    def _seed_arms_from_history(self, sym: str, date_str: str, b_tf: pd.DataFrame):
-        if b_tf is None or len(b_tf) < 3:
-            return
-        closed_df = b_tf.iloc[:-1]
-        found_side = found_ts = None
-        found_idx = -1
-        last_bull_i = last_bear_i = -1
-        last_bull_t = last_bear_t = ""
+        if self.regime_state == "NEUTRAL":
+            if cum_pcr >= 1.05 and pcr_delta >= 0.0:
+                self.regime_state = "BULLISH_REGIME"
+            elif cum_pcr <= 0.95 and pcr_delta <= 0.0:
+                self.regime_state = "BEARISH_REGIME"
 
-        for i in range(len(closed_df)):
-            r = closed_df.iloc[i]
-            if not str(r["timestamp"]).startswith(date_str):
-                continue
-            t_str = pd.to_datetime(r["timestamp"]).strftime("%H:%M:%S")
-            if bool(r.get("strong_bull_cross", False)):
-                found_side, found_idx, found_ts = "CE", i, r["timestamp"]
-                last_bull_i, last_bull_t = i, t_str
-            elif bool(r.get("strong_bear_cross", False)):
-                found_side, found_idx, found_ts = "PE", i, r["timestamp"]
-                last_bear_i, last_bear_t = i, t_str
+        sentiment = "BULLISH" if cum_pcr >= 1.02 else ("BEARISH" if cum_pcr <= 0.98 else "NEUTRAL")
+        tag = f"PCR10={cum_pcr:.2f} (Δ{pcr_delta:+.3f}) | {self.regime_state}"
+        return {"cum_pcr": cum_pcr, "pcr_delta": pcr_delta, "sentiment": sentiment, "tag": tag}
 
-        if last_bull_i >= 0:
-            self.last_bull_idx[sym] = last_bull_i
-            self.last_bull_xover_time[sym] = last_bull_t
-        if last_bear_i >= 0:
-            self.last_bear_idx[sym] = last_bear_i
-            self.last_bear_xover_time[sym] = last_bear_t
+    def _pick_atm_option(self, chain_data: list, spot_price: float, side: str, step: int = 50):
+        if not chain_data or spot_price <= 0:
+            return None
+        atm = round(spot_price / step) * step
+        key_name = "call_options" if side == "CE" else "put_options"
+        best = None
+        best_diff = 1e9
+        for row in chain_data:
+            strike = _sf(row.get("strike_price"), 0.0)
+            diff = abs(strike - atm)
+            leg = row.get(key_name) or {}
+            ik = leg.get("instrument_key")
+            ltp = _sf((leg.get("market_data") or {}).get("ltp"), 0.0)
+            if ik and ltp > 0 and diff <= best_diff:
+                best_diff = diff
+                best = {
+                    "instrument_key": ik,
+                    "strike": strike,
+                    "ltp": ltp,
+                    "trading_symbol": leg.get("trading_symbol") or f"NIFTY {int(strike)} {side}",
+                }
+        return best
 
-        if found_side is not None and ((len(closed_df) - 1) - found_idx) <= ARM_LOOKBACK_BARS:
-            self.armed_side[sym] = found_side
-            self.armed_time[sym] = pd.to_datetime(found_ts).strftime("%H:%M:%S")
-            self._save_state()
-            log.info(f"[ARM SEEDED 09:15+] {sym} {found_side} | Exact XOver @ {self.armed_time[sym]}")
-        else:
-            self.armed_side[sym] = None
-            self.armed_time[sym] = None
-            self._save_state()
-            log.info(f"[ARM SEEDED 09:15+] {sym} NONE (no crossover within {ARM_LOOKBACK_BARS} bars)")
-
-    def _update_locked_regime(self, sym: str, spot_now: float, vwap_val: float, atr_val: float, cum_pcr: float, pcr_delta: float) -> str:
-        now_ts = time.time()
-        atr_safe = max(atr_val, 1e-6)
-        dist_atr = (spot_now - vwap_val) / atr_safe
-
-        if dist_atr >= 0.45 and (cum_pcr <= 0.0 or cum_pcr >= 0.85 or pcr_delta >= -0.02):
-            raw_regime = "BULLISH_REGIME"
-        elif dist_atr <= -0.45 and (cum_pcr <= 0.0 or cum_pcr <= 1.15 or pcr_delta <= 0.02):
-            raw_regime = "BEARISH_REGIME"
-        else:
-            raw_regime = "RANGE_REGIME"
-
-        current = self.regime_state.get(sym)
-        if current is None:
-            self.regime_state[sym] = raw_regime
-            self.regime_locked_until[sym] = now_ts + SENTIMENT_LOCK_COOLDOWN_SEC
-            self.regime_streak[sym] = 0
-            self._save_state()
-            return raw_regime
-
-        if raw_regime == current:
-            self.regime_candidate[sym] = current
-            self.regime_streak[sym] = 0
-            return current
-
-        if now_ts < float(self.regime_locked_until.get(sym, 0.0)):
-            return current
-
-        if self.regime_candidate.get(sym) == raw_regime:
-            self.regime_streak[sym] = int(self.regime_streak.get(sym, 0)) + 1
-        else:
-            self.regime_candidate[sym] = raw_regime
-            self.regime_streak[sym] = 1
-
-        if int(self.regime_streak.get(sym, 0)) >= SENTIMENT_CONFIRM_BARS:
-            self.regime_state[sym] = raw_regime
-            self.regime_locked_until[sym] = now_ts + SENTIMENT_LOCK_COOLDOWN_SEC
-            self.regime_streak[sym] = 0
-            self._save_state()
-            log.info(f"[REGIME LOCKED] {sym} -> {raw_regime} (30m lock)")
-
-        return self.regime_state[sym]
-
-    def _compute_pcr_telemetry(self, sym: str, date_str: str, spot_now: float, vwap_val: float, atr_val: float, chain: list, step: int = 50) -> dict:
-        atm_strike = int(round(spot_now / step) * step) if step > 0 else 0
-        band_pts = PCR_BAND_STRIKES * step
-
-        ce_oi = pe_oi = 0.0
-        rows_used = 0
-        for row in (chain or []):
-            strike = int(round(float(row.get("strike_price", 0) or 0)))
-            if atm_strike > 0 and abs(strike - atm_strike) > band_pts:
-                continue
-            cm = (row.get("call_options") or {}).get("market_data") or {}
-            pm = (row.get("put_options") or {}).get("market_data") or {}
-            ce_oi += float(cm.get("oi") or 0.0)
-            pe_oi += float(pm.get("oi") or 0.0)
-            rows_used += 1
-
-        key = f"{date_str}_{sym}"
-        if ce_oi > 0.0:
-            cum_pcr = pe_oi / ce_oi
-            if key not in self.open_pcr_by_date:
-                self.open_pcr_by_date[key] = cum_pcr
-                self.day_open_spot_by_date[key] = spot_now
-                self._save_state()
-            pcr_delta = cum_pcr - self.open_pcr_by_date[key]
-            pcr_txt = f"PCR10={cum_pcr:.2f} (Δ{pcr_delta:+.3f})"
-        else:
-            cum_pcr = 0.0
-            pcr_delta = 0.0
-            pcr_txt = "PCR10=N/A"
-
-        price_delta = spot_now - self.day_open_spot_by_date.get(key, spot_now)
-        regime = self._update_locked_regime(sym, spot_now, vwap_val, atr_val, cum_pcr, pcr_delta)
-        info = {
-            "pcr": round(cum_pcr, 3),
-            "cum_pcr": round(cum_pcr, 3),
-            "pcr_delta": round(pcr_delta, 4),
-            "price_delta": round(price_delta, 2),
-            "sentiment": regime,
-            "strikes_used": rows_used,
-            "tag": f"{pcr_txt} | {regime} | dPx={price_delta:+.1f}",
-        }
-        self.latest_pcr_info = info
-        return info
-
-    def _send_vwap_telemetry_tg(self, notify_fn, now_ist: datetime, bar_ts: str, closed_row, pcr_info: dict, status_txt: str):
-        if not notify_fn:
-            return
-        now_ts = time.time()
-        same_bar = self.last_tg_telemetry_bar.get("NIFTY") == bar_ts
-        if same_bar and (now_ts - self.last_tg_telemetry_ts) < TG_TELEMETRY_COOLDOWN_SEC:
-            return
-        if (not same_bar) and (now_ts - self.last_tg_telemetry_ts) < 60:
-            return
-        self.last_tg_telemetry_bar["NIFTY"] = bar_ts
-        self.last_tg_telemetry_ts = now_ts
+    def _send_vwap_telemetry_tg(
+        self,
+        notify_fn,
+        now_ist: datetime,
+        bar_ts: str,
+        closed_row,
+        pcr_info: dict,
+        status_txt: str,
+        *,
+        edit_or_send_fn=None,
+        force_new: bool = False,
+    ):
         armed = self.armed_side.get("NIFTY") or "NONE"
         arm_t = self.armed_time.get("NIFTY") or "-"
         xover_t = (
             self.last_bull_xover_time.get("NIFTY") if armed == "CE"
             else (self.last_bear_xover_time.get("NIFTY") if armed == "PE" else "-")
         ) or "-"
+
         msg = (
             f"📡 <b>NIFTY 5m VWAP TELEMETRY</b> | <code>{now_ist.strftime('%H:%M:%S')} IST</code>\n"
             f"• Close: <code>{float(closed_row['close']):.2f}</code> | VWAP: <code>{float(closed_row['vwap']):.2f}</code>\n"
@@ -366,359 +349,427 @@ class VwapBotEngine:
             f"• {pcr_info['tag']} | OI Δ: <code>{float(closed_row['oi_chg']):+.0f}</code>\n"
             f"• Arm: <code>{armed}</code> @ <code>{arm_t}</code> (XOver: <code>{xover_t}</code>) | Status: <code>{status_txt}</code>"
         )
+
+        if force_new:
+            self.last_tg_telemetry_bar["NIFTY"] = bar_ts
+            self.last_tg_telemetry_ts = time.time()
+            _safe_notify(notify_fn, msg, silent=False)
+            return
+
+        fp = f"{armed}|{arm_t}|{status_txt}|{pcr_info.get('sentiment')}|{round(float(closed_row['close']), 1)}"
+        now_ts = time.time()
+        if fp == self.last_telemetry_fingerprint and (now_ts - self.last_tg_telemetry_ts) < TG_TELEMETRY_COOLDOWN_SEC:
+            return
+
+        self.last_telemetry_fingerprint = fp
+        self.last_tg_telemetry_bar["NIFTY"] = bar_ts
+        self.last_tg_telemetry_ts = now_ts
+
+        if edit_or_send_fn is not None:
+            new_mid = edit_or_send_fn(msg, self.telemetry_msg_id)
+            if new_mid:
+                self.telemetry_msg_id = new_mid
+                self.save_state()
+        elif self.telemetry_msg_id is None:
+            _safe_notify(notify_fn, msg, silent=True)
+
+    def _ask_trade_permission_auto(self, text: str, timeout_sec: int = 60) -> bool:
+        if self.paper_mode or not self.tg_bot_token or not self.active_tg_chat:
+            return True
         try:
-            notify_fn(msg, silent=True)
-        except TypeError:
-            notify_fn(msg)
+            r = requests.post(
+                f"https://api.telegram.org/bot{self.tg_bot_token}/sendMessage",
+                json={"chat_id": self.active_tg_chat, "text": text, "parse_mode": "HTML"},
+                timeout=8,
+            ).json()
+            if not r.get("ok"):
+                return False
+        except Exception:
+            return False
 
-    def _compute_signals(self, fut_1m: pd.DataFrame, spot_1m: pd.DataFrame, tf_min: int):
-        fut_tf = self._resample_tf(fut_1m, tf_min, end_time="15:30")
-        spot_tf = self._resample_tf(spot_1m, tf_min, end_time="15:30")
-        if len(fut_tf) < 8 or len(spot_tf) < 8:
-            return pd.DataFrame()
-        tp = (fut_tf["high"] + fut_tf["low"] + fut_tf["close"]) / 3.0
-        vw = fut_tf["volume"].where(fut_tf["volume"] > 0, 1.0)
-        fut_tf["vwap"] = (tp * vw).cumsum() / vw.cumsum()
-        tr = pd.concat([
-            fut_tf["high"] - fut_tf["low"],
-            (fut_tf["high"] - fut_tf["close"].shift(1)).abs(),
-            (fut_tf["low"] - fut_tf["close"].shift(1)).abs(),
-        ], axis=1).max(axis=1)
-        fut_tf["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
-        fut_tf["atr_sma"] = fut_tf["atr"].rolling(20, min_periods=5).mean()
-        fut_tf["atr_ratio"] = (fut_tf["atr"] / fut_tf["atr_sma"].replace(0.0, np.nan)).fillna(1.0)
-        fut_tf["atr_expanding"] = (fut_tf["atr"] > fut_tf["atr"].shift(1)) & (fut_tf["atr_ratio"] >= ATR_EXP_RATIO_MIN)
-        fut_tf["body"] = (fut_tf["close"] - fut_tf["open"]).abs()
-        fut_tf["swing_high"] = fut_tf["high"].rolling(SWING_LOOKBACK, min_periods=2).max().shift(1)
-        fut_tf["swing_low"] = fut_tf["low"].rolling(SWING_LOOKBACK, min_periods=2).min().shift(1)
-        fut_tf["oi_chg"] = fut_tf["oi"].diff().fillna(0.0)
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            try:
+                upd = requests.get(
+                    f"https://api.telegram.org/bot{self.tg_bot_token}/getUpdates",
+                    params={"offset": self.tg_offset + 1, "timeout": 5},
+                    timeout=10,
+                ).json()
+                for item in upd.get("result", []):
+                    self.tg_offset = max(self.tg_offset, int(item.get("update_id", 0)))
+                    txt = str(((item.get("message") or {}).get("text") or "")).strip().lower()
+                    if txt in ("y", "yes", "ok", "approve", "allow"):
+                        return True
+                    if txt in ("n", "no", "reject", "stop"):
+                        return False
+            except Exception:
+                time.sleep(2)
+        return False
 
-        rng = (fut_tf["high"] - fut_tf["low"]).clip(lower=1e-6)
-        lower_wick = np.minimum(fut_tf["open"], fut_tf["close"]) - fut_tf["low"]
-        upper_wick = fut_tf["high"] - np.maximum(fut_tf["open"], fut_tf["close"])
-        hammer_ok = (lower_wick >= 2.0 * fut_tf["body"].clip(lower=1e-6)) & (upper_wick <= 0.35 * rng)
-        star_ok = (upper_wick >= 2.0 * fut_tf["body"].clip(lower=1e-6)) & (lower_wick <= 0.35 * rng)
+    def _seed_arm_from_history(self, sym: str, df_5m: pd.DataFrame):
+        if self.armed_side.get(sym) or df_5m is None or len(df_5m) < 2:
+            return
+        sub = df_5m.tail(ARM_LOOKBACK_BARS)
+        last_row = sub.iloc[-1]
+        ts_str = pd.Timestamp(last_row["timestamp"]).strftime("%H:%M:%S")
+        if float(last_row["close"]) > float(last_row["vwap"]):
+            self.armed_side[sym] = "CE"
+            self.armed_time[sym] = ts_str
+            self.last_bull_xover_time[sym] = ts_str
+        elif float(last_row["close"]) < float(last_row["vwap"]):
+            self.armed_side[sym] = "PE"
+            self.armed_time[sym] = ts_str
+            self.last_bear_xover_time[sym] = ts_str
+        log.info(f"[ARM SEEDED 09:15+] {sym} {self.armed_side.get(sym) or 'NONE'}")
 
-        prev_close = fut_tf["close"].shift(1)
-        prev_vwap = fut_tf["vwap"].shift(1)
-        bull_vwap_xover = (prev_close <= prev_vwap) & (fut_tf["close"] > fut_tf["vwap"])
-        bear_vwap_xover = (prev_close >= prev_vwap) & (fut_tf["close"] < fut_tf["vwap"])
+    def _update_arm_without_prev_touch(self, sym: str, closed_row):
+        close_px = float(closed_row["close"])
+        vwap_px = float(closed_row["vwap"])
+        ts_str = pd.Timestamp(closed_row["timestamp"]).strftime("%H:%M:%S")
 
-        fut_tf["close_above_vwap_2"] = (fut_tf["close"] > fut_tf["vwap"]).rolling(VWAP_EXIT_CONFIRM).sum() >= VWAP_EXIT_CONFIRM
-        fut_tf["close_below_vwap_2"] = (fut_tf["close"] < fut_tf["vwap"]).rolling(VWAP_EXIT_CONFIRM).sum() >= VWAP_EXIT_CONFIRM
-        fut_tf["strong_bear_cross"] = (
-            bear_vwap_xover
-            & (((fut_tf["close"] < fut_tf["open"]) & (fut_tf["body"] >= STRONG_BODY_ATR * fut_tf["atr"])) | star_ok)
+        armed = self.armed_side.get(sym)
+        if armed == "PE" and close_px > vwap_px:
+            self.pe_reclaim_streak[sym] = _si(self.pe_reclaim_streak.get(sym), 0) + 1
+            if self.pe_reclaim_streak[sym] >= RECLAIM_RESET_BARS:
+                self.armed_side[sym] = None
+                self.armed_time[sym] = None
+                self.pe_reclaim_streak[sym] = 0
+                armed = None
+        elif armed == "CE" and close_px < vwap_px:
+            self.ce_reclaim_streak[sym] = _si(self.ce_reclaim_streak.get(sym), 0) + 1
+            if self.ce_reclaim_streak[sym] >= RECLAIM_RESET_BARS:
+                self.armed_side[sym] = None
+                self.armed_time[sym] = None
+                self.ce_reclaim_streak[sym] = 0
+                armed = None
+        else:
+            self.pe_reclaim_streak[sym] = 0
+            self.ce_reclaim_streak[sym] = 0
+
+        if close_px > vwap_px:
+            self.last_bull_xover_time[sym] = ts_str
+            if armed != "CE":
+                self.armed_side[sym] = "CE"
+                self.armed_time[sym] = ts_str
+                self.ce_reclaim_streak[sym] = 0
+        elif close_px < vwap_px:
+            self.last_bear_xover_time[sym] = ts_str
+            if armed != "PE":
+                self.armed_side[sym] = "PE"
+                self.armed_time[sym] = ts_str
+                self.pe_reclaim_streak[sym] = 0
+
+    def run_cycle(
+        self,
+        now_ist: datetime,
+        indices_cfg: dict,
+        fut_contracts: dict,
+        expiries_map: dict,
+        fetch_intraday_fn,
+        fetch_chain_fn,
+        fetch_quotes_fn,
+        place_order_fn,
+        fetch_charges_fn,
+        record_journal_fn,
+        notify_fn,
+        get_next_trade_no_fn,
+        add_day_pnl_fn,
+        register_closed_trade_fn,
+        ws_feed=None,
+        edit_or_send_fn=None,
+    ):
+        today_str = now_ist.strftime("%Y-%m-%d")
+        if self.state_date != today_str:
+            self.state_date = today_str
+            self.active_positions = {}
+            self.traded_signals_today = []
+            self.daily_realized_pnl = 0.0
+            self.daily_trades_count = 0
+            self.regime_state = "NEUTRAL"
+            self.regime_lock_date = today_str
+            self.telemetry_msg_id = None
+            self.save_state()
+
+        sym = "NIFTY"
+        cfg = indices_cfg.get(sym) or {}
+        spot_key = cfg.get("spot_key", "NSE_INDEX|Nifty 50")
+        fut_ik = (fut_contracts.get(sym) or {}).get("instrument_key", "")
+        lot_size = _si(cfg.get("lot_size"), 65) or 65
+        tick_sz = _sf(cfg.get("tick_size"), 0.05) or 0.05
+        step = _si(cfg.get("step"), 50) or 50
+        expiries = expiries_map.get(sym) or []
+        expiry_date = expiries[0] if expiries else ""
+
+        ws_fut_ltp = 0.0
+        if ws_feed is not None and fut_ik:
+            q_map = ws_feed.get_quotes_map([fut_ik])
+            ws_fut_ltp = _extract_quote_ltp(q_map.get(fut_ik) or q_map.get(fut_ik.replace(":", "|")) or {})
+
+        df_1m = fetch_intraday_fn(fut_ik or spot_key, 1)
+        df_5m = build_5m_vwap_features(df_1m, ws_fut_ltp=ws_fut_ltp, now_ist=now_ist)
+        if df_5m.empty or len(df_5m) < 2:
+            return
+
+        self._seed_arm_from_history(sym, df_5m)
+
+        closed_row = df_5m.iloc[-2] if len(df_5m) >= 3 else df_5m.iloc[-1]
+        bar_ts = pd.Timestamp(closed_row["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
+        is_new_bar = self.last_eval_bar_ts.get(sym) != bar_ts
+        if is_new_bar:
+            self.last_eval_bar_ts[sym] = bar_ts
+            self._update_arm_without_prev_touch(sym, closed_row)
+
+        chain_data = fetch_chain_fn(spot_key, expiry_date) if expiry_date else []
+        quotes_map = fetch_quotes_fn([spot_key] + ([fut_ik] if fut_ik else []))
+        spot_ltp = _extract_quote_ltp(quotes_map.get(spot_key) or quotes_map.get(spot_key.replace(":", "|")) or {}) or _sf(closed_row["close"])
+        pcr_info = self._compute_pcr10_sentiment(chain_data, spot_ltp, step=step, now_ist=now_ist)
+
+        self._manage_positions(
+            now_ist=now_ist,
+            sym=sym,
+            closed_row=closed_row,
+            spot_ltp=spot_ltp,
+            lot_size=lot_size,
+            tick_sz=tick_sz,
+            fetch_quotes_fn=fetch_quotes_fn,
+            place_order_fn=place_order_fn,
+            fetch_charges_fn=fetch_charges_fn,
+            record_journal_fn=record_journal_fn,
+            notify_fn=notify_fn,
+            get_next_trade_no_fn=get_next_trade_no_fn,
+            add_day_pnl_fn=add_day_pnl_fn,
+            register_closed_trade_fn=register_closed_trade_fn,
         )
-        fut_tf["strong_bull_cross"] = (
-            bull_vwap_xover
-            & (((fut_tf["close"] > fut_tf["open"]) & (fut_tf["body"] >= STRONG_BODY_ATR * fut_tf["atr"])) | hammer_ok)
+
+        hhmm = now_ist.strftime("%H:%M")
+        now_m = _hhmm_to_min(hhmm)
+        in_window = _hhmm_to_min(VWAP_ENTRY_START) <= now_m <= _hhmm_to_min(VWAP_ENTRY_CUTOFF)
+        guards_ok = (self.daily_realized_pnl > MAX_DAILY_LOSS_INR) and (self.month_realized_pnl > MAX_MONTHLY_LOSS_INR)
+
+        armed = self.armed_side.get(sym)
+        atr_val = _sf(closed_row["atr"])
+        atr_ok = bool(closed_row["atr_expanding"])
+        buf = max(tick_sz, REJECTION_BUFFER_ATR * atr_val)
+
+        bull_sent_ok = (
+            (pcr_info["pcr_delta"] >= 0.0 or (pcr_info["cum_pcr"] >= 1.0 and pcr_info["pcr_delta"] >= -0.005))
+            and self.regime_state != "BEARISH_REGIME"
         )
-        return pd.merge(fut_tf, spot_tf[["timestamp", "open", "high", "low", "close"]], on="timestamp", suffixes=("", "_spot"))
+        bear_sent_ok = (
+            (pcr_info["pcr_delta"] <= 0.0 or (0.0 < pcr_info["cum_pcr"] <= 1.0 and pcr_info["pcr_delta"] <= 0.005))
+            and self.regime_state != "BULLISH_REGIME"
+        )
+
+        bull_brk = (
+            armed == "CE"
+            and _sf(closed_row["low"]) <= _sf(closed_row["vwap"]) + VWAP_PULLBACK_ATR * atr_val
+            and _sf(closed_row["close"]) > _sf(closed_row["vwap"])
+            and _sf(closed_row["close"]) > _sf(closed_row["open"])
+            and _sf(closed_row["close"]) > _sf(closed_row["prev_high"]) + buf
+        )
+        bear_brk = (
+            armed == "PE"
+            and _sf(closed_row["high"]) >= _sf(closed_row["vwap"]) - VWAP_PULLBACK_ATR * atr_val
+            and _sf(closed_row["close"]) < _sf(closed_row["vwap"])
+            and _sf(closed_row["close"]) < _sf(closed_row["open"])
+            and _sf(closed_row["close"]) < _sf(closed_row["prev_low"]) - buf
+        )
+
+        entry_entered = False
+        if (not self.active_positions) and in_window and guards_ok and is_new_bar:
+            chosen_side = "CE" if (bull_brk and (not USE_PCR_INTERLOCK or bull_sent_ok) and atr_ok) else (
+                "PE" if (bear_brk and (not USE_PCR_INTERLOCK or bear_sent_ok) and atr_ok) else None
+            )
+            if chosen_side:
+                fut_close = _sf(closed_row["close"])
+                fut_sl = _sf(closed_row["swing_low_5"]) if chosen_side == "CE" else _sf(closed_row["swing_high_5"])
+                fut_risk = abs(fut_close - fut_sl)
+                opt = self._pick_atm_option(chain_data, spot_ltp, chosen_side, step=step)
+                if opt and fut_risk > MIN_FUT_RISK_PTS:
+                    sig_key = f"{today_str}:{sym}:{chosen_side}:{bar_ts}"
+                    if sig_key not in self.traded_signals_today:
+                        allow_order = True
+                        if not self.paper_mode:
+                            allow_order = self._ask_trade_permission_auto(
+                                f"⚡ <b>VWAP ENTRY CHECK</b> | NIFTY {chosen_side} {int(opt['strike'])} @ ₹{opt['ltp']:.2f} | Reply <code>Y</code> to buy 1 lot."
+                            )
+                        if allow_order:
+                            order_res = place_order_fn(opt["instrument_key"], lot_size, "BUY", opt["ltp"], tick_sz, f"VWAP_{chosen_side}")
+                            if str((order_res or {}).get("status", "")).lower() == "success":
+                                fill_px = _sf(order_res.get("fill_price"), opt["ltp"])
+                                rr = TARGET_RR_WIDE_SL if fut_risk > WIDE_SL_PTS else TARGET_RR_NORMAL
+                                spot_sl = spot_ltp - fut_risk if chosen_side == "CE" else spot_ltp + fut_risk
+                                spot_target = spot_ltp + rr * fut_risk if chosen_side == "CE" else spot_ltp - rr * fut_risk
+                                trade_key = f"VWAP_{sym}_{int(time.time())}"
+                                self.active_positions[trade_key] = {
+                                    "symbol": sym,
+                                    "side": chosen_side,
+                                    "contract": opt["trading_symbol"],
+                                    "instrument_key": opt["instrument_key"],
+                                    "qty": lot_size,
+                                    "entry_time": now_ist.strftime("%H:%M:%S"),
+                                    "entry_price": fill_px,
+                                    "peak_price": fill_px,
+                                    "max_r": 0.0,
+                                    "spot_entry": spot_ltp,
+                                    "fut_risk": fut_risk,
+                                    "sl": spot_sl,
+                                    "target": spot_target,
+                                    "trailed": False,
+                                    "tightened_1510": False,
+                                    "vwap_opp_streak": 0,
+                                    "setup": f"VWAP_{chosen_side}",
+                                }
+                                self.traded_signals_today.append(sig_key)
+                                self.daily_trades_count += 1
+                                self.armed_side[sym] = None
+                                self.armed_time[sym] = None
+                                entry_entered = True
+                                self.save_state()
+                                _safe_notify(
+                                    notify_fn,
+                                    f"🚀 <b>VWAP ENTRY</b> | {opt['trading_symbol']} | BUY {lot_size} @ ₹{fill_px:.2f} | SL {spot_sl:.2f} | TGT {spot_target:.2f}",
+                                    silent=False,
+                                )
+
+        brk_flag = bool(bull_brk or bear_brk)
+        status_txt = f"ENTERED_{self.active_positions[next(iter(self.active_positions))]['side']}" if entry_entered and self.active_positions else (
+            f"WAIT(bSent={bull_sent_ok},sSent={bear_sent_ok},brk={brk_flag},atr={atr_ok})"
+        )
+        self.last_status_summary = status_txt
+        self.last_telemetry = {
+            "ts": now_ist.strftime("%H:%M:%S"),
+            "close": _sf(closed_row["close"]),
+            "vwap": _sf(closed_row["vwap"]),
+            "atr": atr_val,
+            "pcr": pcr_info,
+            "armed": armed,
+            "status": status_txt,
+        }
+
+        if is_new_bar or entry_entered:
+            self._send_vwap_telemetry_tg(
+                notify_fn=notify_fn,
+                now_ist=now_ist,
+                bar_ts=bar_ts,
+                closed_row=closed_row,
+                pcr_info=pcr_info,
+                status_txt=status_txt,
+                edit_or_send_fn=edit_or_send_fn,
+                force_new=entry_entered,
+            )
 
     def _manage_positions(
-        self, now_ist, b_full_map, b_latest_map, fetch_quotes_fn, place_order_fn,
-        fetch_charges_fn, record_journal_fn, notify_fn, add_day_pnl_fn,
-        register_closed_trade_fn, ws_feed=None, ai_agent=None
+        self,
+        now_ist: datetime,
+        sym: str,
+        closed_row,
+        spot_ltp: float,
+        lot_size: int,
+        tick_sz: float,
+        fetch_quotes_fn,
+        place_order_fn,
+        fetch_charges_fn,
+        record_journal_fn,
+        notify_fn,
+        get_next_trade_no_fn,
+        add_day_pnl_fn,
+        register_closed_trade_fn,
     ):
         if not self.active_positions:
             return
         hhmm = now_ist.strftime("%H:%M")
-        query_keys = [k for pos in self.active_positions.values() for k in (pos.get("spot_key"), pos.get("trade_key")) if k]
-        quotes = fetch_quotes_fn(list(dict.fromkeys(query_keys))) if query_keys else {}
-        state_dirty = False
+        close_px = _sf(closed_row["close"])
+        vwap_px = _sf(closed_row["vwap"])
 
-        for sym, pos in list(self.active_positions.items()):
-            force_eod_close = hhmm >= INDEX_SQUARE_OFF
-            spot_q = quotes.get(pos.get("spot_key", "")) or {}
-            trade_q = quotes.get(pos.get("trade_key", "")) or {}
-            spot_ltp = float(spot_q.get("last_price") or pos.get("last_spot") or pos.get("spot_entry") or 0.0)
-            trade_ltp = float(trade_q.get("last_price") or pos.get("last_trade_ltp") or pos.get("entry_price") or 0.0)
-            if (spot_ltp <= 0 or trade_ltp <= 0) and not force_eod_close:
-                continue
-            if spot_ltp > 0:
-                pos["last_spot"] = spot_ltp
-            if trade_ltp > 0:
-                pos["last_trade_ltp"] = trade_ltp
-                pos["peak_px"] = max(float(pos.get("peak_px", trade_ltp)), trade_ltp)
-
+        for key in list(self.active_positions.keys()):
+            pos = self.active_positions[key]
             side = pos["side"]
-            is_short = side == "PE"
-            entry_px = float(pos.get("entry_price") or 0.0)
-            units = float(pos.get("qty") or pos.get("pnl_units") or 1)
-            if entry_px > 0 and trade_ltp > 0:
-                mtm_val = round((trade_ltp - entry_px) * units, 2)
-                pos["last_net_mtm"] = mtm_val
-                pos["unrealized_pnl"] = mtm_val
-                state_dirty = True
+            qty = _si(pos["qty"], lot_size)
+            entry_px = _sf(pos["entry_price"])
+            spot_entry = _sf(pos["spot_entry"], spot_ltp)
+            risk = max(_sf(pos["fut_risk"], 10.0), 1.0)
+            cur_sl = _sf(pos["sl"])
+            target = _sf(pos["target"])
 
-            if (not force_eod_close) and TRAIL_AT_1R and not pos.get("trailed", False) and spot_ltp > 0:
-                hit_1r = (spot_ltp <= pos["trail_trigger"]) if is_short else (spot_ltp >= pos["trail_trigger"])
-                if hit_1r:
-                    est_chg = float(pos.get("est_charges", 0.0))
-                    live_delta = ws_feed.get_live_delta(pos["trade_key"], fallback=pos.get("entry_delta", OPTION_DELTA_FB)) if ws_feed is not None else pos.get("entry_delta", OPTION_DELTA_FB)
-                    brok_buf = (est_chg / max(int(pos["qty"]), 1)) / max(live_delta, 0.15)
-                    pos["current_sl"] = (pos["spot_entry"] - brok_buf) if is_short else (pos["spot_entry"] + brok_buf)
-                    pos["trailed"] = True
-                    state_dirty = True
-                    self._save_state()
+            q_map = fetch_quotes_fn([pos["instrument_key"]])
+            opt_ltp = _extract_quote_ltp(q_map.get(pos["instrument_key"]) or q_map.get(pos["instrument_key"].replace(":", "|")) or {}) or entry_px
+            pos["peak_price"] = max(_sf(pos["peak_price"], entry_px), opt_ltp)
 
-            if (not force_eod_close) and hhmm >= TIGHTEN_SL_HHMM and not pos.get("tightened_1510", False):
-                risk_dist = abs(float(pos["spot_entry"]) - float(pos["spot_sl"]))
-                pos["current_sl"] = min(float(pos["current_sl"]), float(pos["spot_entry"]) + 0.25 * risk_dist) if is_short else max(float(pos["current_sl"]), float(pos["spot_entry"]) - 0.25 * risk_dist)
+            move_pts = (spot_ltp - spot_entry) if side == "CE" else (spot_entry - spot_ltp)
+            pos["max_r"] = max(_sf(pos["max_r"], 0.0), round(move_pts / risk, 2))
+
+            if (not pos.get("trailed")) and move_pts >= risk:
+                brok_buf = 1.5
+                pos["sl"] = (spot_entry + brok_buf) if side == "CE" else (spot_entry - brok_buf)
+                pos["trailed"] = True
+                cur_sl = pos["sl"]
+
+            if hhmm >= VWAP_SL_TIGHTEN_TIME and not pos.get("tightened_1510"):
+                tight_dist = 0.25 * risk
+                pos["sl"] = max(cur_sl, spot_ltp - tight_dist) if side == "CE" else min(cur_sl, spot_ltp + tight_dist)
                 pos["tightened_1510"] = True
-                state_dirty = True
-                self._save_state()
+                cur_sl = pos["sl"]
+
+            opp_bar = (close_px < vwap_px) if side == "CE" else (close_px > vwap_px)
+            pos["vwap_opp_streak"] = (_si(pos.get("vwap_opp_streak"), 0) + 1) if opp_bar else 0
 
             exit_reason = None
-            latest_bar = b_latest_map.get(sym)
-            vwap_exit_hit = bool(
-                EXIT_ON_VWAP_CROSS and pos.get("trailed", False) and latest_bar is not None and (
-                    latest_bar.get("close_above_vwap_2", False) if is_short else latest_bar.get("close_below_vwap_2", False)
-                )
-            )
-            if force_eod_close:
+            if hhmm >= VWAP_EXIT_TIME:
                 exit_reason = "VWAP_SQ_OFF_1515"
-            elif is_short:
-                if spot_ltp >= pos["current_sl"]:
-                    exit_reason = "VWAP_TRAIL_BE_BROK" if pos.get("trailed", False) else "VWAP_SL_HIT"
-                elif (not pos.get("extend_rally")) and spot_ltp <= pos["spot_target"]:
-                    exit_reason = f"VWAP_TARGET_1:{pos['rr']}"
-                elif vwap_exit_hit:
-                    exit_reason = "VWAP_EXIT_2C"
-            else:
-                if spot_ltp <= pos["current_sl"]:
-                    exit_reason = "VWAP_TRAIL_BE_BROK" if pos.get("trailed", False) else "VWAP_SL_HIT"
-                elif (not pos.get("extend_rally")) and spot_ltp >= pos["spot_target"]:
-                    exit_reason = f"VWAP_TARGET_1:{pos['rr']}"
-                elif vwap_exit_hit:
-                    exit_reason = "VWAP_EXIT_2C"
-            if not exit_reason:
-                continue
+            elif (side == "CE" and spot_ltp <= cur_sl) or (side == "PE" and spot_ltp >= cur_sl):
+                exit_reason = "VWAP_TRAIL_BE_BROK" if pos.get("trailed") else "VWAP_SL"
+            elif (side == "CE" and spot_ltp >= target) or (side == "PE" and spot_ltp <= target):
+                exit_reason = "VWAP_TARGET"
+            elif pos.get("trailed") and pos["vwap_opp_streak"] >= 2:
+                exit_reason = "VWAP_EXIT_2C"
 
-            fallback_exit_px = trade_ltp if trade_ltp > 0 else float(pos.get("last_trade_ltp") or pos.get("entry_price") or 0.0)
-            res = place_order_fn(pos["trade_key"], pos["qty"], "SELL", fallback_exit_px, pos["tick_size"])
-            status = str((res or {}).get("status", "")).lower()
-            if status == "success":
-                exit_px = float(res.get("fill_price") or fallback_exit_px)
-                final_reason = exit_reason
-            elif force_eod_close and status in ("timeout_cancelled", "throttled", "error", "unresolved"):
-                exit_px = fallback_exit_px
-                final_reason = f"{exit_reason}_FORCE_CLOSE"
-            else:
-                continue
+            if exit_reason:
+                exit_res = place_order_fn(pos["instrument_key"], qty, "SELL", opt_ltp, tick_sz, "VWAP_EXIT")
+                if str((exit_res or {}).get("status", "")).lower() == "success" or hhmm >= VWAP_EXIT_TIME:
+                    exit_px = _sf((exit_res or {}).get("fill_price"), opt_ltp)
+                    gross = round((exit_px - entry_px) * qty, 2)
+                    chg = fetch_charges_fn(pos["instrument_key"], entry_px, exit_px, qty, "INDEX_OPT") if fetch_charges_fn else {"brokerage": 40.0, "taxes_other": 110.0, "total": EST_ROUNDTRIP_CHARGES_INR}
+                    charges = _sf(chg.get("total"), EST_ROUNDTRIP_CHARGES_INR)
+                    net_pnl = round(gross - charges, 2)
+                    day_pnl = add_day_pnl_fn(net_pnl) if add_day_pnl_fn else round(self.daily_realized_pnl + net_pnl, 2)
+                    self.daily_realized_pnl = day_pnl
 
-            self.active_positions.pop(sym, None)
-            state_dirty = False
-            self._save_state()
-            mult = int(pos["pnl_units"])
-            pts = round(exit_px - pos["entry_price"], 2)
-            gross = round(pts * mult, 2)
-            ch = fetch_charges_fn(pos["trade_key"], pos["entry_price"], exit_px, mult, "INDEX_OPT")
-            net_pnl = round(gross - float(ch.get("total", 0.0)), 2)
-            day_pnl = add_day_pnl_fn(net_pnl)
-            self.day_realized_pnl = round(self.day_realized_pnl + net_pnl, 2)
-            self.day_trades_count += 1
-            if net_pnl > 0:
-                self.day_wins_count += 1
-            self._save_state()
-            row = {
-                "trade_no": pos["trade_no"], "date": now_ist.strftime("%Y-%m-%d"),
-                "entry_time": pos["entry_time"], "exit_time": now_ist.strftime("%H:%M:%S"),
-                "symbol": sym, "contract": pos["contract"], "side": f"BUY_{side}",
-                "qty": pos["qty"], "pnl_units": mult, "entry_price": pos["entry_price"],
-                "exit_price": exit_px, "peak_price": pos.get("peak_px", exit_px), "max_r": 0.0,
-                "points": pts, "sl": round(pos["current_sl"], 2), "target": round(pos["spot_target"], 2),
-                "exit_reason": final_reason, "gross_pnl": gross,
-                "brokerage": ch.get("brokerage", 0.0), "taxes_other": ch.get("taxes_other", 0.0),
-                "charges": ch.get("total", 0.0), "pnl": net_pnl, "day_pnl": day_pnl,
-                "setup": f"VWAP_5M_IDX_{side}", "code_version": "VWAP_BOT_V5_NIFTY_ONLY",
-            }
-            if register_closed_trade_fn is not None:
-                register_closed_trade_fn(row)
-            record_journal_fn(row)
-            notify_fn(f"\n{'✅' if net_pnl >= 0 else '❌'} <b>VWAP EXIT #{pos['trade_no']}</b> <code>{pos['contract']}</code> | Net: <b>₹{net_pnl:+,.2f}</b> | <i>{final_reason}</i>")
-
-        if state_dirty:
-            self._save_state()
-
-    def run_cycle(
-        self, now_ist, indices_cfg, fut_contracts, expiries_map,
-        fetch_intraday_fn, fetch_chain_fn, fetch_quotes_fn,
-        place_order_fn, fetch_charges_fn, record_journal_fn,
-        notify_fn, get_next_trade_no_fn, add_day_pnl_fn,
-        register_closed_trade_fn=None, ws_feed=None, ai_agent=None,
-        tg_ai_chat=None
-    ):
-        self._reset_if_new_day(now_ist)
-        hhmm = now_ist.strftime("%H:%M")
-        date_str = now_ist.strftime("%Y-%m-%d")
-        active_tg_chat = tg_ai_chat if tg_ai_chat is not None else self.tg_ai_chat
-
-        b_latest_map, b_full_map = {}, {}
-        sym = "NIFTY"
-        vcfg = VWAP_INDEX_CONFIGS[sym]
-        cfg = indices_cfg.get(sym, {})
-        fut_info = fut_contracts.get(sym, {})
-        spot_key = cfg.get("spot_key", "NSE_INDEX|Nifty 50")
-        fut_key = fut_info.get("instrument_key", "")
-        step = int(cfg.get("step") or vcfg.get("step") or 50)
-
-        if fut_key:
-            fut_1m = fetch_intraday_fn(fut_key, 1)
-            spot_1m = fetch_intraday_fn(spot_key, 1)
-            b_tf = self._compute_signals(fut_1m, spot_1m, tf_min=vcfg["tf_min"])
-            if not b_tf.empty and len(b_tf) >= 4:
-                b_full_map[sym] = b_tf
-                closed_idx = len(b_tf) - 2
-                prev_row = b_tf.iloc[closed_idx - 1]
-                closed_row = b_tf.iloc[closed_idx]
-                b_latest_map[sym] = closed_row
-                bar_ts = str(closed_row["timestamp"])
-                bar_hhmmss = pd.to_datetime(closed_row["timestamp"]).strftime("%H:%M:%S")
-
-                if self._seeded_date != date_str:
-                    self._seeded_date = date_str
-                    self._seed_arms_from_history(sym, date_str, b_tf)
-
-                armed_now = self.armed_side.get(sym)
-                if armed_now == "CE" and (closed_idx - self.last_bull_idx.get(sym, -999)) > ARM_LOOKBACK_BARS:
-                    self.armed_side[sym] = None
-                    self.armed_time[sym] = None
-                    self._save_state()
-                elif armed_now == "PE" and (closed_idx - self.last_bear_idx.get(sym, -999)) > ARM_LOOKBACK_BARS:
-                    self.armed_side[sym] = None
-                    self.armed_time[sym] = None
-                    self._save_state()
-
-                if self.last_eval_bar_ts.get(sym) != bar_ts:
-                    self.last_eval_bar_ts[sym] = bar_ts
-                    if bool(closed_row["strong_bull_cross"]):
-                        self.last_bull_idx[sym] = closed_idx
-                        self.last_bull_xover_time[sym] = bar_hhmmss
-                        self.armed_side[sym] = "CE"
-                        self.armed_time[sym] = bar_hhmmss
-                    if bool(closed_row["strong_bear_cross"]):
-                        self.last_bear_idx[sym] = closed_idx
-                        self.last_bear_xover_time[sym] = bar_hhmmss
-                        self.armed_side[sym] = "PE"
-                        self.armed_time[sym] = bar_hhmmss
-                    self._save_state()
-
-                    future_exps = [e for e in expiries_map.get(sym, []) if str(e) >= date_str]
-                    chain = fetch_chain_fn(spot_key, future_exps[0]) if future_exps else []
-                    spot_entry = float(closed_row["close_spot"])
-                    vwap_val = float(closed_row["vwap"])
-                    atr_val = max(float(closed_row["atr"]), 1e-6)
-                    pcr_info = self._compute_pcr_telemetry(sym, date_str, spot_entry, vwap_val, atr_val, chain, step=step)
-
-                    status_txt = "SCAN_OK"
-                    guards_ok = (self.day_realized_pnl > DAILY_LOSS_GUARD_INR) and (self.month_realized_pnl > MONTHLY_LOSS_GUARD_INR)
-
-                    if sym not in self.active_positions and (INDEX_ENTRY_START <= hhmm <= INDEX_ENTRY_END) and guards_ok:
-                        lb_bear = self.last_bear_idx.get(sym, -999)
-                        lb_bull = self.last_bull_idx.get(sym, -999)
-                        was_bear_recent = (0 < (closed_idx - lb_bear) <= LOOKBACK_BREAK)
-                        was_bull_recent = (0 < (closed_idx - lb_bull) <= LOOKBACK_BREAK)
-                        oi_ok = (float(closed_row["oi_chg"]) > 0.0) if (USE_OI_FILTER and fut_1m["oi"].sum() > 0) else True
-
-                        close_val = float(closed_row["close"])
-                        open_val = float(closed_row["open"])
-                        high_val = float(closed_row["high"])
-                        low_val = float(closed_row["low"])
-                        prev_high = float(prev_row["high"])
-                        prev_low = float(prev_row["low"])
-                        buf_pts = max(float(cfg.get("tick_size") or 0.05), REJECTION_BUFFER_ATR * atr_val)
-
-                        bull_reject_ok = (low_val <= vwap_val + PULLBACK_ATR * atr_val) and (close_val > vwap_val) and (close_val > open_val)
-                        bear_reject_ok = (high_val >= vwap_val - PULLBACK_ATR * atr_val) and (close_val < vwap_val) and (close_val < open_val)
-                        bull_break_ok = close_val > (prev_high + buf_pts)
-                        bear_break_ok = close_val < (prev_low - buf_pts)
-
-                        pcr_delta = float(pcr_info.get("pcr_delta", 0.0))
-                        cum_pcr = float(pcr_info.get("cum_pcr", 0.0))
-                        locked_regime = self.regime_state.get(sym, "RANGE_REGIME")
-
-                        bull_sentiment_ok = (
-                            True if not USE_PCR_INTERLOCK
-                            else ((pcr_delta >= 0.0 or (cum_pcr >= 1.0 and pcr_delta >= -0.005)) and locked_regime != "BEARISH_REGIME")
-                        )
-                        bear_sentiment_ok = (
-                            True if not USE_PCR_INTERLOCK
-                            else ((pcr_delta <= 0.0 or (0.0 < cum_pcr <= 1.0 and pcr_delta <= 0.005)) and locked_regime != "BULLISH_REGIME")
-                        )
-
-                        bull_armed_ok = (self.armed_side.get(sym) == "CE") or was_bull_recent
-                        bear_armed_ok = (self.armed_side.get(sym) == "PE") or was_bear_recent
-
-                        is_long_sig = bull_armed_ok and bull_reject_ok and bull_break_ok and bull_sentiment_ok and oi_ok
-                        is_short_sig = bear_armed_ok and bear_reject_ok and bear_break_ok and bear_sentiment_ok and oi_ok
-
-                        chop_ok = (abs(close_val - vwap_val) / atr_val >= CHOP_VWAP_DIST_ATR_MIN) and ((high_val - low_val) / atr_val >= CHOP_RANGE_ATR_MIN)
-                        day_open = float(fut_1m["open"].iloc[0]) if (fut_1m is not None and not fut_1m.empty) else close_val
-                        day_chg_pct = ((close_val - day_open) / max(day_open, 1e-6)) * 100.0
-                        one_way_ok = not ((day_chg_pct <= ONE_WAY_DROP_PCT_MAX and close_val < vwap_val and is_long_sig) or (day_chg_pct >= ONE_WAY_RALLY_PCT_IDX and close_val > vwap_val and is_short_sig))
-                        atr_exp = bool(closed_row["atr_expanding"])
-
-                        if (is_long_sig or is_short_sig) and atr_exp and chop_ok and one_way_ok:
-                            fut_sl = max(float(closed_row["swing_high"]), high_val) if is_short_sig else min(float(closed_row["swing_low"]), low_val)
-                            fut_risk = (fut_sl - close_val) if is_short_sig else (close_val - fut_sl)
-                            lot_qty = int(cfg.get("lot_size") or 65)
-                            pnl_units = int(cfg.get("pnl_multiplier") or lot_qty)
-                            tick_sz = float(cfg.get("tick_size") or 0.05)
-
-                            if fut_risk > vcfg["min_risk"] and future_exps:
-                                side = "PE" if is_short_sig else "CE"
-                                atm_strike = int(round(spot_entry / step) * step)
-                                opt = self._find_atm_option(chain, atm_strike, side, lot_qty)
-                                allow_tg = True
-                                if active_tg_chat is not None and (not self.paper_mode):
-                                    allow_tg = bool(active_tg_chat.ask_trade_permission_auto(f"⚡ <b>{sym}</b> {side} ({pcr_info['tag']})", timeout_sec=60))
-                                if opt and allow_tg:
-                                    trade_key = opt["instrument_key"]
-                                    if ws_feed is not None:
-                                        ws_feed.subscribe([trade_key], mode="full")
-                                    res = place_order_fn(trade_key, lot_qty, "BUY", opt["ltp"], tick_sz)
-                                    status = str((res or {}).get("status", "")).lower()
-                                    if status == "success":
-                                        fill_px = float(res["fill_price"])
-                                        t_no = get_next_trade_no_fn()
-                                        live_delta = ws_feed.get_live_delta(trade_key, fallback=OPTION_DELTA_FB) if ws_feed is not None else OPTION_DELTA_FB
-                                        est_charges = float(fetch_charges_fn(trade_key, fill_px, fill_px, lot_qty, "INDEX_OPT").get("total", 0.0))
-                                        rr = WIDE_SL_RR if fut_risk > vcfg["wide_sl"] else DEFAULT_RR
-                                        spot_sl = (spot_entry + fut_risk) if is_short_sig else (spot_entry - fut_risk)
-                                        spot_target = (spot_entry - rr * fut_risk) if is_short_sig else (spot_entry + rr * fut_risk)
-                                        trail_trigger = (spot_entry - fut_risk) if is_short_sig else (spot_entry + fut_risk)
-                                        self.armed_side[sym] = None
-                                        self.armed_time[sym] = None
-                                        self.active_positions[sym] = {
-                                            "trade_no": t_no, "symbol": sym, "seg_type": "INDEX_OPT",
-                                            "contract": f"BUY {sym} {atm_strike} {side}", "spot_key": spot_key,
-                                            "fut_key": fut_key, "trade_key": trade_key, "side": side,
-                                            "qty": lot_qty, "pnl_units": pnl_units, "tick_size": tick_sz,
-                                            "entry_price": fill_px, "last_trade_ltp": fill_px, "peak_px": fill_px,
-                                            "last_net_mtm": 0.0, "unrealized_pnl": 0.0, "entry_delta": live_delta,
-                                            "est_charges": est_charges, "spot_entry": spot_entry, "last_spot": spot_entry,
-                                            "spot_sl": spot_sl, "current_sl": spot_sl, "spot_target": spot_target,
-                                            "trail_trigger": trail_trigger, "trailed": False, "tightened_1510": False,
-                                            "extend_rally": False, "rr": rr, "entry_time": now_ist.strftime("%H:%M:%S"),
-                                        }
-                                        self._save_state()
-                                        status_txt = f"ENTERED_{side}"
-                                        notify_fn(f"\n⚡ <b>VWAP ENTRY #{t_no}</b> <code>BUY {sym} {atm_strike} {side}</code> @ ₹{fill_px:.2f} | {pcr_info['tag']}")
-                        else:
-                            status_txt = f"WAIT(bSent={bull_sentiment_ok},sSent={bear_sentiment_ok},brk={bull_break_ok or bear_break_ok},atr={atr_exp})"
-                    elif not guards_ok:
-                        status_txt = "LOSS_GUARD_LOCK"
-                    elif sym in self.active_positions:
-                        status_txt = "IN_TRADE"
-                    else:
-                        status_txt = "OUT_OF_WINDOW"
-
-                    self._send_vwap_telemetry_tg(notify_fn, now_ist, bar_ts, closed_row, pcr_info, status_txt)
-
-        self._manage_positions(
-            now_ist, b_full_map, b_latest_map, fetch_quotes_fn, place_order_fn,
-            fetch_charges_fn, record_journal_fn, notify_fn, add_day_pnl_fn,
-            register_closed_trade_fn, ws_feed=ws_feed, ai_agent=ai_agent,
-        )
+                    row = {
+                        "trade_no": get_next_trade_no_fn() if get_next_trade_no_fn else (self.daily_trades_count),
+                        "date": now_ist.strftime("%Y-%m-%d"),
+                        "entry_time": pos["entry_time"],
+                        "exit_time": now_ist.strftime("%H:%M:%S"),
+                        "symbol": sym,
+                        "contract": pos["contract"],
+                        "side": side,
+                        "qty": qty,
+                        "pnl_units": qty,
+                        "entry_price": entry_px,
+                        "exit_price": exit_px,
+                        "peak_price": pos["peak_price"],
+                        "max_r": pos["max_r"],
+                        "points": round(exit_px - entry_px, 2),
+                        "sl": cur_sl,
+                        "target": target,
+                        "exit_reason": exit_reason,
+                        "gross_pnl": gross,
+                        "brokerage": _sf(chg.get("brokerage"), BROKERAGE_PER_TRADE_INR),
+                        "taxes_other": _sf(chg.get("taxes_other"), EST_TAXES_SLIPPAGE_INR),
+                        "charges": charges,
+                        "pnl": net_pnl,
+                        "day_pnl": day_pnl,
+                        "setup": pos["setup"],
+                        "code_version": "V7.4_VWAP_ONLY_NIFTY",
+                    }
+                    if record_journal_fn:
+                        record_journal_fn(row)
+                    if register_closed_trade_fn:
+                        register_closed_trade_fn(row)
+                    del self.active_positions[key]
+                    self.save_state()
+                    _safe_notify(
+                        notify_fn,
+                        f"🏁 <b>VWAP EXIT</b> | {pos['contract']} | {exit_reason} @ ₹{exit_px:.2f} | Net ₹{net_pnl:+.2f} | Day ₹{day_pnl:+.2f}",
+                        silent=False,
+                    )
