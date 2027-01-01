@@ -1,8 +1,9 @@
 # ==============================================================================
 # FILE: vwap_bot.py
-# Standalone NIFTY-Only 5m VWAP Bot Engine (Regime-Locked Sentiment + Arm Replay)
-# Logic     : 09:15+ Arm Seed -> Pullback + Reject -> Entry (PCR/OI block OFF)
-# Sentiment : Hysteresis + Lock (no minute-to-minute BULL/BEAR flip)
+# Standalone NIFTY-Only 5m VWAP Bot Engine (VWAP Crossover Arm + Regime Lock)
+# Logic     : True VWAP Cross -> Arm (bar HH:MM:SS) -> Pullback + Reject -> Entry
+# Replay    : Seeds CE/PE arm from 09:15+ intraday 5m history on late start
+# Sentiment : Regime-locked + hysteresis (no minute-to-minute BULL/BEAR flip)
 # Exits     : 1:1 Trail to BE+Brok + 15:10 SL Tighten + 1:2 R:R + 15:15 EOD Flat
 # ==============================================================================
 import json
@@ -37,9 +38,8 @@ ATR_EXP_RATIO_MIN = 1.05
 PCR_DELTA_MIN = 0.02
 TG_TELEMETRY_COOLDOWN_SEC = 300
 
-# Professional Regime Lock (anti-whipsaw)
 SENTIMENT_CONFIRM_BARS = 3
-SENTIMENT_LOCK_COOLDOWN_SEC = 1800  # 30 min minimum lock after regime switch
+SENTIMENT_LOCK_COOLDOWN_SEC = 1800  # 30 min minimum lock
 
 CHOP_VWAP_DIST_ATR_MIN = 0.35
 CHOP_RANGE_ATR_MIN = 0.85
@@ -75,12 +75,11 @@ class VwapBotEngine:
         self.open_pcr_by_date = {}
         self.day_open_spot_by_date = {}
 
-        # Locked regime state
-        self.regime_state = {}          # sym -> "BULLISH_REGIME" | "BEARISH_REGIME" | "RANGE_REGIME"
-        self.regime_candidate = {}      # sym -> candidate string
-        self.regime_streak = {}         # sym -> int
-        self.regime_locked_until = {}   # sym -> epoch ts
-        self.latest_pcr_info = {"tag": "CumPCR=N/A | Regime=RANGE_REGIME", "sentiment": "RANGE_REGIME"}
+        self.regime_state = {}
+        self.regime_candidate = {}
+        self.regime_streak = {}
+        self.regime_locked_until = {}
+        self.latest_pcr_info = {"tag": "CumPCR=N/A | RANGE_REGIME", "sentiment": "RANGE_REGIME"}
 
         self.last_tg_telemetry_ts = 0.0
         self.last_tg_telemetry_bar = {}
@@ -123,7 +122,8 @@ class VwapBotEngine:
         if not os.path.isfile(STATE_FILE):
             return
         try:
-            data = json.load(open(STATE_FILE, "r", encoding="utf-8")) or {}
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f) or {}
             self.last_date_str = str(data.get("last_date_str", ""))
             self.active_positions = data.get("active_positions", {}) or {}
             self.last_eval_bar_ts = data.get("last_eval_bar_ts", {}) or {}
@@ -252,7 +252,6 @@ class VwapBotEngine:
             self.regime_streak[sym] = 0
             return current
 
-        # Locked cooldown prevents minute-to-minute flips
         if now_ts < float(self.regime_locked_until.get(sym, 0.0)):
             return current
 
@@ -352,15 +351,28 @@ class VwapBotEngine:
         fut_tf["swing_high"] = fut_tf["high"].rolling(SWING_LOOKBACK, min_periods=2).max().shift(1)
         fut_tf["swing_low"] = fut_tf["low"].rolling(SWING_LOOKBACK, min_periods=2).min().shift(1)
         fut_tf["oi_chg"] = fut_tf["oi"].diff().fillna(0.0)
+
         rng = (fut_tf["high"] - fut_tf["low"]).clip(lower=1e-6)
         lower_wick = np.minimum(fut_tf["open"], fut_tf["close"]) - fut_tf["low"]
         upper_wick = fut_tf["high"] - np.maximum(fut_tf["open"], fut_tf["close"])
         hammer_ok = (lower_wick >= 2.0 * fut_tf["body"].clip(lower=1e-6)) & (upper_wick <= 0.35 * rng)
         star_ok = (upper_wick >= 2.0 * fut_tf["body"].clip(lower=1e-6)) & (lower_wick <= 0.35 * rng)
+
+        prev_close = fut_tf["close"].shift(1)
+        prev_vwap = fut_tf["vwap"].shift(1)
+        bull_vwap_xover = (prev_close <= prev_vwap) & (fut_tf["close"] > fut_tf["vwap"])
+        bear_vwap_xover = (prev_close >= prev_vwap) & (fut_tf["close"] < fut_tf["vwap"])
+
         fut_tf["close_above_vwap_2"] = (fut_tf["close"] > fut_tf["vwap"]).rolling(VWAP_EXIT_CONFIRM).sum() >= VWAP_EXIT_CONFIRM
         fut_tf["close_below_vwap_2"] = (fut_tf["close"] < fut_tf["vwap"]).rolling(VWAP_EXIT_CONFIRM).sum() >= VWAP_EXIT_CONFIRM
-        fut_tf["strong_bear_cross"] = (fut_tf["close"] < fut_tf["vwap"]) & (((fut_tf["close"] < fut_tf["open"]) & (fut_tf["body"] >= STRONG_BODY_ATR * fut_tf["atr"])) | star_ok)
-        fut_tf["strong_bull_cross"] = (fut_tf["close"] > fut_tf["vwap"]) & (((fut_tf["close"] > fut_tf["open"]) & (fut_tf["body"] >= STRONG_BODY_ATR * fut_tf["atr"])) | hammer_ok)
+        fut_tf["strong_bear_cross"] = (
+            bear_vwap_xover
+            & (((fut_tf["close"] < fut_tf["open"]) & (fut_tf["body"] >= STRONG_BODY_ATR * fut_tf["atr"])) | star_ok)
+        )
+        fut_tf["strong_bull_cross"] = (
+            bull_vwap_xover
+            & (((fut_tf["close"] > fut_tf["open"]) & (fut_tf["body"] >= STRONG_BODY_ATR * fut_tf["atr"])) | hammer_ok)
+        )
         return pd.merge(fut_tf, spot_tf[["timestamp", "open", "high", "low", "close"]], on="timestamp", suffixes=("", "_spot"))
 
     def _manage_positions(
@@ -520,11 +532,11 @@ class VwapBotEngine:
                 closed_row = b_tf.iloc[closed_idx]
                 b_latest_map[sym] = closed_row
                 bar_ts = str(closed_row["timestamp"])
+                bar_hhmmss = pd.to_datetime(closed_row["timestamp"]).strftime("%H:%M:%S")
 
                 if not self.armed_side.get(sym) or not self.armed_time.get(sym):
                     self._seed_arms_from_history(sym, date_str, b_tf)
 
-                # Expire stale arm
                 armed_now = self.armed_side.get(sym)
                 if armed_now == "CE" and (closed_idx - self.last_bull_idx.get(sym, -999)) > ARM_LOOKBACK_BARS:
                     self.armed_side[sym] = None
@@ -540,11 +552,11 @@ class VwapBotEngine:
                     if bool(closed_row["strong_bull_cross"]):
                         self.last_bull_idx[sym] = closed_idx
                         self.armed_side[sym] = "CE"
-                        self.armed_time[sym] = now_ist.strftime("%H:%M:%S")
+                        self.armed_time[sym] = bar_hhmmss
                     if bool(closed_row["strong_bear_cross"]):
                         self.last_bear_idx[sym] = closed_idx
                         self.armed_side[sym] = "PE"
-                        self.armed_time[sym] = now_ist.strftime("%H:%M:%S")
+                        self.armed_time[sym] = bar_hhmmss
                     self._save_state()
 
                     future_exps = [e for e in expiries_map.get(sym, []) if str(e) >= date_str]
@@ -565,7 +577,6 @@ class VwapBotEngine:
                         oi_ok = (float(closed_row["oi_chg"]) > 0.0) if (USE_OI_FILTER and fut_1m["oi"].sum() > 0) else True
                         close_val = float(closed_row["close"])
 
-                        # Pullback + rejection (NOT blocked by sentiment flip)
                         is_short_sig = was_bear_recent and float(closed_row["high"]) >= (vwap_val - PULLBACK_ATR * atr_val) and close_val < vwap_val and close_val < float(closed_row["open"]) and oi_ok
                         is_long_sig = was_bull_recent and float(closed_row["low"]) <= (vwap_val + PULLBACK_ATR * atr_val) and close_val > vwap_val and close_val > float(closed_row["open"]) and oi_ok
 
